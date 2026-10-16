@@ -132,7 +132,7 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 	if err != nil {
 		return nil, err
 	}
-	defer logFile.Close()
+	defer func() { _ = logFile.Close() }()
 
 	rep := &Report{
 		ToolVersion:   opt.ToolVersion,
