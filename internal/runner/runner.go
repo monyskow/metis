@@ -1,0 +1,334 @@
+// Package runner executes workspace scripts stage by stage, one DuckDB
+// process per script, and records a log and a JSON run report.
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/marcin-onyskow/metis/internal/workspace"
+)
+
+// Engine is the part of engine.Engine the runner needs.
+type Engine interface {
+	Command(ctx context.Context, dir string, args ...string) *exec.Cmd
+	Preamble(tempDir string) string
+}
+
+// Options configure one run.
+type Options struct {
+	Env      string   // picks sources.<env>.sql
+	Parallel int      // max scripts at once inside a stage; 0 = default
+	Stages   []int    // only these stages; empty = all
+	Paths    []string // only these scripts; empty = scripts/*.sql
+	Out      io.Writer
+
+	ToolVersion   string
+	DuckDBVersion string
+	Platform      string
+}
+
+// Statuses of runs, stages and scripts.
+const (
+	StatusOK        = "ok"
+	StatusFailed    = "failed"
+	StatusSkipped   = "skipped"
+	StatusCancelled = "cancelled"
+)
+
+// Report is written to logs/run-<ts>.json.
+type Report struct {
+	ToolVersion   string        `json:"tool_version"`
+	DuckDBVersion string        `json:"duckdb_version"`
+	Platform      string        `json:"platform"`
+	Workspace     string        `json:"workspace"`
+	Sources       string        `json:"sources"`
+	Status        string        `json:"status"`
+	Start         time.Time     `json:"start"`
+	End           time.Time     `json:"end"`
+	Log           string        `json:"log"`
+	Stages        []StageReport `json:"stages"`
+
+	path string
+}
+
+// StageReport covers one stage. Data changes are recorded per stage because
+// scripts inside a stage run at the same time.
+type StageReport struct {
+	Stage       int                `json:"stage"`
+	Status      string             `json:"status"`
+	Start       time.Time          `json:"start"`
+	End         time.Time          `json:"end"`
+	Scripts     []ScriptReport     `json:"scripts"`
+	DataChanges []workspace.Change `json:"data_changes"`
+}
+
+// ScriptReport covers one script.
+type ScriptReport struct {
+	Script     string    `json:"script"`
+	Status     string    `json:"status"`
+	ExitCode   int       `json:"exit_code"`
+	Start      time.Time `json:"start,omitzero"`
+	End        time.Time `json:"end,omitzero"`
+	DurationMS int64     `json:"duration_ms"`
+}
+
+// Path returns where the JSON report was written.
+func (r *Report) Path() string { return r.path }
+
+// DefaultParallel is the number of CPUs, capped at 4.
+func DefaultParallel() int {
+	return min(runtime.NumCPU(), 4)
+}
+
+// Run executes the workspace. It returns an error only when the run could not
+// start or the report could not be written; script failures are in the
+// report's Status.
+func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) (*Report, error) {
+	if opt.Out == nil {
+		opt.Out = io.Discard
+	}
+	if opt.Parallel <= 0 {
+		opt.Parallel = DefaultParallel()
+	}
+	sources, err := ws.SourcesFile(opt.Env)
+	if err != nil {
+		return nil, err
+	}
+	scripts, err := ws.Scripts(opt.Paths)
+	if err != nil {
+		return nil, err
+	}
+	stages := filterStages(workspace.GroupStages(scripts), opt.Stages)
+	if len(stages) == 0 {
+		return nil, errors.New("no scripts match the stage filter")
+	}
+	for _, s := range scripts {
+		if strings.Contains(s.Path, "'") {
+			return nil, fmt.Errorf("script path %s contains a quote", s.Path)
+		}
+	}
+	// COPY TO does not create folders, and data/ is usually not versioned.
+	dirs := append([]string{workspace.LogsDir, workspace.TempDir}, workspace.DataDirs...)
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(ws.Root, filepath.FromSlash(d)), 0o755); err != nil {
+			return nil, err
+		}
+	}
+
+	start := time.Now()
+	logFile, base, err := createLog(filepath.Join(ws.Root, workspace.LogsDir), start)
+	if err != nil {
+		return nil, err
+	}
+	defer logFile.Close()
+
+	rep := &Report{
+		ToolVersion:   opt.ToolVersion,
+		DuckDBVersion: opt.DuckDBVersion,
+		Platform:      opt.Platform,
+		Workspace:     ws.Root,
+		Sources:       sources,
+		Status:        StatusOK,
+		Start:         start,
+		Log:           filepath.ToSlash(filepath.Join(workspace.LogsDir, base+".log")),
+		path:          filepath.Join(ws.Root, workspace.LogsDir, base+".json"),
+	}
+	r := &run{
+		eng:     eng,
+		ws:      ws,
+		sources: sources,
+		sink:    &sink{w: io.MultiWriter(opt.Out, logFile)},
+		par:     opt.Parallel,
+	}
+	r.sink.logf("run %s in %s, sources %s, %d stage(s), parallel %d",
+		base, ws.Root, sources, len(stages), opt.Parallel)
+
+	for _, st := range stages {
+		if rep.Status != StatusOK {
+			rep.Stages = append(rep.Stages, skippedStage(st))
+			continue
+		}
+		sr := r.stage(ctx, st)
+		rep.Stages = append(rep.Stages, sr)
+		if sr.Status != StatusOK {
+			rep.Status = sr.Status
+		}
+	}
+	rep.End = time.Now()
+	r.sink.logf("run %s %s in %s, report %s", base, rep.Status,
+		rep.End.Sub(rep.Start).Round(time.Millisecond), filepath.ToSlash(filepath.Join(workspace.LogsDir, base+".json")))
+
+	if err := writeReport(rep); err != nil {
+		return rep, err
+	}
+	return rep, nil
+}
+
+type run struct {
+	eng     Engine
+	ws      *workspace.Workspace
+	sources string
+	sink    *sink
+	par     int
+}
+
+func (r *run) stage(ctx context.Context, st workspace.Stage) StageReport {
+	sr := StageReport{Stage: st.Num, Status: StatusOK, Start: time.Now()}
+	r.sink.logf("stage %d: %d script(s)", st.Num, len(st.Scripts))
+
+	before, err := r.ws.SnapshotData()
+	if err != nil {
+		// A partial snapshot would report bogus changes.
+		before = nil
+		r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
+	}
+
+	sr.Scripts = make([]ScriptReport, len(st.Scripts))
+	var stop atomic.Bool
+	sem := make(chan struct{}, r.par)
+	var wg sync.WaitGroup
+	for i, s := range st.Scripts {
+		sem <- struct{}{}
+		if stop.Load() || ctx.Err() != nil {
+			<-sem
+			sr.Scripts[i] = ScriptReport{Script: s.Path, Status: StatusSkipped, ExitCode: -1}
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			res := r.script(ctx, s)
+			if res.Status != StatusOK {
+				stop.Store(true)
+			}
+			sr.Scripts[i] = res
+		}()
+	}
+	wg.Wait()
+
+	for _, s := range sr.Scripts {
+		if s.Status == StatusCancelled || (ctx.Err() != nil && s.Status != StatusOK) {
+			sr.Status = StatusCancelled
+			break
+		}
+		if s.Status != StatusOK {
+			sr.Status = StatusFailed
+		}
+	}
+
+	if after, err := r.ws.SnapshotData(); err != nil {
+		r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
+	} else if before != nil {
+		sr.DataChanges = workspace.Diff(before, after)
+	}
+	sr.End = time.Now()
+	r.sink.logf("stage %d %s in %s, %d data file(s) changed",
+		st.Num, sr.Status, sr.End.Sub(sr.Start).Round(time.Millisecond), len(sr.DataChanges))
+	return sr
+}
+
+func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
+	res := ScriptReport{Script: s.Path, Start: time.Now()}
+	r.sink.logf("start %s", s.Path)
+
+	out := &prefixWriter{sink: r.sink, prefix: "[" + s.Name + "] "}
+	cmd := r.eng.Command(ctx, r.ws.Root)
+	cmd.Stdin = strings.NewReader(r.input(s))
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	out.Flush()
+
+	res.End = time.Now()
+	res.DurationMS = res.End.Sub(res.Start).Milliseconds()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		res.Status = StatusOK
+	case ctx.Err() != nil:
+		res.Status, res.ExitCode = StatusCancelled, -1
+	case errors.As(err, &exitErr):
+		res.Status, res.ExitCode = StatusFailed, exitErr.ExitCode()
+	default:
+		res.Status, res.ExitCode = StatusFailed, -1
+		r.sink.logf("%s: %v", s.Path, err)
+	}
+	r.sink.logf("%s %s (exit %d) in %s", res.Status, s.Path, res.ExitCode,
+		res.End.Sub(res.Start).Round(time.Millisecond))
+	return res
+}
+
+// input is what the DuckDB process reads on stdin. sources.sql is read
+// before .echo is turned on, so connection strings never reach the log.
+func (r *run) input(s workspace.Script) string {
+	tmp := filepath.Join(r.ws.Root, workspace.TempDir)
+	return r.eng.Preamble(tmp) +
+		".read '" + r.sources + "'\n" +
+		".timer on\n" +
+		".echo on\n" +
+		".read '" + s.Path + "'\n"
+}
+
+func filterStages(stages []workspace.Stage, only []int) []workspace.Stage {
+	if len(only) == 0 {
+		return stages
+	}
+	keep := map[int]bool{}
+	for _, n := range only {
+		keep[n] = true
+	}
+	var out []workspace.Stage
+	for _, s := range stages {
+		if keep[s.Num] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func skippedStage(st workspace.Stage) StageReport {
+	sr := StageReport{Stage: st.Num, Status: StatusSkipped}
+	for _, s := range st.Scripts {
+		sr.Scripts = append(sr.Scripts, ScriptReport{Script: s.Path, Status: StatusSkipped, ExitCode: -1})
+	}
+	return sr
+}
+
+// createLog opens logs/run-<ts>.log, adding a counter when two runs start in
+// the same second.
+func createLog(dir string, t time.Time) (*os.File, string, error) {
+	ts := t.Format("20060102-150405")
+	for i := 1; ; i++ {
+		base := "run-" + ts
+		if i > 1 {
+			base = fmt.Sprintf("%s-%d", base, i)
+		}
+		f, err := os.OpenFile(filepath.Join(dir, base+".log"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return f, base, nil
+		}
+		if !errors.Is(err, os.ErrExist) || i > 100 {
+			return nil, "", err
+		}
+	}
+}
+
+func writeReport(rep *Report) error {
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(rep.path, append(b, '\n'), 0o644)
+}

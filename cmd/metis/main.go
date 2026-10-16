@@ -1,0 +1,228 @@
+// Command metis is a portable, offline SQL workbench and ETL runner built on
+// the DuckDB CLI.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/marcin-onyskow/metis/internal/engine"
+	"github.com/marcin-onyskow/metis/internal/runner"
+	"github.com/marcin-onyskow/metis/internal/workspace"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+// Exit codes, stable for cron and the task scheduler.
+const (
+	exitOK        = 0
+	exitFailed    = 1 // a script failed, or doctor found a problem
+	exitUsage     = 2 // bad arguments, not a workspace, engine missing
+	exitCancelled = 130
+)
+
+const usage = `metis: portable SQL workbench and ETL runner on DuckDB
+
+Usage:
+  metis init <dir>              create a workspace
+  metis run [flags] [scripts]   run scripts stage by stage
+  metis doctor [flags]          check the tool folder and the workspace
+  metis version                 print versions
+
+Run "metis <command> -h" for flags.
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// After the first signal, restore the default so a second CTRL+C exits
+	// at once even while children shut down.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	switch args[0] {
+	case "init":
+		return cmdInit(args[1:], stdout, stderr)
+	case "run":
+		return cmdRun(ctx, args[1:], stdout, stderr)
+	case "doctor":
+		return cmdDoctor(ctx, args[1:], stdout, stderr)
+	case "version", "-version", "--version":
+		return cmdVersion(ctx, stdout)
+	case "help", "-h", "-help", "--help":
+		fmt.Fprint(stdout, usage)
+		return exitOK
+	default:
+		fmt.Fprintf(stderr, "metis: unknown command %q\n\n%s", args[0], usage)
+		return exitUsage
+	}
+}
+
+func cmdInit(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprintln(stderr, "Usage: metis init <dir>") }
+	if err := fs.Parse(args); err != nil {
+		return parseExit(err)
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return exitUsage
+	}
+	dir := fs.Arg(0)
+	created, err := workspace.Init(dir)
+	for _, c := range created {
+		fmt.Fprintf(stdout, "created %s\n", c)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitFailed
+	}
+	if len(created) == 0 {
+		fmt.Fprintf(stdout, "%s is already a workspace, nothing to create\n", dir)
+	}
+	return exitOK
+}
+
+func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("w", ".", "workspace `dir`")
+	env := fs.String("env", "", "use sources.`<name>`.sql instead of sources.sql")
+	par := fs.Int("parallel", runner.DefaultParallel(), "max scripts running at once inside a stage")
+	stages := fs.String("stage-filter", "", "run only these stages, comma separated (e.g. 10,20)")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: metis run [flags] [scripts...]")
+		fs.PrintDefaults()
+	}
+	paths, err := parseInterspersed(fs, args)
+	if err != nil {
+		return parseExit(err)
+	}
+	only, err := parseStages(*stages)
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitUsage
+	}
+
+	ws, err := workspace.Open(*dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitUsage
+	}
+	eng, err := engine.Locate()
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitUsage
+	}
+	ver, err := eng.Version(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitUsage
+	}
+	plat, _ := eng.Platform(ctx)
+
+	rep, err := runner.Run(ctx, eng, ws, runner.Options{
+		Env:           *env,
+		Parallel:      *par,
+		Stages:        only,
+		Paths:         paths,
+		Out:           stdout,
+		ToolVersion:   version,
+		DuckDBVersion: ver,
+		Platform:      plat,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		if rep == nil {
+			return exitUsage
+		}
+		return exitFailed
+	}
+	switch rep.Status {
+	case runner.StatusOK:
+		return exitOK
+	case runner.StatusCancelled:
+		return exitCancelled
+	default:
+		return exitFailed
+	}
+}
+
+func cmdVersion(ctx context.Context, stdout io.Writer) int {
+	fmt.Fprintf(stdout, "metis %s\n", version)
+	eng, err := engine.Locate()
+	if err != nil {
+		fmt.Fprintf(stdout, "duckdb: %v\n", err)
+		return exitOK
+	}
+	if v, err := eng.Version(ctx); err == nil {
+		fmt.Fprintf(stdout, "duckdb %s\n", v)
+	}
+	return exitOK
+}
+
+// parseInterspersed lets flags follow positional arguments, so
+// "metis run scripts/10_a.sql -env prod" works. It returns the positional
+// arguments. Everything after "--" is positional.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos, rest []string
+	if i := slices.Index(args, "--"); i >= 0 {
+		args, rest = args[:i], args[i+1:]
+	}
+	for len(args) > 0 {
+		if strings.HasPrefix(args[0], "-") && args[0] != "-" {
+			if err := fs.Parse(args); err != nil {
+				return nil, err
+			}
+			args = fs.Args()
+			continue
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+	return append(pos, rest...), nil
+}
+
+// parseExit maps a flag parse error to an exit code: -h is not an error.
+func parseExit(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return exitOK
+	}
+	return exitUsage
+}
+
+func parseStages(s string) ([]int, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var out []int
+	for _, p := range strings.Split(s, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil {
+			return nil, fmt.Errorf("bad -stage-filter value %q", p)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
