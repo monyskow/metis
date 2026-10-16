@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/marcin-onyskow/metis/internal/engine"
+	"github.com/marcin-onyskow/metis/internal/ui"
 	"github.com/marcin-onyskow/metis/internal/workspace"
 )
 
@@ -28,6 +29,8 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	sub := func(k, v string) { fmt.Fprintf(stdout, "  %-18s %s\n", k, v) }
 
 	row("metis", version)
+	// The UI is only needed by serve, so a missing bundle is not a problem.
+	row("ui", uiStatus())
 	eng, err := engine.Locate()
 	if eng != nil {
 		row("home", eng.Home)
@@ -113,6 +116,16 @@ func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v str
 		sub(fmt.Sprintf("stage %d", st.Num), strings.Join(names, ", "))
 	}
 	return ok
+}
+
+func uiStatus() string {
+	if !ui.Available() {
+		return "not embedded (build with scripts/build.sh)"
+	}
+	if ui.Version == "" {
+		return "Duck-UI, version unknown"
+	}
+	return "Duck-UI " + ui.Version
 }
 
 func firstLine(s string) string {

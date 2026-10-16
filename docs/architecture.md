@@ -27,7 +27,7 @@ file server, workspace conventions and logging. All data work is DuckDB.
 | `metis` | CLI and supervisor, Go, static binary | Embeds the Duck-UI bundle with `embed` |
 | `bin/duckdb` | The engine | Pinned exact version, currently targeting DuckDB 1.5.x |
 | `extensions/` | Offline extension store | Layout `v<ver>/<platform>/<name>.duckdb_extension` |
-| Duck-UI | Web UI | MIT, built once from source into `dist/`, embedded |
+| Duck-UI | Web UI | MIT, pinned release `dist` tarball (version and SHA-256 in `versions.env`), embedded |
 | `httpserver` extension | HTTP API for the UI | Community extension, MIT, repo Query-farm/httpserver |
 | `mssql` extension | SQL Server over native TDS | Community extension, v0.2.x, hugr-lab |
 | workspace | User's scripts and data | Plain folder, see below |
