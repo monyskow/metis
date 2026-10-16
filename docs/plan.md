@@ -1,0 +1,120 @@
+# Metis: plan
+
+Milestones below become GitHub issues once the repository exists. Each
+milestone ends with something runnable. Order matters: M0 decides whether
+the rest happens as written.
+
+## M0: Spike, validate the risky assumptions (1 to 2 days)
+
+No Go code. Shell scripts and a scratch folder.
+
+Tasks:
+- Download DuckDB 1.5.x CLI for linux_amd64, osx_arm64, windows_amd64.
+- Download `mssql`, `httpserver`, `sqlite_scanner` extensions for the same
+  version and place them in the `extensions/v.../<platform>/` layout.
+- Prove `LOAD mssql` works with the network disabled, on all three.
+- `ATTACH` a real SQL Server, run a join against a local Parquet file.
+- `COPY` a 10M-row table to Parquet. Record rows/s and memory.
+- Check the type list from architecture.md on a table that has them.
+- Build Duck-UI from source (`bun install && bun run build`). Serve `dist/`
+  with any static server. Start duckdb with `httpserver`. Connect the UI
+  with `X-API-Key`. Run queries against the attached mssql catalog.
+- Answer the five open questions in architecture.md. Write the answers
+  into architecture.md.
+- Disable the network and repeat the UI flow. Note anything that breaks.
+
+Done when: a written go/no-go for Duck-UI + httpserver, and measured
+numbers for the mssql dump.
+
+Status 2026-10-16: done on osx_arm64, verdict go. Results in
+architecture.md, "Spike results (M0)". Open: linux and windows runs,
+Windows authentication. If no-go, the fallback decision is between
+dbxlite + official `ui` and an own minimal UI, and M2 is re-planned.
+
+## M1: Skeleton and `metis run` (3 to 5 days)
+
+- Repository: Go module, `cmd/metis`, `internal/{workspace,runner,engine}`.
+- `metis init <dir>` creates the workspace layout with example
+  `sources.sql` and one example script.
+- `metis run` as specified: stages, parallel within a stage, `-bail`,
+  log to terminal and `logs/`, `run-<ts>.json` with data/ diff.
+- `metis doctor` prints tool version, DuckDB version, platform, which
+  extensions are present and loadable, and whether the workspace is valid.
+- Build script: fetch pinned DuckDB and extensions for one platform (the
+  developer's), assemble the distribution folder.
+- Tests: runner ordering and parallelism, log capture, data/ diff.
+
+Done when: `metis run` executes a three-stage example workspace against
+SQLite and Parquet on the developer's machine from an assembled folder,
+with the network disabled.
+
+Status 2026-10-16: done on osx_arm64 (`examples/shop`, network denied with
+`sandbox-exec`).
+
+## M2: `metis serve` with Duck-UI (3 to 5 days)
+
+- Vendor Duck-UI: pinned release tarball plus SHA-256, fetched by the
+  build script, embedded as `dist/`.
+- Start the engine with httpserver, random token, free loopback port.
+- Serve a generated `/env.js` and a same-origin `/api/` reverse proxy
+  with a response size cap, strict CSP (see architecture.md).
+- Static server on loopback, browser open, clean shutdown of both
+  processes on CTRL+C and SIGTERM.
+- Verify no outbound network request from the UI (STUN off, no CDN,
+  Pyodide not loaded unless used).
+- README section: how to reach the UI on a server through an SSH tunnel.
+
+Done when: `metis serve` on a fresh machine with no network gives a
+working UI over an attached mssql catalog.
+
+## M3: Workspace polish (2 to 4 days)
+
+- `--env` selection of `sources.<env>.sql`.
+- Decide on `${VAR}` substitution based on real need; implement only if
+  M0 to M2 showed it is required.
+- `.gitignore` template, example scripts for incremental load
+  (watermark plus anti join) and for a two-worker split of a big table.
+- Exit codes and log format stable enough for cron and the Windows task
+  scheduler. Document both.
+
+## M4: Release pipeline (2 to 3 days)
+
+- GitHub Actions matrix: linux_amd64, linux_arm64, osx_arm64,
+  windows_amd64. Each job assembles the folder, runs `metis doctor` and a
+  smoke `metis run` against SQLite and Parquet, zips, publishes with
+  checksums.
+- Decide on osx_amd64: ship without mssql with a clear note, or skip.
+- Smoke test on a clean VM per OS with the network disabled.
+- Document macOS quarantine (`xattr -d com.apple.quarantine`) and
+  Windows SmartScreen. Code signing is a separate, later decision.
+
+## Backlog, not scheduled
+
+- Own minimal frontend (editor, grid, live reload log, data/ browser) if
+  Duck-UI turns out to be the wrong shape for the workflow.
+- Switch the UI transport to the Quack protocol once DuckDB 2.0 is out and
+  a frontend supports it.
+- Progress reporting for long `COPY` statements.
+- Parquet key-value metadata with the source query, written by `metis run`.
+
+## Risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| mssql extension is community, v0.2.x, may break between versions | Core use case | Pin DuckDB and extension versions together; M0 type tests; upgrade only after the spike checklist passes again |
+| No mssql build for osx_amd64 and windows_arm64 | Some users excluded | State it upfront; ship those platforms without mssql or not at all |
+| httpserver concurrency or multi-statement limits | UI feels slow or breaks on scripts | Measured in M0; UI is for queries, scripts go through `metis run` |
+| Duck-UI config injection outside Docker is awkward | serve is clunky | M0 finds the mechanism; worst case a generated `config.js` or patch kept in the vendored build |
+| Windows/Kerberos auth to SQL Server | Blocks corporate use on Linux servers | Test early in M0 with a domain account; document SQL login as the fallback |
+| Locked-down servers block unsigned binaries | Tool cannot run at all | Ask before M4 whether signing is needed; it changes the release process |
+| DuckDB 2.0 changes the server story | Rework of serve | Integration kept to one package; nothing else depends on httpserver |
+
+## Decisions needed from the owner
+
+1. SQL Server authentication in the target environments: SQL login,
+   Windows domain, or both.
+2. Whether macOS Intel must be supported.
+3. Whether servers enforce binary signing (AppLocker, Gatekeeper
+   notarization).
+4. Typical data sizes, to pick sensible defaults for `--parallel` and
+   Parquet row group size.

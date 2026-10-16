@@ -1,0 +1,330 @@
+# Metis: architecture
+
+Status: design, pre-implementation. See [plan.md](plan.md) for milestones.
+
+## Overview
+
+```
+browser (127.0.0.1:<ui-port>)
+   │ Duck-UI, static bundle served by metis
+   │ queries go to the httpserver API with X-API-Key
+   ▼
+duckdb CLI process  ───  LOAD httpserver; httpserve_start('127.0.0.1', <api-port>, '<token>')
+   │ -init sources.sql: LOAD mssql/sqlite/...; ATTACH ...
+   └─ reads data/**/*.parquet, csv, xlsx; writes with COPY TO
+
+metis serve  = start both of the above, open browser, stop both on exit
+metis run    = one duckdb process per script, log to stdout and logs/, exit code
+```
+
+The Go binary does very little on purpose: process supervision, a static
+file server, workspace conventions and logging. All data work is DuckDB.
+
+## Components
+
+| Component | Role | Notes |
+|---|---|---|
+| `metis` | CLI and supervisor, Go, static binary | Embeds the Duck-UI bundle with `embed` |
+| `bin/duckdb` | The engine | Pinned exact version, currently targeting DuckDB 1.5.x |
+| `extensions/` | Offline extension store | Layout `v<ver>/<platform>/<name>.duckdb_extension` |
+| Duck-UI | Web UI | MIT, built once from source into `dist/`, embedded |
+| `httpserver` extension | HTTP API for the UI | Community extension, MIT, repo Query-farm/httpserver |
+| `mssql` extension | SQL Server over native TDS | Community extension, v0.2.x, hugr-lab |
+| workspace | User's scripts and data | Plain folder, see below |
+
+## Distribution layout
+
+```
+metis-<version>-<os>-<arch>/
+  metis(.exe)
+  bin/duckdb(.exe)
+  extensions/v1.5.x/<platform>/
+    mssql.duckdb_extension
+    httpserver.duckdb_extension
+    sqlite_scanner.duckdb_extension
+    postgres_scanner.duckdb_extension
+    mysql_scanner.duckdb_extension
+    excel.duckdb_extension
+  README.md
+  LICENSES/            # DuckDB, Duck-UI, each extension
+```
+
+The tool folder is read-only at runtime. Nothing is written into it.
+
+## Workspace layout
+
+```
+<workspace>/
+  sources.sql            # LOAD + ATTACH statements, the "connections"
+  sources.<env>.sql      # optional per-environment variants, picked with --env
+  scripts/
+    10_extract_erp.sql   # numeric prefix = stage
+    10_extract_crm.sql   # same stage = may run in parallel
+    20_stage_orders.sql
+    30_mart_sales.sql
+  data/
+    raw/  stage/  mart/  # convention only, not enforced
+  logs/
+    run-<timestamp>.log
+    run-<timestamp>.json
+  metis.duckdb           # optional cache: views over parquet; safe to delete
+  .gitignore             # data/, logs/, sources*.sql, metis.duckdb
+```
+
+Rules:
+- All paths in scripts are relative to the workspace root. metis sets the
+  working directory of every duckdb process to the workspace.
+- Forward slashes everywhere. DuckDB accepts them on Windows.
+- `sources.sql` is executed first in every process, before the script.
+- Scripts are plain DuckDB SQL plus CLI dot commands (`.read`, `.print`).
+- `metis run` creates `data/raw`, `data/stage`, `data/mart`, `logs/` and
+  `tmp/` when missing, because `COPY TO` does not create folders. Any other
+  subfolder of `data/` must exist before a script writes to it.
+
+## `metis run`
+
+```
+metis run [paths...] [-w <workspace>] [-env <name>] [-parallel N] [-stage-filter 10,20]
+```
+
+Per script:
+
+```
+duckdb -bail -batch -init <null device>      # cwd = workspace, in-memory db
+```
+
+with stdin:
+
+```
+SET extension_directory = '<tool>/extensions'; ...   -- offline settings, see below
+.read 'sources.sql'
+.timer on
+.echo on
+.read 'scripts/10_extract_erp.sql'
+```
+
+- `-init` points at the null device so `~/.duckdbrc` is never read. It
+  cannot be `sources.sql`: the init file runs before stdin, so `LOAD mssql`
+  would run before `extension_directory` is set.
+- `sources.sql` is read before `.echo on`, so connection strings and
+  passwords never reach the log. The script itself is echoed, so the DuckDB
+  output is the reload log: each statement, its timing, and the first error.
+- `-bail` stops on first error, also inside `.read`. Exit code of duckdb
+  becomes the script's status.
+- Every script runs in its own in-memory database. `metis.duckdb` is not
+  opened: parallel processes cannot share one database file for writing.
+  A script that needs it can `ATTACH` it.
+- stdout and stderr share one pipe and stream to the terminal and to
+  `logs/run-<ts>.log`, each line prefixed with `[<script name>]`. Lines
+  from parallel scripts never mix inside a line. DuckDB buffers stdout when
+  it is not a terminal, so an error message can appear a few lines before
+  the echo of the statement that caused it.
+- Before and after each stage, metis snapshots `data/` (path, size,
+  mtime). The diff is recorded per stage, not per script, because scripts
+  inside a stage run at the same time. `logs/run-<ts>.json` holds tool
+  version, DuckDB version, platform, sources file, and per stage and script:
+  status, start, end, exit code, and the data changes. This is the lineage
+  record.
+- Ordering: scripts are grouped by numeric prefix. Stages run in order.
+  Scripts inside a stage run concurrently, up to `--parallel` (default:
+  number of CPUs, capped at 4). After a failure no new script starts;
+  running ones finish; the rest of the run is reported as skipped.
+- Cancellation: SIGINT/CTRL+C or SIGTERM kills all child processes.
+- Exit codes: 0 all ok, 1 a script failed, 2 bad arguments or setup
+  (not a workspace, engine missing), 130 cancelled.
+
+No parsing of SQL happens in metis. Splitting a big table across workers is
+the user's job: two scripts with different `WHERE` clauses in the same stage.
+
+## `metis serve`
+
+```
+metis serve [--env <name>] [--port <ui-port>] [--no-open]
+```
+
+1. Generate a random token.
+2. Start the engine:
+   ```
+   DUCKDB_HTTPSERVER_FOREGROUND=1 duckdb -batch -init <null device> metis.duckdb
+   ```
+   with stdin (offline settings first, as in `metis run`):
+   ```sql
+   SET extension_directory = ...;
+   .read 'sources.sql'
+   LOAD httpserver;
+   SELECT httpserve_start('127.0.0.1', <api-port>, '<token>');
+   ```
+   `<api-port>` is chosen free on loopback. Auth is the `X-API-Key` header,
+   which is what Duck-UI sends when an API key is configured.
+3. Serve the embedded Duck-UI `dist/` on `127.0.0.1:<ui-port>`, with:
+   - `/env.js` generated per session: `window.env = {...}` with
+     `DUCK_UI_EXTERNAL_CONNECTION_NAME`, `DUCK_UI_EXTERNAL_HOST =
+     http://127.0.0.1:<ui-port>/api`, `DUCK_UI_EXTERNAL_PORT`,
+     `DUCK_UI_EXTERNAL_API_KEY = <token>`, `DUCK_UI_STUN_URLS = ""`. This is
+     the file the Docker entrypoint (`inject-env.js`) writes.
+   - `/api/` reverse-proxied to the httpserver port. The UI talks to one
+     origin, the API port is never used by the browser directly, and metis
+     can enforce a response size cap (see limits).
+   - The headers from Duck-UI's `serve.json` (COOP, COEP), SPA fallback to
+     `index.html`, and a stricter CSP than upstream: no `https:` anywhere,
+     no CDN in `script-src`, `connect-src 'self' data: blob:`. The browser
+     itself then refuses any outbound request.
+4. Open the browser unless `--no-open`.
+5. On exit (CTRL+C or SIGTERM) stop the duckdb process. The UI dies with it.
+
+On a server, the user reaches the UI through an SSH tunnel. metis never
+binds anything but loopback. A `--host` flag is deliberately absent in v1.
+
+### Limits of this mode
+
+- One DuckDB process serves all UI requests, one at a time (measured in M0:
+  four parallel requests take four times as long as one). Session state
+  (`SET`, temp tables) is shared across requests.
+- Closing a tab or pressing cancel in the UI aborts the HTTP request only.
+  The query keeps running and blocks every other request until it ends.
+  The only real cancel is restarting the engine process.
+- Duck-UI sends the query text unchanged, with no `LIMIT`. A result above
+  roughly 500 MB of JSON cannot be held by the browser, and Duck-UI then
+  reports "0 rows returned" instead of an error. The `/api/` proxy cuts
+  responses above a cap (default 256 MB) and returns an error that says to
+  add `LIMIT` or use `COPY TO`.
+- Reload with a live log is a `metis run` feature, not a UI feature. Duck-UI
+  is for querying, browsing results and exporting.
+- The UI's file features operate on its in-browser WASM engine, not on the
+  server's `data/`. Server files are reached through SQL
+  (`FROM 'data/raw/x.parquet'`, `glob('data/**')`).
+
+## Offline extension loading
+
+DuckDB resolves `LOAD name` through `extension_directory`. metis sets, for
+every process it starts (the path must be absolute: macOS refuses to load
+an extension through a relative path):
+
+```sql
+SET extension_directory = '<tool>/extensions';
+SET autoinstall_known_extensions = false;
+SET autoload_known_extensions = true;
+SET temp_directory = '<workspace>/tmp';
+```
+
+Extensions are fetched once, at build time, for the pinned DuckDB version
+and each platform, and placed in the versioned layout DuckDB expects. The
+build fails if any required extension is missing for a target platform.
+Community extensions are signed, so `allow_unsigned_extensions` stays off.
+
+## Platform matrix
+
+| Platform | DuckDB | httpserver | mssql | Ship? |
+|---|---|---|---|---|
+| linux_amd64 | yes | yes | yes | yes |
+| linux_arm64 | yes | yes | yes | yes |
+| osx_arm64 | yes | yes | yes | yes |
+| osx_amd64 | yes | yes | **no** (excluded upstream) | no, or without mssql |
+| windows_amd64 | yes | yes | yes | yes |
+| windows_arm64 | yes | yes | **no** | no |
+
+Source: community-extensions `description.yml` for `mssql` (v0.2.5) and
+`httpserver` (2026-07-07), checked 2026-10-16.
+
+## Secrets
+
+- v1: credentials live in `sources.sql` or `sources.<env>.sql`, which are
+  git-ignored and never leave the machine. The init file is passed by path
+  to `-init`, so it is readable by the user only; the build sets no
+  permissions, the user's umask does.
+- If this is not enough, the one allowed addition is `${VAR}` substitution
+  from the process environment and an optional `.env` file in the workspace,
+  applied by metis before the text reaches DuckDB. No other templating.
+
+## Security model
+
+Threat: a web page open in the same browser posts to the local API and
+runs SQL with filesystem access.
+
+- Bind loopback only.
+- Random per-session token; the UI gets it injected, the API requires it.
+- Attached databases `READ_ONLY` by default in generated examples; users
+  opt in to writes.
+- httpserver authors recommend `-readonly`; metis cannot use it because
+  `COPY TO` must write. Token plus loopback is the compensating control.
+
+## Decisions and alternatives
+
+| Decision | Chosen | Rejected | Why |
+|---|---|---|---|
+| Engine access | DuckDB CLI subprocess | DuckDB as a linked library (go-duckdb) | Requirement; also no cgo, trivial cross-compile, kill = cancel |
+| Wrapper language | Go | Rust, Python | Single static binary, `embed`, cheapest cross-platform build |
+| UI | Duck-UI + httpserver | Own frontend; dbxlite + official `ui` via `ui_remote_url`; official `duckdb -ui` | Official UI needs internet and is closed. dbxlite route needs `-unsigned` and relies on a setting documented as "for testing". Own UI deferred until the workflow is proven |
+| Scripting | Plain DuckDB SQL | Any DSL, YAML config | Nothing to learn, nothing to maintain |
+| Storage format | Parquet (zstd) | DuckDB file as primary | Readable by everything, survives tool changes |
+| Parallelism | Processes per script, stages by prefix | Job manager with range splitting | Simple, visible, no SQL parsing in the tool |
+| Multi-env | `sources.<env>.sql` | Templating | Zero machinery |
+
+Watch list: DuckDB 2.0 (planned autumn 2026) stabilises the Quack
+client/server protocol. If Duck-UI or another frontend adopts it, the
+httpserver dependency can be dropped. Keep the UI integration thin.
+
+## Spike results (M0)
+
+Checked 2026-10-16 on osx_arm64 with DuckDB v1.5.6, mssql `d35b617`,
+httpserver `ff40b66`, Duck-UI v2.4.0 (release tarball), SQL Server 2022 in
+Docker. linux and windows are not checked yet.
+
+**Verdict: go** for Duck-UI + httpserver, with the `/api/` proxy, the
+strict CSP and the response cap described under `metis serve`.
+
+1. **Config injection.** Duck-UI reads `window.env` from `/env.js`, loaded
+   by `index.html` as a classic script. metis serves that path itself. No
+   build patch needed. The host must include the scheme
+   (`http://...`), otherwise Duck-UI prefixes `https://`. A path in the
+   host works, so `http://127.0.0.1:<ui-port>/api` points the UI at the
+   same-origin proxy.
+2. **Network after build.** The release tarball bundles both DuckDB-WASM
+   builds and fonts. With a deny-all proxy and the strict CSP, page load,
+   profile creation, catalog browse and queries made no outbound request.
+   The in-browser WASM engine tries to fetch `excel` and `ducklake` from
+   `extensions.duckdb.org` at boot; CSP blocks it, the UI logs it and
+   continues. Pyodide (Python cells), the "Try a dataset" cards, Duck Brain
+   (AI) and maps reach the internet only when used, and CSP blocks them.
+   STUN is off with `DUCK_UI_STUN_URLS = ""`.
+   Duck-UI publishes `duck-ui-<ver>-dist.tar.gz` with checksums on each
+   GitHub release. metis pins one version and its SHA-256 instead of
+   building from source.
+3. **httpserver.** Several statements per request work; the result is the
+   last statement's. State persists across requests. Requests are
+   serialized. Cancel does not exist (see limits). No size limit on the
+   server: 10M rows came back as 553 MB of JSON in 8.4 s, engine RSS grew
+   to 2.4 GB. CORS answers `*`, so the token is the only guard against
+   other pages on the same machine. Missing or wrong key: 401.
+4. **Catalog.** Duck-UI shows attached mssql schemas and tables. It runs
+   `SHOW DATABASES`, then `information_schema.tables` per database, then
+   one `DESCRIBE` per table. On a database with thousands of tables this
+   is thousands of serialized requests at UI start. Not measured.
+5. **mssql types**, all read correctly:
+
+   | SQL Server | DuckDB | Note |
+   |---|---|---|
+   | `datetimeoffset` | `TIMESTAMP WITH TIME ZONE` | instant kept, 7th digit dropped |
+   | `money`, `smallmoney` | `DECIMAL(19,4)`, `DECIMAL(10,4)` | exact |
+   | `uniqueidentifier` | `UUID` | |
+   | `varbinary(max)` | `BLOB` | |
+   | `nvarchar(max)` | `VARCHAR` | 100k chars and Polish/CJK text OK |
+   | `datetime2(7)` | `TIMESTAMP_NS` | full precision |
+   | `datetime` | `TIMESTAMP` | |
+   | `time(7)` | `TIME` | truncated to microseconds |
+   | `decimal(38,10)` | `DECIMAL(38,10)` | |
+   | `bit` | `BOOLEAN` | |
+   | `xml` | `VARCHAR` | |
+
+   Windows authentication: **not tested** (no domain here). Still open.
+
+Measured on the same machine (SQL Server under x86 emulation):
+
+| Test | Result |
+|---|---|
+| `COPY` 10M rows, 5 columns, to Parquet zstd | 2.4 s, ~4M rows/s, 66 MB file, peak RSS 99 MB |
+| Join mssql (1M rows after pushdown) with local Parquet | 0.23 s |
+| Offline `LOAD` of all six extensions from `extension_directory` | OK, signature check on |
+
+Still to do for M0: repeat on linux_amd64 and windows_amd64; Windows
+authentication against a domain SQL Server.

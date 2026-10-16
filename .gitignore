@@ -1,0 +1,7 @@
+/dist/
+/build/
+/spike/
+*.duckdb
+*.wal
+.claude/settings.local.json
+.claude/*.lock
