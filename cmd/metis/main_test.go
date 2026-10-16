@@ -1,0 +1,145 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"flag"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func newRunFlags() (*flag.FlagSet, *string, *bool) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	env := fs.String("env", "", "")
+	v := fs.Bool("v", false, "")
+	return fs, env, v
+}
+
+func TestParseInterspersed(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantPos []string
+		wantEnv string
+		wantV   bool
+		wantErr bool
+	}{
+		{name: "empty", args: nil},
+		{name: "positionals only", args: []string{"a.sql", "b.sql"}, wantPos: []string{"a.sql", "b.sql"}},
+		{name: "flags first", args: []string{"-env", "prod", "a.sql"}, wantPos: []string{"a.sql"}, wantEnv: "prod"},
+		{name: "flag after positional", args: []string{"a.sql", "-env", "prod"}, wantPos: []string{"a.sql"}, wantEnv: "prod"},
+		{name: "flag between positionals", args: []string{"a.sql", "-env=prod", "b.sql"}, wantPos: []string{"a.sql", "b.sql"}, wantEnv: "prod"},
+		{name: "bool flag then positional", args: []string{"-v", "a.sql"}, wantPos: []string{"a.sql"}, wantV: true},
+		{name: "double dash", args: []string{"a.sql", "--", "-env", "x"}, wantPos: []string{"a.sql", "-env", "x"}},
+		{name: "double dash after flag", args: []string{"-env", "prod", "--", "-weird.sql"}, wantPos: []string{"-weird.sql"}, wantEnv: "prod"},
+		{name: "single dash is positional", args: []string{"-", "a.sql"}, wantPos: []string{"-", "a.sql"}},
+		{name: "unknown flag", args: []string{"a.sql", "-nope"}, wantErr: true},
+		{name: "missing flag value", args: []string{"a.sql", "-env"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs, env, v := newRunFlags()
+			pos, err := parseInterspersed(fs, tt.args)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			if !reflect.DeepEqual(pos, tt.wantPos) {
+				t.Errorf("pos = %#v, want %#v", pos, tt.wantPos)
+			}
+			if *env != tt.wantEnv || *v != tt.wantV {
+				t.Errorf("env = %q, v = %v", *env, *v)
+			}
+		})
+	}
+}
+
+func TestParseStages(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    []int
+		wantErr bool
+	}{
+		{in: "", want: nil},
+		{in: "10", want: []int{10}},
+		{in: "5,10,100", want: []int{5, 10, 100}},
+		{in: " 5 , 10 ", want: []int{5, 10}},
+		{in: "10,x", wantErr: true},
+		{in: "10,", wantErr: true},
+		{in: "1.5", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			got, err := parseStages(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRun(t *testing.T) {
+	notWS := t.TempDir()
+	tests := []struct {
+		name       string
+		args       []string
+		wantCode   int
+		wantStdout string
+		wantStderr string
+	}{
+		{name: "no args", wantCode: exitUsage, wantStderr: "Usage:"},
+		{name: "unknown command", args: []string{"frobnicate"}, wantCode: exitUsage, wantStderr: `unknown command "frobnicate"`},
+		{name: "help", args: []string{"help"}, wantCode: exitOK, wantStdout: "Usage:"},
+		{name: "dash h", args: []string{"-h"}, wantCode: exitOK, wantStdout: "metis run"},
+		{name: "init without dir", args: []string{"init"}, wantCode: exitUsage, wantStderr: "Usage: metis init"},
+		{name: "run bad stage filter", args: []string{"run", "-w", notWS, "-stage-filter", "x"}, wantCode: exitUsage, wantStderr: "bad -stage-filter"},
+		{name: "run bad flag", args: []string{"run", "-nope"}, wantCode: exitUsage},
+		{name: "run not a workspace", args: []string{"run", "-w", notWS}, wantCode: exitUsage, wantStderr: "not a workspace"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), tt.args, &stdout, &stderr)
+			if code != tt.wantCode {
+				t.Errorf("code = %d, want %d (stderr: %s)", code, tt.wantCode, &stderr)
+			}
+			if !strings.Contains(stdout.String(), tt.wantStdout) {
+				t.Errorf("stdout = %q, want containing %q", &stdout, tt.wantStdout)
+			}
+			if !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Errorf("stderr = %q, want containing %q", &stderr, tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestRunInit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ws")
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"init", dir}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("code = %d, stderr: %s", code, &stderr)
+	}
+	if !strings.Contains(stdout.String(), "created sources.sql") {
+		t.Errorf("stdout = %q", &stdout)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sources.sql")); err != nil {
+		t.Error(err)
+	}
+	stdout.Reset()
+	if code := run(context.Background(), []string{"init", dir}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("second init code = %d", code)
+	}
+	if !strings.Contains(stdout.String(), "nothing to create") {
+		t.Errorf("stdout = %q", &stdout)
+	}
+}
