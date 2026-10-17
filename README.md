@@ -291,6 +291,19 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   Without a terminal (a service, `nohup`), `metis serve` exits with 1.
 - `-port` picks the UI port; without it metis takes a free one. DuckDB's own
   port is internal.
+- The UI loads the whole catalog before you can type: one request per table
+  and view. A few seconds up to about 1000 tables; a SQL Server database
+  with 5000 tables took 18 s to 2 minutes in our test
+  ([numbers](docs/architecture.md#catalog-load-time)). Attach only the
+  schemas you need with the mssql `schema_filter` option (a regex):
+
+  ```sql
+  ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY,
+      schema_filter '^(dbo|sales)$');
+  ```
+
+  `table_filter` does the same for table names. `metis run` is not
+  affected: scripts never load the catalog.
 
 ### On a server: SSH tunnel
 
@@ -347,3 +360,15 @@ from `extensions.duckdb.org` (CSP blocks it), one CSP eval report from `assets/s
 Google hosts (see `CHROME_BACKGROUND` in the script), which the proxy
 refuses. `fonts.googleapis.com` and the like are not on the list, and a
 page request to any Google host still fails the check.
+
+### Catalog benchmark
+
+`scripts/bench-catalog.mjs` times how long the UI takes to load the
+catalog (issue #11): engine ready, UI usable, every `/api/` request by
+kind, the reload after a `CREATE`. Same needs as the offline check.
+
+```sh
+node scripts/bench-catalog.mjs -generate duckdb:1000      # or sqlite:N
+node scripts/bench-catalog.mjs -print-tsql 5000 > gen.sql # same tables for SQL Server
+node scripts/bench-catalog.mjs -sources my-sources.sql -db erp
+```
