@@ -529,7 +529,7 @@ duckdb.exe metis starts, in `metis serve` and in `metis run`:
 - **Own console.** duckdb.exe starts with `CREATE_NO_WINDOW`: a hidden
   console of its own. A console sends CTRL+C, CTRL+BREAK and the close
   event to every process attached to it, and duckdb.exe dies at once on
-  CTRL+BREAK and on a closed window. Sharing metis's console, it would die
+  CTRL+BREAK (exit `0xC000013A`, seen in CI) and on a closed window. Sharing metis's console, it would die
   at the same moment metis gets the signal, and `metis serve` could report
   that as an engine crash. Now only metis stops it.
 - **Job object.** metis puts each duckdb.exe into a job object with
@@ -556,6 +556,8 @@ release workflow) pins this: CTRL+BREAK to `serve` (exit 0, UI port
 closed, no duckdb.exe left) and to `run` (exit 130, report status
 `cancelled`, no duckdb.exe left), a hard kill of `run` in the middle of a
 query (no duckdb.exe left), and the restart key typed into a real console.
+An engine that ends with `0xC000013A` fails it: it got the CTRL+BREAK
+meant for metis.
 It sends CTRL+BREAK with `GenerateConsoleCtrlEvent` to metis started in a
 new process group; CTRL+C cannot be sent to one process group only.
 

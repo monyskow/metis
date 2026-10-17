@@ -444,9 +444,19 @@ func checkEnded(t *testing.T, hs []windows.Handle) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		pid, _ := windows.GetProcessId(h)
 		if ev != windows.WAIT_OBJECT_0 {
-			pid, _ := windows.GetProcessId(h)
 			t.Errorf("duckdb.exe pid %d still running after metis exited", pid)
+			continue
+		}
+		// duckdb.exe ends with STATUS_CONTROL_C_EXIT on CTRL+BREAK. It must
+		// not get the event: metis stops it, by closing stdin or killing it.
+		var code uint32
+		if err := windows.GetExitCodeProcess(h, &code); err != nil {
+			t.Fatal(err)
+		}
+		if code == uint32(windows.STATUS_CONTROL_C_EXIT) {
+			t.Errorf("duckdb.exe pid %d got the console's CTRL+BREAK (exit 0x%x); it must have a console of its own", pid, code)
 		}
 	}
 }
