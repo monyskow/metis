@@ -266,14 +266,15 @@ var (
 )
 
 // input is the engine's stdin. The token travels here, not on the command
-// line, so other users cannot read it from the process list.
+// line, so other users cannot read it from the process list. The alias keeps
+// it out of the result header DuckDB prints, which goes to Options.Log.
 func (s *Server) input(port int) string {
 	return s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
 		".print " + markerPreamble + "\n" +
 		".read " + engine.Quote(s.sources) + "\n" +
 		".print " + markerSources + "\n" +
 		"LOAD httpserver;\n" +
-		fmt.Sprintf("SELECT httpserve_start(%s, %d, %s);\n", engine.Quote(Host), port, engine.Quote(s.token))
+		fmt.Sprintf("SELECT httpserve_start(%s, %d, %s) AS httpserver;\n", engine.Quote(Host), port, engine.Quote(s.token))
 }
 
 // killWait bounds how long kill waits for Wait after the kill signal. Wait

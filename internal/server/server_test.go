@@ -123,7 +123,7 @@ func TestStartServesAPI(t *testing.T) {
 	got, _ := os.ReadFile(dump)
 	want := ".print " + markerSources + "\n" +
 		"LOAD httpserver;\n" +
-		"SELECT httpserve_start('127.0.0.1', " + strconv.Itoa(s.Port()) + ", '" + s.Token() + "');\n"
+		"SELECT httpserve_start('127.0.0.1', " + strconv.Itoa(s.Port()) + ", '" + s.Token() + "') AS httpserver;\n"
 	if !strings.HasSuffix(string(got), want) {
 		t.Errorf("stdin after sources:\n%s\nwant suffix:\n%s", got, want)
 	}
