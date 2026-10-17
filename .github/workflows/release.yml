@@ -74,6 +74,10 @@ jobs:
         run: |
           ws="$RUNNER_TEMP/shop"
           cp -R examples/shop "$ws"
+          # Editors on Windows save CRLF; the run must cope with it.
+          if [ "$RUNNER_OS" = Windows ]; then
+            find "$ws" -name '*.sql' -exec sed -i 's/$/\r/' {} +
+          fi
           "$DIST/metis" doctor -w "$ws" | tee "$RUNNER_TEMP/doctor.txt"
           for want in '^ui +Duck-UI v' '^platform +'"$PLATFORM"'$' \
             ' mssql +ok$' ' httpserver +ok$' ' sqlite_scanner +ok$' \
@@ -92,9 +96,39 @@ jobs:
           done
           ls logs/run-*.json >/dev/null
 
-      - name: Tests against the real DuckDB
-        run: METIS_HOME="$DIST" go test ./...
+      # Linux makes a network-free run cheap: a new, empty network namespace.
+      - name: Doctor and run without network
+        if: runner.os == 'Linux'
+        run: |
+          ws="$RUNNER_TEMP/shop-offline"
+          cp -R examples/shop "$ws"
+          sudo unshare --net -- sudo -u "$(id -un)" -- sh -euc '
+            if curl -sS --max-time 5 -o /dev/null https://extensions.duckdb.org/; then
+              echo "::error::network still reachable"; exit 1
+            fi
+            cd "$1"
+            "$2/metis" doctor
+            "$2/metis" run
+            test -s data/mart/sales_by_segment_month.parquet
+          ' sh "$ws" "$DIST"
 
+      # The real-DuckDB tests are gated on METIS_HOME. Skips are listed so a
+      # platform that silently skips a test shows up in the log.
+      - name: Tests against the real DuckDB
+        run: |
+          rc=0
+          METIS_HOME="$DIST" go test -v ./... >"$RUNNER_TEMP/test.log" 2>&1 || rc=$?
+          grep -E '^(ok|FAIL|---|panic)|^\s+--- (FAIL|SKIP)' "$RUNNER_TEMP/test.log" | grep -v -- '--- PASS' || true
+          if [ "$rc" != 0 ]; then cat "$RUNNER_TEMP/test.log"; exit "$rc"; fi
+
+      # The arm64 Ubuntu image has no Chrome, and Google ships no linux arm64
+      # build. Playwright builds Chromium for it.
+      - name: Install Chromium
+        if: matrix.platform == 'linux_arm64'
+        run: |
+          npx -y playwright@1.56.0 install --with-deps chromium
+          chrome="$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | head -n1)"
+          echo "CHROME=$chrome" >>"$GITHUB_ENV"
       - name: Offline UI check
         run: node scripts/check-offline-ui.mjs -dist "$DIST"
 
@@ -105,6 +139,10 @@ jobs:
             7z a -tzip -bso0 "$NAME.zip" "$NAME"
           else
             zip -qry "$NAME.zip" "$NAME" # -y keeps symlinks; zip keeps exec bits
+            for f in metis bin/duckdb; do
+              zipinfo "$NAME.zip" "$NAME/$f" | grep -q '^-rwx' ||
+                { echo "::error::$f is not executable in the zip"; exit 1; }
+            done
           fi
           ls -l "$NAME.zip"
       - uses: actions/upload-artifact@v4
