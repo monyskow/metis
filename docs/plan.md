@@ -67,6 +67,11 @@ Status 2026-10-16: done on osx_arm64 (`examples/shop`, network denied with
 Done when: `metis serve` on a fresh machine with no network gives a
 working UI over an attached mssql catalog.
 
+Status 2026-10-17: done on osx_arm64. `metis serve` under `sandbox-exec`
+with all outbound network denied except loopback, SQL Server 2022 in
+Docker on a loopback port: headless Chrome shows the attached catalog and
+runs a query over a 10M-row mssql table. Open: linux and windows runs.
+
 ## M3: Workspace polish (2 to 4 days)
 
 - `--env` selection of `sources.<env>.sql`.

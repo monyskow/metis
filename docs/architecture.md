@@ -56,7 +56,7 @@ The tool folder is read-only at runtime. Nothing is written into it.
 ```
 <workspace>/
   sources.sql            # LOAD + ATTACH statements, the "connections"
-  sources.<env>.sql      # optional per-environment variants, picked with --env
+  sources.<env>.sql      # optional per-environment variants, picked with -env
   scripts/
     10_extract_erp.sql   # numeric prefix = stage
     10_extract_crm.sql   # same stage = may run in parallel
@@ -139,7 +139,7 @@ the user's job: two scripts with different `WHERE` clauses in the same stage.
 ## `metis serve`
 
 ```
-metis serve [--env <name>] [--port <ui-port>] [--no-open]
+metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
 ```
 
 1. Generate a random token.
@@ -154,8 +154,10 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
    .read 'sources.sql'
    .print metis: sources done
    LOAD httpserver;
-   SELECT httpserve_start('127.0.0.1', <api-port>, '<token>');
+   SELECT httpserve_start('127.0.0.1', <api-port>, '<token>') AS httpserver;
    ```
+   The alias keeps the token out of the result header DuckDB prints, which
+   `metis serve` shows in the terminal.
    `<api-port>` is chosen free on loopback; if another program takes it
    before DuckDB binds, metis retries with a new port. Auth is the
    `X-API-Key` header, which is what Duck-UI sends when an API key is
@@ -262,11 +264,31 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
    browser with WASM exceptions. The WASM engine always boots, because the
    in-browser connection is always in Duck-UI's list (input for dropping
    it, issue #28).
-4. Open the browser unless `--no-open`.
-5. On exit (CTRL+C or SIGTERM) stop the duckdb process. The UI dies with it.
+   The UI port is taken before the engine starts, so a busy `-port` fails
+   at once. The HTTP server has a header timeout but no write timeout: a
+   long query is legitimate.
+4. Open the browser unless `-no-open` (`open`, `xdg-open`, or
+   `rundll32 url.dll,FileProtocolHandler`). A failure is a warning that
+   prints the URL.
+5. On CTRL+C or SIGTERM: stop the UI server (requests still running after
+   3 s are cut), then stop the duckdb process (stdin closed, killed after
+   5 s). Exit code 0. A second CTRL+C exits at once; the engine then sees
+   its stdin close and exits on its own, after a running query at worst.
+6. When stdin is a terminal, typing `r` and Enter restarts the engine:
+   the only way to cancel a stuck query (issue #8). sources.sql runs again,
+   temp tables and `SET` settings are lost. The UI has no restart button.
+7. If the engine exits on its own, metis says so. With a terminal it keeps
+   the UI up (queries get 502) and waits for `r`; without one (a service,
+   `nohup`) it stops with exit code 1 so a supervisor can start it again.
+   There is no automatic restart: a crash from a query that runs out of
+   memory would repeat, and the user should see it.
+
+Engine output (DuckDB's messages, the result of `httpserve_start`) goes to
+the terminal prefixed with `duckdb: `. `metis serve` writes no log file;
+`logs/` is for `metis run`.
 
 On a server, the user reaches the UI through an SSH tunnel. metis never
-binds anything but loopback. A `--host` flag is deliberately absent in v1.
+binds anything but loopback. A `-host` flag is deliberately absent in v1.
 
 ### Limits of this mode
 
@@ -275,7 +297,8 @@ binds anything but loopback. A `--host` flag is deliberately absent in v1.
   (`SET`, temp tables) is shared across requests.
 - Closing a tab or pressing cancel in the UI aborts the HTTP request only.
   The query keeps running and blocks every other request until it ends.
-  The only real cancel is restarting the engine process.
+  The only real cancel is restarting the engine process (`r` and Enter in
+  the terminal of `metis serve`).
 - Duck-UI sends the query text unchanged, with no `LIMIT`. A result above
   roughly 500 MB of JSON cannot be held by the browser, and Duck-UI then
   reports "0 rows returned" instead of an error. The `/api/` proxy cuts
