@@ -38,44 +38,50 @@ folder. A tag `v*` publishes the zips and `SHA256SUMS` as a draft
 requests keep them as workflow artifacts.
 
 Download `metis-<version>-<platform>.zip` and `SHA256SUMS`, then check
-and unzip:
+and unzip. Linux and macOS:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS    # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 unzip metis-<version>-<platform>.zip
 ```
 
-On Windows, compare `Get-FileHash metis-<version>-windows_amd64.zip` with
-the line in `SHA256SUMS`.
+Windows (PowerShell): compare the hash with the line in `SHA256SUMS`,
+then extract:
 
-### Unsigned binaries: macOS and Windows warnings
+```powershell
+Get-FileHash -Algorithm SHA256 metis-<version>-windows_amd64.zip
+Expand-Archive metis-<version>-windows_amd64.zip .    # or: tar -xf metis-<version>-windows_amd64.zip
+```
 
-The binaries are not code-signed or notarized. The OS marks files
-downloaded by a browser and may refuse to start them. Check the checksum
-first, then clear the mark.
+### macOS and Windows block the download
 
-macOS: Gatekeeper says `"metis" cannot be opened` or `"duckdb" Not
-Opened`. Remove the quarantine attribute from the unzipped folder (`-r`
-covers `metis`, `bin/duckdb` and the extensions):
+`metis` is not signed with a developer certificate and not notarized.
+The OS marks files downloaded by a browser, and may refuse to start
+`metis`. The bundled `bin/duckdb` and extensions may be blocked as well.
+Check the checksum first, then clear the mark on the folder you actually
+extracted. Its path may differ from the examples below (for example
+`~/Downloads/...`, or a ` 2` suffix if you downloaded it twice).
+
+macOS: needed if you extracted the zip in Finder or Safari did it for you
+(terminal `unzip` does not copy the mark), or if a dialog says `metis`
+"cannot be opened" or "could not be verified". Type the start of the
+command, then drag the folder into Terminal to fill in its path:
 
 ```sh
 xattr -dr com.apple.quarantine metis-<version>-osx_arm64
 ```
 
-Windows: SmartScreen shows "Windows protected your PC". Click
-**More info**, then **Run anyway**. To avoid the prompt, unblock the zip
-before you extract it, in PowerShell:
+Windows: in PowerShell, unblock every file in the extracted folder,
+including `bin\duckdb.exe` and the extensions:
 
 ```powershell
-Unblock-File metis-<version>-windows_amd64.zip
+Get-ChildItem -Recurse -File metis-<version>-windows_amd64 | Unblock-File
 ```
 
-or right-click the zip, **Properties**, tick **Unblock**, **OK**. If you
-already extracted it, unblock the folder:
-
-```powershell
-Get-ChildItem -Recurse metis-<version>-windows_amd64 | Unblock-File
-```
+If you start `metis.exe` by double-clicking it in Explorer and SmartScreen
+shows "Windows protected your PC", click **More info**, then
+**Run anyway**. With Smart App Control on, Windows may block unsigned
+files with no such button.
 
 ## Use
 
