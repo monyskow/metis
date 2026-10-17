@@ -20,7 +20,7 @@ import (
 var embedded embed.FS
 
 // Version is the Duck-UI release tag, set at build time with
-// -ldflags "-X github.com/marcin-onyskow/metis/internal/ui.Version=...".
+// -ldflags "-X github.com/monyskow/metis/internal/ui.Version=...".
 var Version = ""
 
 // FS returns the Duck-UI bundle with index.html at its root. Dotfiles are

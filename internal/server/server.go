@@ -23,8 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/marcin-onyskow/metis/internal/engine"
-	"github.com/marcin-onyskow/metis/internal/workspace"
+	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/workspace"
 )
 
 // Engine is the part of engine.Engine the server needs.

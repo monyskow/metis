@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/marcin-onyskow/metis/internal/engine"
-	"github.com/marcin-onyskow/metis/internal/server"
-	"github.com/marcin-onyskow/metis/internal/workspace"
+	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/server"
+	"github.com/monyskow/metis/internal/workspace"
 )
 
 // These tests run the real DuckDB with httpserver. They need METIS_HOME to

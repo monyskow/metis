@@ -1,3 +1,3 @@
-module github.com/marcin-onyskow/metis
+module github.com/monyskow/metis
 
 go 1.24
