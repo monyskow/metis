@@ -45,7 +45,8 @@ type Options struct {
 	snapshot func(*workspace.Workspace) (workspace.Snapshot, error)
 }
 
-// Statuses of runs, stages and scripts.
+// Statuses of runs, stages and scripts. They appear in the log and the JSON
+// report and are part of the stable format.
 const (
 	StatusOK        = "ok"
 	StatusFailed    = "failed"
@@ -53,8 +54,15 @@ const (
 	StatusCancelled = "cancelled"
 )
 
+// SchemaVersion is the version of the JSON report format. Adding a key keeps
+// it; renaming or removing a key, or changing a value's type or meaning,
+// bumps it. The format is described in docs/architecture.md ("Stable
+// interface") and pinned by testdata/report-schema.golden.
+const SchemaVersion = 1
+
 // Report is written to logs/run-<ts>.json.
 type Report struct {
+	SchemaVersion int           `json:"schema_version"`
 	ToolVersion   string        `json:"tool_version"`
 	DuckDBVersion string        `json:"duckdb_version"`
 	Platform      string        `json:"platform"`
@@ -164,6 +172,7 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 	defer func() { _ = logFile.Close() }()
 
 	rep := &Report{
+		SchemaVersion: SchemaVersion,
 		ToolVersion:   opt.ToolVersion,
 		DuckDBVersion: opt.DuckDBVersion,
 		Platform:      opt.Platform,

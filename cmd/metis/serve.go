@@ -83,7 +83,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	sources, err := ws.SourcesFile(*env)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return workspaceExit(err)
 	}
 	key, err := uiserver.LoadOrCreateKey(filepath.Join(ws.Root, uiserver.KeyFile))
 	if err != nil {
@@ -93,24 +93,27 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	ref := &engineRef{}
 	h, err := uiserver.New(uiFS(), ref, uiserver.Options{Key: key, Log: stderr})
 	if err != nil {
+		// A binary without the UI bundle is an install problem.
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return exitFailed
 	}
 	// Listen before the engine starts, which can take long: a busy port
 	// fails at once and the port is ours while sources.sql runs.
 	ln, err := net.Listen("tcp", net.JoinHostPort(server.Host, strconv.Itoa(*port)))
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: UI port: %v\n", err)
-		if *port != 0 {
-			fmt.Fprintln(stderr, "metis: pick another -port, or leave it out for a free one")
+		if *port == 0 {
+			return exitFailed // no free port: no argument can fix that
 		}
+		fmt.Fprintln(stderr, "metis: pick another -port, or leave it out for a free one")
 		return exitUsage
 	}
 	defer func() { _ = ln.Close() }()
+	// A missing engine is an install problem, as in metis run.
 	eng, err := engine.Locate()
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return exitFailed
 	}
 
 	died := make(chan error, 1)

@@ -130,18 +130,218 @@ SET extension_directory = '<tool>/extensions'; ...   -- offline settings, see be
   inside a stage run at the same time. `logs/run-<ts>.json` holds tool
   version, DuckDB version, platform, sources file, and per stage and script:
   status, start, end, exit code, and the data changes. This is the lineage
-  record.
+  record. Its format is in [Stable interface](#stable-interface).
 - Ordering: scripts are grouped by numeric prefix. Stages run in order.
   Scripts inside a stage run concurrently, up to `--parallel` (default:
   number of CPUs, capped at 4). After a failure no new script starts;
   running ones finish; the rest of the run is reported as skipped.
 - Cancellation: SIGINT/CTRL+C or SIGTERM kills all child processes.
-- Exit codes: 0 all ok, 1 a script failed or the run could not start
-  (engine missing, `logs/` or `data/` not writable), 2 bad arguments (not
-  a workspace, unknown script, missing sources file), 130 cancelled.
+- Exit codes: see [Stable interface](#stable-interface).
 
 No parsing of SQL happens in metis. Splitting a big table across workers is
 the user's job: two scripts with different `WHERE` clauses in the same stage.
+
+## Stable interface
+
+Exit codes, the log line format and the JSON report are frozen: cron jobs,
+scheduled tasks and scripts that read the report depend on them. This
+section is the one place they are described; the README links here. Tests
+pin them, so an accidental change fails CI:
+
+| Test | Pins |
+|---|---|
+| `TestExitCodeContract` (`cmd/metis`) | the four exit code values |
+| `TestRun`, `TestServeArgs`, `TestRunExit`, ... (`cmd/metis`) | which situation gives which code |
+| `TestLogFormatContract` (`internal/runner`) | every metis log line, golden file `internal/runner/testdata/log-format.golden` |
+| `TestReportSchemaContract` (`internal/runner`) | every report key and its JSON type, golden file `internal/runner/testdata/report-schema.golden` |
+| `TestStatusContract` (`internal/runner`) | the status words |
+
+An intended change updates the golden files (`go test ./internal/runner
+-run Contract -update`), this section, and for the report the schema
+version (see below).
+
+### Exit codes
+
+The same for every command.
+
+| Code | Meaning | When |
+|---|---|---|
+| 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `-h`. `serve`: stopped with CTRL+C or SIGTERM after the UI was up |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; a workspace file cannot be read (permission, I/O). `serve`: the same engine and file problems, the UI not embedded in the binary, the engine failed to start, the engine died with no terminal to restart it, the UI server failed, no free port. `doctor`: problems found. `init`: files cannot be created |
+| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter` or `-port`, not a workspace (no `sources*.sql`), `sources.<env>.sql` missing, unknown script, no script matches the stage filter, a script path with a quote. `serve`: the `-port` given is taken |
+| 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
+
+Rule of thumb: 2 means changing the command line (or the workspace files
+it names) fixes it; anything else that goes wrong is 1. Codes outside
+this table come from the OS, not from metis: a second CTRL+C or a
+SIGKILL ends the process at once, and a Unix shell reports 128 plus the
+signal number (130 for SIGINT, 137 for SIGKILL). On Windows, ending a
+task from Task Scheduler kills metis the same way. In both cases no
+report is written.
+
+Output streams: `metis run` writes its log lines to stdout. Errors that
+stop a command before it runs (exit 2, or 1 before the first stage) go to
+stderr as `metis: <message>`; no log or report is written then.
+
+### Log format
+
+Each run writes `<workspace>/logs/run-<ts>.log`. `<ts>` is the local start
+time as `YYYYMMDD-HHMMSS`; a second run in the same second gets
+`run-<ts>-2`, and so on. `run-<ts>` is the run id. The same lines go to
+stdout. UTF-8, each line ends with `\n`. There are two kinds of lines:
+
+```
+HH:MM:SS metis: <message>       metis itself, local time
+[<script name>] <text>          output of that script's DuckDB process
+```
+
+`<script name>` is the file name without `.sql` (`10_extract_erp`). The
+`<text>` is DuckDB's own output (echoed SQL, timings, errors) and is not
+part of the contract. Lines never mix inside a line, but lines of scripts
+running in parallel interleave.
+
+metis messages:
+
+```
+run <run id> in <workspace>, sources <file>, <n> stage(s), parallel <n>
+stage <n>: <n> script(s)
+start <script>
+<script>: <error>                                  DuckDB could not be started
+<status> <script> (exit <code>) in <duration>
+stage <n>: snapshot of data/ failed: <error>
+stage <n> <status> in <duration>, <n> data file(s) changed
+run <run id> <status> in <duration>, report logs/<run id>.json
+```
+
+- `<script>` is the path relative to the workspace with forward slashes.
+- `<status>` is `ok`, `failed` or `cancelled`. Skipped scripts and stages
+  get no line; they are in the report.
+- `<code>` is DuckDB's exit code, `-1` when it was killed or did not start.
+- `<duration>` is Go's duration format, rounded to milliseconds: `850ms`,
+  `1.5s`, `2m3.25s`.
+- The last line of a run that started is always the `run ... in ...,
+  report ...` line. To find the result of a run without JSON:
+  `grep ' metis: run run-' logs/run-<ts>.log | tail -n 1`.
+
+New message kinds may be added. The ones above keep their wording.
+
+Example (a failing second stage, parallel 1):
+
+```
+02:30:00 metis: run run-20261017-023000 in /srv/etl/shop, sources sources.prod.sql, 3 stage(s), parallel 1
+02:30:00 metis: stage 10: 1 script(s)
+02:30:00 metis: start scripts/10_a.sql
+[10_a] COPY (FROM erp.orders) TO 'data/raw/orders.parquet';
+[10_a] Run Time (s): real 1.204 user 0.900 sys 0.100
+02:30:01 metis: ok scripts/10_a.sql (exit 0) in 1.31s
+02:30:01 metis: stage 10 ok in 1.33s, 1 data file(s) changed
+02:30:01 metis: stage 20: 2 script(s)
+02:30:01 metis: start scripts/20_b.sql
+[20_b] Binder Error: Table "order" does not exist!
+02:30:01 metis: failed scripts/20_b.sql (exit 1) in 95ms
+02:30:01 metis: stage 20 failed in 101ms, 0 data file(s) changed
+02:30:01 metis: run run-20261017-023000 failed in 1.44s, report logs/run-20261017-023000.json
+```
+
+### JSON report
+
+Each run that started writes `<workspace>/logs/run-<ts>.json`, with the
+same `<ts>` as its log, when the run ends: also when it failed or was
+cancelled. Indented UTF-8 JSON.
+
+```json
+{
+  "schema_version": 1,
+  "tool_version": "0.3.0",
+  "duckdb_version": "v1.5.0",
+  "platform": "linux_amd64",
+  "workspace": "/srv/etl/shop",
+  "sources": "sources.prod.sql",
+  "status": "failed",
+  "start": "2026-10-17T02:30:00.012345678+02:00",
+  "end": "2026-10-17T02:30:01.456789012+02:00",
+  "log": "logs/run-20261017-023000.log",
+  "stages": [
+    {
+      "stage": 10,
+      "status": "ok",
+      "start": "2026-10-17T02:30:00.020000000+02:00",
+      "end": "2026-10-17T02:30:01.350000000+02:00",
+      "scripts": [
+        {
+          "script": "scripts/10_a.sql",
+          "status": "ok",
+          "exit_code": 0,
+          "start": "2026-10-17T02:30:00.030000000+02:00",
+          "end": "2026-10-17T02:30:01.340000000+02:00",
+          "duration_ms": 1310
+        }
+      ],
+      "data_changes": [
+        { "path": "data/raw/orders.parquet", "op": "created", "size": 48213 }
+      ]
+    },
+    {
+      "stage": 20,
+      "status": "failed",
+      "start": "2026-10-17T02:30:01.350000000+02:00",
+      "end": "2026-10-17T02:30:01.451000000+02:00",
+      "scripts": [
+        { "script": "scripts/20_b.sql", "status": "failed", "exit_code": 1,
+          "start": "2026-10-17T02:30:01.355000000+02:00",
+          "end": "2026-10-17T02:30:01.450000000+02:00", "duration_ms": 95 },
+        { "script": "scripts/20_c.sql", "status": "skipped", "exit_code": -1, "duration_ms": 0 }
+      ],
+      "data_changes": []
+    },
+    {
+      "stage": 30,
+      "status": "skipped",
+      "start": "0001-01-01T00:00:00Z",
+      "end": "0001-01-01T00:00:00Z",
+      "scripts": [
+        { "script": "scripts/30_d.sql", "status": "skipped", "exit_code": -1, "duration_ms": 0 }
+      ],
+      "data_changes": null
+    }
+  ]
+}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `schema_version` | number | Report format version, currently `1` |
+| `tool_version` | string | metis version, `dev` for a local build |
+| `duckdb_version` | string | DuckDB version, `v1.5.0` |
+| `platform` | string | DuckDB platform, `linux_amd64`; empty when unknown |
+| `workspace` | string | Absolute workspace path, OS separators |
+| `sources` | string | Sources file used, relative to the workspace |
+| `status` | string | `ok`, `failed` or `cancelled`; matches the exit code 0, 1, 130 |
+| `start`, `end` | string | RFC 3339 time with local offset and fraction |
+| `log` | string | The run's log, relative to the workspace, forward slashes |
+| `stages` | array | Every selected stage in run order, skipped ones included |
+| `stages[].stage` | number | Stage number (the script prefix) |
+| `stages[].status` | string | `ok`, `failed`, `cancelled` or `skipped` |
+| `stages[].start`, `.end` | string | As above; `0001-01-01T00:00:00Z` for a skipped stage |
+| `stages[].scripts` | array | Scripts of the stage, sorted by path |
+| `stages[].scripts[].script` | string | Path relative to the workspace, forward slashes |
+| `stages[].scripts[].status` | string | `ok`, `failed`, `cancelled` or `skipped` |
+| `stages[].scripts[].exit_code` | number | DuckDB's exit code; `-1` when killed, not started or skipped |
+| `stages[].scripts[].start`, `.end` | string | As above; absent for a skipped script |
+| `stages[].scripts[].duration_ms` | number | Wall time in milliseconds; `0` when skipped |
+| `stages[].data_changes` | array or null | Files under `data/` created, modified or deleted during the stage, sorted by path. `[]` for none; `null` when not measured (stage skipped, or a snapshot of `data/` failed) |
+| `stages[].data_changes[].path` | string | Path relative to the workspace, forward slashes |
+| `stages[].data_changes[].op` | string | `created`, `modified` or `deleted` |
+| `stages[].data_changes[].size` | number | Size in bytes, after the change (before it for `deleted`) |
+
+Compatibility rules:
+
+- New keys may appear without a version change. Readers ignore keys they
+  do not know.
+- Renaming or removing a key, or changing a value's type or meaning, bumps
+  `schema_version`.
+- Reports written before `schema_version` existed (metis before issue #14)
+  have the same keys otherwise; treat a missing `schema_version` as 1.
 
 ## `metis serve`
 

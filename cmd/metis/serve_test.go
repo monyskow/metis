@@ -88,8 +88,8 @@ func TestServeMissingUI(t *testing.T) {
 	withUI(t, fstest.MapFS{})
 	var stdout, stderr bytes.Buffer
 	code := run(context.Background(), []string{"serve", "-w", newWorkspace(t)}, &stdout, &stderr)
-	if code != exitUsage {
-		t.Errorf("code = %d, want %d", code, exitUsage)
+	if code != exitFailed {
+		t.Errorf("code = %d, want %d", code, exitFailed)
 	}
 	if !strings.Contains(stderr.String(), "build it with scripts/build.sh") {
 		t.Errorf("stderr = %q", &stderr)
@@ -117,8 +117,8 @@ func TestServeBusyPort(t *testing.T) {
 	}
 }
 
-// Without an engine, serve fails after taking the UI port and must give it
-// back.
+// Without an engine, serve exits 1, as run does. It fails after taking the
+// UI port and must give it back.
 func TestServeNoEngineFreesPort(t *testing.T) {
 	withUI(t, fakeUI)
 	t.Setenv(engine.HomeEnv, t.TempDir())
@@ -126,8 +126,8 @@ func TestServeNoEngineFreesPort(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	code := run(context.Background(), []string{"serve", "-w", newWorkspace(t), "-port", strconv.Itoa(port)}, &stdout, &stderr)
-	if code != exitUsage {
-		t.Errorf("code = %d, want %d (stderr: %s)", code, exitUsage, &stderr)
+	if code != exitFailed {
+		t.Errorf("code = %d, want %d (stderr: %s)", code, exitFailed, &stderr)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"slices"
@@ -23,12 +24,13 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-// Exit codes, stable for cron and the task scheduler.
+// Exit codes, frozen for cron and the task scheduler. The contract is in
+// docs/architecture.md ("Stable interface"); TestExitCodeContract pins it.
 const (
 	exitOK        = 0
-	exitFailed    = 1 // a script failed, run could not start (I/O, engine), or doctor found a problem
-	exitUsage     = 2 // bad arguments, not a workspace; serve: engine missing
-	exitCancelled = 130
+	exitFailed    = 1   // a script failed, the command could not start (engine or UI missing, I/O error), or doctor found a problem
+	exitUsage     = 2   // bad arguments: unknown command or flag, not a workspace, missing sources file, unknown script
+	exitCancelled = 130 // interrupted (CTRL+C, SIGTERM) before the work was done
 )
 
 const usage = `metis: portable SQL workbench and ETL runner on DuckDB
@@ -214,6 +216,16 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 		args = args[1:]
 	}
 	return append(pos, rest...), nil
+}
+
+// workspaceExit maps an error about a workspace file to an exit code: a
+// missing file is a bad argument, a permission or I/O error is not.
+func workspaceExit(err error) int {
+	var pe *fs.PathError
+	if errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist) {
+		return exitFailed
+	}
+	return exitUsage
 }
 
 // parseExit maps a flag parse error to an exit code: -h is not an error.

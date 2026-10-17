@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -159,6 +160,41 @@ func TestRunNoEngine(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "duckdb not found") {
 		t.Errorf("stderr = %q", &stderr)
+	}
+}
+
+// The exit codes are a public contract (docs/architecture.md, "Stable
+// interface"): cron jobs and scheduled tasks test them. Changing one breaks
+// them.
+func TestExitCodeContract(t *testing.T) {
+	for name, c := range map[string]struct{ got, want int }{
+		"ok":        {exitOK, 0},
+		"failed":    {exitFailed, 1},
+		"usage":     {exitUsage, 2},
+		"cancelled": {exitCancelled, 130},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s = %d, frozen at %d", name, c.got, c.want)
+		}
+	}
+}
+
+func TestWorkspaceExit(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"plain error", errors.New("sources.prod.sql not found"), exitUsage},
+		{"missing file", &fs.PathError{Op: "stat", Path: "sources.sql", Err: fs.ErrNotExist}, exitUsage},
+		{"permission denied", &fs.PathError{Op: "stat", Path: "sources.sql", Err: fs.ErrPermission}, exitFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := workspaceExit(tt.err); got != tt.want {
+				t.Errorf("workspaceExit = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }
 
