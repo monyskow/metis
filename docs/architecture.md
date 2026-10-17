@@ -430,7 +430,11 @@ httpserver dependency can be dropped. Keep the UI integration thin.
 
 Checked 2026-10-16 on osx_arm64 with DuckDB v1.5.6, mssql `d35b617`,
 httpserver `ff40b66`, Duck-UI v2.4.0 (release tarball), SQL Server 2022 in
-Docker. linux and windows are not checked yet.
+Docker. On linux_amd64, linux_arm64 and windows_amd64 the release
+workflow checks offline `LOAD` of all six extensions (linux with no
+network at all), `-init NUL` on Windows, `metis run` and the Duck-UI flow
+through `/api/`; SQL Server, the type list and the 10M-row numbers are not
+repeated there yet (#2).
 
 **Verdict: go** for Duck-UI + httpserver, with the `/api/` proxy, the
 strict CSP and the response cap described under `metis serve`.
