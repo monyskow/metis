@@ -180,7 +180,8 @@ this table come from the OS, not from metis: a second CTRL+C or a
 SIGKILL ends the process at once, and a Unix shell reports 128 plus the
 signal number (130 for SIGINT, 137 for SIGKILL). On Windows, ending a
 task from Task Scheduler kills metis the same way. In both cases no
-report is written.
+report is written. Closing the console window on Windows counts as
+SIGTERM (see [Shutdown on Windows](#shutdown-on-windows)).
 
 Output streams: `metis run` writes its log lines to stdout. Errors that
 stop a command before it runs (exit 2, or 1 before the first stage) go to
@@ -496,7 +497,8 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    after 3 s are cut). A running query ends with the engine, so its request
    does too: exit within about 2 s. Exit code 0. A second CTRL+C exits at
    once; the engine then sees its stdin close and exits on its own, after
-   a running query at worst.
+   a running query at worst (on Windows the job object ends it at once,
+   see [Shutdown on Windows](#shutdown-on-windows)).
 6. When stdin is a terminal, typing `r` and Enter restarts the engine:
    the only way to cancel a stuck query (issue #8). sources.sql runs again,
    temp tables and `SET` settings are lost. The UI has no restart button.
@@ -517,6 +519,45 @@ the terminal prefixed with `duckdb: `. `metis serve` writes no log file;
 
 On a server, the user reaches the UI through an SSH tunnel. metis never
 binds anything but loopback. A `-host` flag is deliberately absent in v1.
+
+### Shutdown on Windows
+
+Windows has no signals and does not end child processes with their
+parent, so two things differ from unix (issue #37). Both apply to every
+duckdb.exe metis starts, in `metis serve` and in `metis run`:
+
+- **Own console.** duckdb.exe starts with `CREATE_NO_WINDOW`: a hidden
+  console of its own. A console sends CTRL+C, CTRL+BREAK and the close
+  event to every process attached to it, and duckdb.exe dies at once on
+  CTRL+BREAK and on a closed window. Sharing metis's console, it would die
+  at the same moment metis gets the signal, and `metis serve` could report
+  that as an engine crash. Now only metis stops it.
+- **Job object.** metis puts each duckdb.exe into a job object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. metis holds the only handle, so
+  the engine (and anything it started with `.shell`) is killed when metis
+  ends, however it ends. Without it a duckdb.exe in the middle of a query
+  kept running after metis was killed. The browser opener is not in the
+  job, so a browser metis started stays open.
+
+How metis ends on Windows:
+
+| Event | Go sees | Result |
+|---|---|---|
+| CTRL+C or CTRL+BREAK in the console | `os.Interrupt` | as CTRL+C on unix: `serve` exits 0, `run` exits 130 and writes the log and report |
+| Closing the console window, logoff, shutdown | `SIGTERM` | as SIGTERM on unix. Windows kills the process after about 5 s; the engine is stopped within 2 s, before that |
+| `taskkill /PID` without `/F` | nothing | refused: taskkill can only close windows, and metis has none ("can only be terminated forcefully") |
+| `taskkill /F`, End task in Task Scheduler or Task Manager | nothing | metis is killed, no report. The job object kills duckdb.exe with it |
+
+The restart key works on a Windows console: `term.IsTerminal` sees the
+console, and `r` and Enter arrive as `r\r\n`, which the reader trims.
+
+`TestWindowsShutdown` (`cmd/metis`, real engine, windows_amd64 in the
+release workflow) pins this: CTRL+BREAK to `serve` (exit 0, UI port
+closed, no duckdb.exe left) and to `run` (exit 130, report status
+`cancelled`, no duckdb.exe left), a hard kill of `run` in the middle of a
+query (no duckdb.exe left), and the restart key typed into a real console.
+It sends CTRL+BREAK with `GenerateConsoleCtrlEvent` to metis started in a
+new process group; CTRL+C cannot be sent to one process group only.
 
 ### Limits of this mode
 
