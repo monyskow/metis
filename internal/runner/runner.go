@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,10 @@ type Options struct {
 	ToolVersion   string
 	DuckDBVersion string
 	Platform      string
+
+	// snapshot walks data/; nil means workspace.SnapshotData. Tests set it
+	// to count walks.
+	snapshot func(*workspace.Workspace) (workspace.Snapshot, error)
 }
 
 // Statuses of runs, stages and scripts.
@@ -98,10 +103,23 @@ func DefaultParallel() int {
 // errors. Test with errors.Is.
 var ErrUsage = errors.New("usage error")
 
+// usageError keeps the original message, unlike errors.Join, and matches
+// both ErrUsage and the wrapped error.
 type usageError struct{ err error }
 
 func (e usageError) Error() string   { return e.err.Error() }
 func (e usageError) Unwrap() []error { return []error{e.err, ErrUsage} }
+
+// argError marks a workspace error as a usage error, unless it is a file
+// system error (permission denied, I/O error) and not a missing file:
+// workspace returns those as *fs.PathError.
+func argError(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return usageError{err}
+}
 
 // Run executes the workspace. It returns an error only when the run could not
 // start or the report could not be written; script failures are in the
@@ -115,11 +133,11 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 	}
 	sources, err := ws.SourcesFile(opt.Env)
 	if err != nil {
-		return nil, usageError{err}
+		return nil, argError(err)
 	}
 	scripts, err := ws.Scripts(opt.Paths)
 	if err != nil {
-		return nil, usageError{err}
+		return nil, argError(err)
 	}
 	stages := filterStages(workspace.GroupStages(scripts), opt.Stages)
 	if len(stages) == 0 {
@@ -162,6 +180,10 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 		sources: sources,
 		sink:    sink{lineout.NewSink(io.MultiWriter(opt.Out, logFile))},
 		par:     opt.Parallel,
+		walk:    opt.snapshot,
+	}
+	if r.walk == nil {
+		r.walk = (*workspace.Workspace).SnapshotData
 	}
 	r.sink.logf("run %s in %s, sources %s, %d stage(s), parallel %d",
 		base, ws.Root, sources, len(stages), opt.Parallel)
@@ -197,6 +219,7 @@ type run struct {
 	sources string
 	sink    sink
 	par     int
+	walk    func(*workspace.Workspace) (workspace.Snapshot, error)
 }
 
 // stage runs one stage. before is the snapshot of data/ taken at the end of
@@ -210,7 +233,7 @@ func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (
 		var err error
 		// On error before stays nil: a partial snapshot would report bogus
 		// changes.
-		if before, err = takeSnap(r.ws, nil); err != nil {
+		if before, err = r.takeSnap(ctx, nil); err != nil {
 			r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
 		}
 	}
@@ -249,7 +272,7 @@ func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (
 		}
 	}
 
-	after, err := takeSnap(r.ws, before)
+	after, err := r.takeSnap(ctx, before)
 	if err != nil {
 		r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
 	} else if before != nil {

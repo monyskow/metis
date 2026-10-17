@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/runner"
 )
 
@@ -145,6 +146,19 @@ func TestRunInit(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "nothing to create") {
 		t.Errorf("stdout = %q", &stdout)
+	}
+}
+
+// A missing engine is an install problem, so metis run exits 1, not 2.
+func TestRunNoEngine(t *testing.T) {
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"run", "-w", newWorkspace(t)}, &stdout, &stderr)
+	if code != exitFailed {
+		t.Errorf("code = %d, want %d (stderr: %s)", code, exitFailed, &stderr)
+	}
+	if !strings.Contains(stderr.String(), "duckdb not found") {
+		t.Errorf("stderr = %q", &stderr)
 	}
 }
 

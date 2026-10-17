@@ -127,11 +127,24 @@ func runFake() int {
 			_ = os.MkdirAll(filepath.Dir(arg), 0o755)
 			_ = os.WriteFile(arg, []byte("data:"+script), 0o644)
 		case "samesize":
-			if st, err := os.Stat(arg); err == nil {
-				b, _ := os.ReadFile(arg)
-				slices.Reverse(b)
-				_ = os.WriteFile(arg, b, 0o644)
-				_ = os.Chtimes(arg, st.ModTime(), st.ModTime())
+			st, err := os.Stat(arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
+			}
+			b, err := os.ReadFile(arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
+			}
+			slices.Reverse(b)
+			if err := os.WriteFile(arg, b, 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
+			}
+			if err := os.Chtimes(arg, st.ModTime(), st.ModTime()); err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
 			}
 		case "remove":
 			_ = os.Remove(arg)

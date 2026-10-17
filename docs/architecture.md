@@ -120,7 +120,13 @@ SET extension_directory = '<tool>/extensions'; ...   -- offline settings, see be
   it is not a terminal, so an error message can appear a few lines before
   the echo of the statement that caused it.
 - Before and after each stage, metis snapshots `data/` (path, size,
-  mtime). The diff is recorded per stage, not per script, because scripts
+  mtime). The snapshot after one stage is the snapshot before the next, so
+  `data/` is walked once per stage boundary. Files written within a few
+  seconds of a snapshot also get a SHA-256 of their content: a same-size
+  rewrite inside one mtime tick (FAT, some network shares) would otherwise
+  look unchanged. Older files are never read. A share whose clock runs
+  behind the local clock by more than that window can still hide such a
+  rewrite. The diff is recorded per stage, not per script, because scripts
   inside a stage run at the same time. `logs/run-<ts>.json` holds tool
   version, DuckDB version, platform, sources file, and per stage and script:
   status, start, end, exit code, and the data changes. This is the lineage
@@ -130,8 +136,9 @@ SET extension_directory = '<tool>/extensions'; ...   -- offline settings, see be
   number of CPUs, capped at 4). After a failure no new script starts;
   running ones finish; the rest of the run is reported as skipped.
 - Cancellation: SIGINT/CTRL+C or SIGTERM kills all child processes.
-- Exit codes: 0 all ok, 1 a script failed, 2 bad arguments or setup
-  (not a workspace, engine missing), 130 cancelled.
+- Exit codes: 0 all ok, 1 a script failed or the run could not start
+  (engine missing, `logs/` or `data/` not writable), 2 bad arguments (not
+  a workspace, unknown script, missing sources file), 130 cancelled.
 
 No parsing of SQL happens in metis. Splitting a big table across workers is
 the user's job: two scripts with different `WHERE` clauses in the same stage.

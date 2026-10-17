@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -26,13 +27,17 @@ func writeData(t *testing.T, ws *workspace.Workspace, rel, body string, mtime ti
 	}
 }
 
+func testRun(ws *workspace.Workspace) *run {
+	return &run{ws: ws, walk: (*workspace.Workspace).SnapshotData}
+}
+
 func TestTakeSnapHashesOnlyRacyFiles(t *testing.T) {
 	t.Parallel()
 	ws := testWS(t, nil)
 	writeData(t, ws, "data/raw/old.csv", "old", time.Now().Add(-time.Hour))
 	writeData(t, ws, "data/raw/new.csv", "new", time.Now())
 
-	s, err := takeSnap(ws, nil)
+	s, err := testRun(ws).takeSnap(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,12 +65,12 @@ func TestDiffSnapsSameSizeAndMtime(t *testing.T) {
 			ws := testWS(t, nil)
 			mt := time.Now()
 			writeData(t, ws, "data/mart/x.parquet", "AAA", mt)
-			before, err := takeSnap(ws, nil)
+			before, err := testRun(ws).takeSnap(context.Background(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			writeData(t, ws, "data/mart/x.parquet", tt.rewrite, mt)
-			after, err := takeSnap(ws, before)
+			after, err := testRun(ws).takeSnap(context.Background(), before)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -87,19 +92,20 @@ func TestTakeSnapRehashesFilesHashedBefore(t *testing.T) {
 	ws := testWS(t, nil)
 	old := time.Now().Add(-time.Hour)
 	writeData(t, ws, "data/raw/x.csv", "AAA", old)
-	before, err := takeSnap(ws, nil)
+	before, err := testRun(ws).takeSnap(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Pretend the file was racy when the stage started.
-	h, err := hashFile(filepath.Join(ws.Root, "data/raw/x.csv"))
+	// Pretend the file was racy when the stage started, an hour ago.
+	h, err := hashFile(context.Background(), filepath.Join(ws.Root, "data/raw/x.csv"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	before.hashes["data/raw/x.csv"] = h
+	before.at = old
 
 	writeData(t, ws, "data/raw/x.csv", "BBB", old)
-	after, err := takeSnap(ws, before)
+	after, err := testRun(ws).takeSnap(context.Background(), before)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,26 +127,23 @@ func TestRunDetectsSameSizeRewrite(t *testing.T) {
 	}
 }
 
-// Not parallel: it swaps the package-level snapshotData hook. Parallel tests
-// only resume after all sequential tests are done.
 func TestRunWalksDataOncePerStageBoundary(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	walks := 0
-	orig := snapshotData
-	snapshotData = func(w *workspace.Workspace) (workspace.Snapshot, error) {
+	count := func(w *workspace.Workspace) (workspace.Snapshot, error) {
 		mu.Lock()
 		walks++
 		mu.Unlock()
-		return orig(w)
+		return w.SnapshotData()
 	}
-	defer func() { snapshotData = orig }()
 
 	ws := testWS(t, map[string]string{
 		"scripts/10_a.sql": "-- fake: write data/raw/a.parquet\n",
 		"scripts/20_b.sql": "-- fake: write data/raw/b.parquet\n",
 		"scripts/30_c.sql": "",
 	})
-	rep := mustRun(t, ws, Options{})
+	rep := mustRun(t, ws, Options{snapshot: count})
 	if rep.Status != StatusOK {
 		t.Fatalf("status = %s", rep.Status)
 	}
@@ -184,4 +187,77 @@ func TestRunErrorKinds(t *testing.T) {
 			t.Errorf("rep = %+v, want nil", rep)
 		}
 	})
+}
+
+// The re-hash chain ends after one boundary: a file hashed at a snapshot
+// whose time is long after the file's mtime is not read again.
+func TestTakeSnapRehashChainEnds(t *testing.T) {
+	t.Parallel()
+	old := time.Now().Add(-time.Hour)
+	tests := []struct {
+		name   string
+		prevAt time.Time
+		want   bool
+	}{
+		{"racy at prev snapshot", old.Add(time.Second), true},
+		{"not racy at prev snapshot", time.Now(), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ws := testWS(t, nil)
+			writeData(t, ws, "data/raw/x.csv", "AAA", old)
+			prev, err := testRun(ws).takeSnap(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prev.hashes["data/raw/x.csv"] = [32]byte{1}
+			prev.at = tt.prevAt
+			s, err := testRun(ws).takeSnap(context.Background(), prev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, got := s.hashes["data/raw/x.csv"]; got != tt.want {
+				t.Errorf("hashed = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTakeSnapStopsHashingWhenCancelled(t *testing.T) {
+	t.Parallel()
+	ws := testWS(t, nil)
+	writeData(t, ws, "data/raw/new.csv", "new", time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s, err := testRun(ws).takeSnap(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.files["data/raw/new.csv"]; !ok {
+		t.Error("walk skipped the file")
+	}
+	if len(s.hashes) != 0 {
+		t.Errorf("hashes = %d after cancel, want 0", len(s.hashes))
+	}
+	if _, err := hashFile(ctx, filepath.Join(ws.Root, "data/raw/new.csv")); !errors.Is(err, context.Canceled) {
+		t.Errorf("hashFile err = %v, want context.Canceled", err)
+	}
+}
+
+func TestRunPermissionErrorIsNotUsage(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs Unix permissions and a non-root user")
+	}
+	ws := testWS(t, map[string]string{"locked/10_a.sql": ""})
+	locked := filepath.Join(ws.Root, "locked")
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(locked, 0o755) }()
+	_, err := Run(context.Background(), fakeEngine{}, ws, Options{Paths: []string{"locked/10_a.sql"}})
+	if err == nil || errors.Is(err, ErrUsage) || !errors.Is(err, os.ErrPermission) {
+		t.Errorf("err = %v, want a permission error that is not ErrUsage", err)
+	}
 }
