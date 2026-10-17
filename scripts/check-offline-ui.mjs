@@ -498,11 +498,17 @@ class UI {
     }
     log("waiting for the UI to boot");
     await this.click(await this.waitFor("SQL query card", card, 120_000));
-    await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 30_000));
-    await this.type(SQL);
-    await this.waitFor("SQL in the editor", `e.classList.contains("cm-content") && e.innerText.includes("metis-offline-")`, 10_000);
-    // A click that lands while the editor is still settling runs nothing
-    // (seen once on windows_amd64). The query is harmless to run again.
+    // A click into the editor while it is still settling leaves it without
+    // focus, and the typed text goes nowhere (seen on windows_amd64 and
+    // linux_arm64). Click and type again until the text is there.
+    const typed = `e.classList.contains("cm-content") && e.innerText.includes("metis-offline-")`;
+    for (let attempt = 1; !(await this.center(typed)); attempt++) {
+      if (attempt > 5) throw new Error("UI: the SQL editor takes no input");
+      await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 30_000));
+      await this.type(SQL);
+      for (const deadline = Date.now() + 2_000; Date.now() < deadline && !(await this.center(typed)); ) await sleep(250);
+    }
+    // The same may happen to the Run click. The query is harmless to repeat.
     for (let attempt = 1; attempt <= 3; attempt++) {
       log(`running ${SQL}${attempt > 1 ? ` (attempt ${attempt})` : ""}`);
       await this.click(await this.waitFor("Run button", `(e.title || "").startsWith("Run the selection")`, 10_000));
