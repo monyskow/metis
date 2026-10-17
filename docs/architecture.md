@@ -579,10 +579,15 @@ Source: community-extensions `description.yml` for `mssql` (v0.2.5) and
 - Credentials from the environment need no metis feature: DuckDB's
   `getenv()` works inside `CREATE SECRET`, and `ATTACH '' AS x (TYPE mssql,
   SECRET s)` uses the secret. `ATTACH` itself accepts only a literal string.
-  The extension must be loaded (`LOAD mssql;`) before `CREATE SECRET`. The
-  script echo shows `getenv('...')`, not the value, and `duckdb_secrets()`
-  redacts the password. Checked on DuckDB v1.5.6 with mssql against SQL
-  Server 2022; postgres secrets accept `getenv()` too (#12, 2026-10-17).
+  `CREATE SECRET` does not autoload the extension, so `LOAD mssql;` comes
+  first (a plain `ATTACH ... (TYPE mssql)` does autoload it). Like the rest
+  of `sources.sql`, none of it is echoed to the log. Checked on DuckDB
+  v1.5.6 with mssql against SQL Server 2022; postgres secrets accept
+  `getenv()` too (#12, 2026-10-17).
+- `getenv()` hides the password from files, not from SQL: `metis serve`
+  and `metis run` pass the environment to DuckDB, so any script or UI
+  query can `SELECT getenv(...)`. Same exposure as a password in
+  `sources.sql`, which DuckDB can read from disk.
 - `${VAR}` substitution by metis (from the environment and an optional
   `.env`) stays the one allowed addition if `getenv()` ever falls short.
   Not implemented. No other templating.
