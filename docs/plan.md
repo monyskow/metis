@@ -76,8 +76,8 @@ runs a query over a 10M-row mssql table. Open: linux and windows runs.
 ## M3: Workspace polish (2 to 4 days)
 
 - `--env` selection of `sources.<env>.sql`.
-- Decide on `${VAR}` substitution based on real need; implement only if
-  M0 to M2 showed it is required.
+- `${VAR}` substitution: not needed. DuckDB's `getenv()` inside
+  `CREATE SECRET` covers credentials from the environment (#12).
 - `.gitignore` template, example scripts for incremental load
   (watermark plus anti join) and for a two-worker split of a big table.
 - Exit codes and log format stable enough for cron and the Windows task

@@ -57,7 +57,8 @@ on a server reached over SSH. Not a team portal.
   stores state outside the workspace. Upgrading the tool is replacing a zip.
 - **Plain DuckDB SQL, no DSL.** The only text transformation metis may ever
   apply to a script is `${VAR}` substitution from the environment, and only
-  if it proves necessary.
+  if it proves necessary. So far it has not: DuckDB's `getenv()` inside
+  `CREATE SECRET` covers credentials (#12).
 - **Offline by construction.** No CDN, no telemetry, no extension downloads
   at runtime. Everything is in the zip. Internet is needed once, on the
   build machine.

@@ -105,6 +105,29 @@ exit codes, log line format and report schema are frozen and described in
 [examples/shop](examples/shop) is a four-stage workspace over SQLite and
 Parquet that runs without network.
 
+### Credentials
+
+`sources.sql` and `sources.<env>.sql` are git-ignored, so a password can
+sit in them. To keep it out of the file, read it from an environment
+variable with DuckDB's `getenv()` inside a secret, and attach through the
+secret. `ATTACH` itself only takes a literal string, so `getenv()` cannot
+go there directly.
+
+```sql
+LOAD mssql;  -- needed before CREATE SECRET; ATTACH alone would load it
+CREATE SECRET erp_secret (
+    TYPE mssql,
+    HOST getenv('ERP_HOST'), PORT 1433, DATABASE 'erp',
+    USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS')
+);
+ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
+```
+
+The log shows the text `getenv('ERP_PASS')`, not the value. A missing
+variable is an empty string, and the run fails with `Field 'password'
+cannot be empty`. Postgres secrets (`TYPE postgres`) accept `getenv()` as
+well.
+
 ## Scheduled runs
 
 `metis run` is made for cron and the Windows Task Scheduler. What to know
@@ -122,6 +145,9 @@ first:
 - **No environment needed.** metis finds DuckDB next to its own binary, so
   `PATH` does not matter. Call metis by its full path. Set `METIS_HOME`
   only if the `metis` binary does not sit in the tool folder.
+- **Credentials from the environment.** If `sources.sql` reads passwords
+  with `getenv()` ([Credentials](#credentials)), set those variables in the
+  wrapper script or the task. Schedulers start with almost no environment.
 - **No overlap protection.** If a run is still going when the next one is
   due, both run. Space the schedule out, or use a lock (below).
 - **No log cleanup.** Old logs stay in `logs/` until you delete them.
