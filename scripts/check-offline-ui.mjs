@@ -40,8 +40,8 @@
 // clicks, console messages and exceptions) and serve.log.
 // Exit codes: 0 ok, 1 the check failed, 2 setup error.
 //
-// On Windows there is no SIGTERM: serve is stopped with taskkill /T /F and a
-// clean shutdown is not checked.
+// On Windows there is no SIGTERM: serve is stopped with taskkill /T /F. A
+// clean shutdown (CTRL+BREAK) is checked by TestWindowsShutdown in cmd/metis.
 
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -717,7 +717,7 @@ function withTimeout(promise, ms) {
 
 // stopServe ends metis serve. On unix it sends SIGTERM and expects exit code
 // 0; Windows has no SIGTERM, so the whole process tree (metis and duckdb) is
-// killed and a clean shutdown is not checked.
+// killed; TestWindowsShutdown in cmd/metis checks the clean shutdown there.
 async function stopServe(serve, failures) {
   if (process.platform === "win32") {
     try {
@@ -726,7 +726,7 @@ async function stopServe(serve, failures) {
       // already gone
     }
     await withTimeout(serve.exited, 15_000);
-    log("windows: serve killed with taskkill, clean shutdown not checked");
+    log("windows: serve killed with taskkill; clean shutdown is checked by TestWindowsShutdown");
     return;
   }
   serve.p.kill("SIGTERM");
@@ -842,7 +842,7 @@ async function main() {
     return 2;
   }
   if (failures.length) return 1;
-  const stopped = process.platform === "win32" ? "serve killed (clean shutdown not checked)" : "serve stopped cleanly";
+  const stopped = process.platform === "win32" ? "serve killed (clean shutdown: TestWindowsShutdown)" : "serve stopped cleanly";
   console.log(`\nOK: no outbound request from the UI, ${stopped}`);
   return 0;
 }

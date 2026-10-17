@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/monyskow/metis/internal/engine"
@@ -72,7 +73,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "doctor":
 		return cmdDoctor(ctx, args[1:], stdout, stderr)
 	case "version", "-version", "--version":
-		return cmdVersion(ctx, stdout)
+		return cmdVersion(ctx, stdout, stderr)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
@@ -148,6 +149,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	// A missing or broken engine is an install problem, not a bad argument:
 	// no flag of metis run points at it.
+	endChildrenWithMetis(stderr)
 	eng, err := engine.Locate()
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
@@ -168,6 +170,21 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return runExit(rep, err)
 }
 
+var childrenOnce sync.Once
+
+// endChildrenWithMetis makes every process metis starts from now on end
+// when metis does (a job object on Windows, a no-op elsewhere). Commands
+// that start the engine call it after their arguments are checked and
+// before the first engine starts. A failure is a warning: an idle engine
+// still ends when its stdin closes.
+func endChildrenWithMetis(stderr io.Writer) {
+	childrenOnce.Do(func() {
+		if err := killChildrenOnExit(); err != nil {
+			fmt.Fprintf(stderr, "metis: warning: duckdb may keep running if metis is killed: %v\n", err)
+		}
+	})
+}
+
 // runExit maps the result of runner.Run to an exit code. Only argument
 // errors are usage errors; I/O errors (logs/ not writable, data/ folders not
 // creatable) are failures.
@@ -186,8 +203,9 @@ func runExit(rep *runner.Report, err error) int {
 	}
 }
 
-func cmdVersion(ctx context.Context, stdout io.Writer) int {
+func cmdVersion(ctx context.Context, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "metis %s\n", version)
+	endChildrenWithMetis(stderr)
 	eng, err := engine.Locate()
 	if err != nil {
 		fmt.Fprintf(stdout, "duckdb: %v\n", err)
