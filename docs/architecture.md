@@ -165,7 +165,11 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
    - `/api/` reverse-proxied to the httpserver port. The UI talks to one
      origin, the API port is never used by the browser directly, and metis
      can enforce a response size cap (see limits).
-   - The headers from Duck-UI's `serve.json` (COOP, COEP), SPA fallback to
+   - The COOP and COEP headers, hardcoded in metis
+     (`Cross-Origin-Opener-Policy: same-origin`,
+     `Cross-Origin-Embedder-Policy: credentialless`, as in upstream
+     `serve.json`, which is a separate release asset and not in the `dist`
+     tarball), SPA fallback to
      `index.html`, and a stricter CSP than upstream: no `https:` anywhere,
      no CDN in `script-src`, `connect-src 'self' data: blob:`. The browser
      itself then refuses any outbound request.

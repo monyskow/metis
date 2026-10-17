@@ -29,8 +29,12 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	sub := func(k, v string) { fmt.Fprintf(stdout, "  %-18s %s\n", k, v) }
 
 	row("metis", version)
-	// The UI is only needed by serve, so a missing bundle is not a problem.
+	// A dev build from go build has no UI, which is fine. A release build
+	// without it cannot serve.
 	row("ui", uiStatus())
+	if !ui.Available() && version != "dev" {
+		ok = false
+	}
 	eng, err := engine.Locate()
 	if eng != nil {
 		row("home", eng.Home)
