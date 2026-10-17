@@ -111,7 +111,7 @@ cp "$UI_CACHE/LICENSE.md" "$OUT/LICENSES/duck-ui-LICENSE.md"
 cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt" "$OUT/LICENSES/"
 
 LDFLAGS="-s -w -X main.version=$VERSION"
-LDFLAGS="$LDFLAGS -X github.com/marcin-onyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
+LDFLAGS="$LDFLAGS -X github.com/monyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
 CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$ARCH" \
   go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/metis$EXE" ./cmd/metis
 

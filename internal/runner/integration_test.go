@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/marcin-onyskow/metis/internal/engine"
-	"github.com/marcin-onyskow/metis/internal/runner"
-	"github.com/marcin-onyskow/metis/internal/workspace"
+	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/runner"
+	"github.com/monyskow/metis/internal/workspace"
 )
 
 // TestShopExample runs the real DuckDB over examples/shop. It needs METIS_HOME

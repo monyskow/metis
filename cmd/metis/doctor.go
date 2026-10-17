@@ -8,9 +8,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/marcin-onyskow/metis/internal/engine"
-	"github.com/marcin-onyskow/metis/internal/ui"
-	"github.com/marcin-onyskow/metis/internal/workspace"
+	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/ui"
+	"github.com/monyskow/metis/internal/workspace"
 )
 
 // cmdDoctor prints what metis knows about the tool folder and the workspace.

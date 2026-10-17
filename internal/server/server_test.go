@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/marcin-onyskow/metis/internal/workspace"
+	"github.com/monyskow/metis/internal/workspace"
 )
 
 func TestMain(m *testing.M) {
