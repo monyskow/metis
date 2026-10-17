@@ -96,8 +96,9 @@ metis run -env prod             # sources.prod.sql instead of sources.sql
 ```
 
 Each run writes `logs/run-<timestamp>.log` and `logs/run-<timestamp>.json`.
-Exit codes: 0 ok, 1 a script failed, 2 bad arguments or setup, 130
-cancelled.
+Exit codes of `metis run`: 0 ok, 1 a script failed or the run could not
+start (engine missing, `logs/` or `data/` not writable), 2 bad arguments
+(not a workspace, unknown script, missing sources file), 130 cancelled.
 
 [examples/shop](examples/shop) is a four-stage workspace over SQLite and
 Parquet that runs without network.
