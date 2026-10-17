@@ -67,9 +67,9 @@ func runFake() int {
 	}
 	var (
 		dump, bindfail, token string
-		bindfailN           int
-		noload, hang, first bool
-		exitAfter           time.Duration
+		bindfailN             int
+		noload, hang, first   bool
+		exitAfter             time.Duration
 	)
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
