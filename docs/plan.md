@@ -94,9 +94,9 @@ runs a query over a 10M-row mssql table. Open: linux and windows runs.
   clean shutdown.
 - osx_amd64 is not shipped: no upstream mssql build, and SQL Server is the
   core use case (#18, decided 2026-10-17).
-- Smoke test on a clean VM per OS with the network disabled.
-- Document macOS quarantine (`xattr -d com.apple.quarantine`) and
-  Windows SmartScreen. Code signing is a separate, later decision.
+- Smoke test on a clean VM per OS with the network disabled (#19).
+- Done (#20): document macOS quarantine (`xattr -d com.apple.quarantine`)
+  and Windows SmartScreen. Code signing is a separate, later decision.
 
 Status 2026-10-17: the matrix runs in `.github/workflows/release.yml` on
 pull requests that touch the build, on manual runs and on tags `v*` (draft
