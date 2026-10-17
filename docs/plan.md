@@ -90,7 +90,8 @@ runs a query over a 10M-row mssql table. Open: linux and windows runs.
   smoke `metis run` against SQLite and Parquet, zips, publishes with
   checksums. Where the runner has Chrome, it also runs
   `node scripts/check-offline-ui.mjs -dist <folder>` on the assembled
-  folder.
+  folder. On Windows it kills serve's process tree and does not check a
+  clean shutdown.
 - Decide on osx_amd64: ship without mssql with a clear note, or skip.
 - Smoke test on a clean VM per OS with the network disabled.
 - Document macOS quarantine (`xattr -d com.apple.quarantine`) and
