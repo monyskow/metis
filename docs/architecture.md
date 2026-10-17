@@ -250,7 +250,8 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
 
    Expected console noise with this CSP: the in-browser engine's fetch of
    the `excel` and `ducklake` WASM extensions from `extensions.duckdb.org` is
-   blocked (connect-src); Duck-UI logs it and continues. One `script-src`
+   blocked (connect-src), and sometimes `autocomplete` too when the editor
+   asks for completions; Duck-UI logs it and continues. One `script-src`
    eval report comes from a library probing `Function("")` inside
    try/catch (zod's JIT check); it falls back without eval.
    `/databases/manifest.json` (sample datasets) is not in the tarball and
