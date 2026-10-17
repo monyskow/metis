@@ -357,7 +357,7 @@ func TestRunStdinReadsSourcesBeforeEcho(t *testing.T) {
 	if iPre != 0 {
 		t.Errorf("preamble must come first, stdin:\n%s", in)
 	}
-	if !(iPre < iSrc && iSrc < iEcho && iEcho < iScript) {
+	if iPre >= iSrc || iSrc >= iEcho || iEcho >= iScript {
 		t.Errorf("want preamble < sources < .echo on < script, got %d %d %d %d\n%s", iPre, iSrc, iEcho, iScript, in)
 	}
 	if !strings.Contains(in, "tmp") {
@@ -486,7 +486,7 @@ func TestRunReportJSON(t *testing.T) {
 		{"created data/mart/c.parquet", "modified data/raw/a.parquet"},
 		{},
 	} {
-		if g := paths(got.Stages[i].DataChanges); !slices.Equal(g, want) && !(len(g) == 0 && len(want) == 0) {
+		if g := paths(got.Stages[i].DataChanges); !slices.Equal(g, want) && (len(g) != 0 || len(want) != 0) {
 			t.Errorf("stage[%d] data_changes = %v, want %v", i, g, want)
 		}
 	}

@@ -87,7 +87,7 @@ func runFake() int {
 			f, err := os.OpenFile(recordFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 			if err == nil {
 				fmt.Fprintf(f, "%s %d %d\n", filepath.Base(script), start.UnixNano(), time.Now().UnixNano())
-				f.Close()
+				_ = f.Close()
 			}
 		}
 		return code
