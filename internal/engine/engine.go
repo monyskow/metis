@@ -97,7 +97,27 @@ func (e *Engine) Command(ctx context.Context, dir string, args ...string) *exec.
 	cmd := exec.CommandContext(ctx, e.Bin, append(base, args...)...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 5 * time.Second
+	prepare(cmd)
 	return cmd
+}
+
+// Start starts cmd, a command from Command, and ties it to metis: on
+// Windows a process metis started does not end when metis does, so it goes
+// into a job object that dies with metis. Elsewhere it is cmd.Start.
+func Start(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	tie(cmd.Process)
+	return nil
+}
+
+// Run is Start followed by Wait.
+func Run(cmd *exec.Cmd) error {
+	if err := Start(cmd); err != nil {
+		return err
+	}
+	return cmd.Wait()
 }
 
 // Version returns the DuckDB version tag, for example "v1.5.6".
