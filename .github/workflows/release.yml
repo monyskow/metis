@@ -151,15 +151,16 @@ jobs:
           echo "CHROME=$chrome" >>"$GITHUB_ENV"
       - name: Offline UI check
         run: node scripts/check-offline-ui.mjs -dist "$DIST"
-        env: # node's tmpdir(), so a failure's screenshot can be uploaded
+        env: # node's tmpdir(), so a failure's diagnostics can be uploaded
           TMPDIR: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+      # Screenshot, DOM, console timeline and requests of a failed UI flow.
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: offline-ui-${{ matrix.platform }}
-          path: ${{ runner.temp }}/metis-offline-*/shot.png
+          name: offline-ui-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/metis-offline-*/diag/
           if-no-files-found: ignore
 
       - name: Package

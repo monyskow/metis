@@ -33,14 +33,18 @@
 //            script:URL      add <script src=URL> to the UI page
 //            inline          add an inline <script> to the UI page
 //            eval            run setTimeout("...") (string eval) in the UI page
-//   -keep    keep the temp folder (workspace, browser profile, screenshot)
+//   -keep    keep the temp folder (workspace, browser profile, diagnostics)
+// When the UI flow fails, the temp folder is kept and diag/ in it holds
+// shot.png, dom.html, state.json (URL, localStorage, page text),
+// requests.txt (pending and failed requests), trace.txt (timeline of steps,
+// clicks, console messages and exceptions) and serve.log.
 // Exit codes: 0 ok, 1 the check failed, 2 setup error.
 //
 // On Windows there is no SIGTERM: serve is stopped with taskkill /T /F and a
 // clean shutdown is not checked.
 
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { arch, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -73,7 +77,15 @@ const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = (...a) => console.log("check-offline-ui:", ...a);
+// trace is a timeline of the run (our steps, console messages, exceptions,
+// failed requests) for the diagnostics written when the UI flow fails.
+const t0 = Date.now();
+const trace = [];
+const note = (kind, text) => trace.push(`${((Date.now() - t0) / 1000).toFixed(3).padStart(8)}s ${kind} ${text}`);
+const log = (...a) => {
+  console.log("check-offline-ui:", ...a);
+  note("step", a.join(" "));
+};
 
 class SetupError extends Error {}
 
@@ -340,6 +352,32 @@ class Recorder {
     this.known = [];
     this.evalIssues = 0;
     this.evalConsole = 0;
+    this.inflight = new Map(); // session:requestId -> {url, type, at}
+    this.failed = [];
+  }
+
+  // started, finished and failedReq track requests for the diagnostics.
+  started(key, type, url) {
+    this.inflight.set(key, { url, type, at: Date.now() });
+  }
+
+  finished(key) {
+    this.inflight.delete(key);
+  }
+
+  failedReq(key, why) {
+    const r = this.inflight.get(key);
+    this.inflight.delete(key);
+    if (!r) return;
+    this.failed.push(`${r.type} ${r.url}: ${why}`);
+    note("request-failed", `${r.type} ${r.url}: ${why}`);
+  }
+
+  // requestReport lists requests still open and those that failed.
+  requestReport() {
+    const now = Date.now();
+    const open = [...this.inflight.values()].map((r) => `${((now - r.at) / 1000).toFixed(1)}s ${r.type} ${r.url}`);
+    return `pending (${open.length}):\n${open.join("\n")}\n\nfailed (${this.failed.length}):\n${this.failed.join("\n")}\n`;
   }
 
   request(kind, url, method) {
@@ -406,6 +444,13 @@ async function attachAll(cdp, rec) {
       }
       case "Network.requestWillBeSent":
         rec.request(p.type || "request", p.request.url, p.request.method);
+        rec.started(`${sid}:${p.requestId}`, p.type || "request", p.request.url);
+        break;
+      case "Network.loadingFinished":
+        rec.finished(`${sid}:${p.requestId}`);
+        break;
+      case "Network.loadingFailed":
+        rec.failedReq(`${sid}:${p.requestId}`, p.blockedReason || p.corsErrorStatus?.corsError || p.errorText);
         break;
       case "Network.webSocketCreated":
         rec.request("websocket", p.url);
@@ -415,10 +460,19 @@ async function attachAll(cdp, rec) {
         break;
       case "Log.entryAdded":
         rec.logText(p.entry.text);
+        note(`log.${p.entry.level}`, `${p.entry.text}${p.entry.url ? ` (${p.entry.url})` : ""}`);
         break;
-      case "Runtime.consoleAPICalled":
-        rec.logText(p.args.map((a) => a.value ?? a.description ?? "").join(" "));
+      case "Runtime.consoleAPICalled": {
+        const text = p.args.map((a) => a.value ?? a.description ?? "").join(" ");
+        rec.logText(text);
+        note(`console.${p.type}`, text);
         break;
+      }
+      case "Runtime.exceptionThrown": {
+        const d = p.exceptionDetails;
+        note("exception", d.exception?.description || d.text);
+        break;
+      }
       case "Page.javascriptDialogOpening":
         // Duck-UI asks before unload; an open dialog blocks headless Chrome.
         cdp.send("Page.handleJavaScriptDialog", { accept: true }, sid).catch(() => {});
@@ -473,6 +527,11 @@ class UI {
   }
 
   async click(at) {
+    const what = await this.eval(`(() => {
+      const e = document.elementFromPoint(${at[0]}, ${at[1]});
+      return e ? e.tagName.toLowerCase() + " " + (e.textContent || "").trim().slice(0, 60) : "nothing";
+    })()`).catch(() => "?");
+    note("click", `(${Math.round(at[0])}, ${Math.round(at[1])}) on ${what}`);
     for (const type of ["mousePressed", "mouseReleased"]) {
       await this.cdp.send(
         "Input.dispatchMouseEvent",
@@ -516,7 +575,27 @@ class UI {
       await this.click(await this.waitFor("Create profile button", `e.textContent.trim() === "Create profile"`, 10_000));
     }
     log("waiting for the UI to boot");
-    await this.click(await this.waitFor("SQL query card", card, 120_000));
+    // Duck-UI shows its workspace as soon as the in-browser DuckDB is up,
+    // on the WASM connection. Only then does it switch to the metis
+    // connection, and while it connects it swaps the whole workspace for a
+    // spinner and builds it again. A click that lands in that gap is lost
+    // and no SQL tab opens (the windows_amd64 flake, #43); a query typed
+    // before the switch runs in the browser, not in metis. So wait until
+    // metis is the current connection: the switch is over by then.
+    const metis = `e.getAttribute("aria-label") === "Switch connection, current: " + window.env?.DUCK_UI_EXTERNAL_CONNECTION_NAME`;
+    await this.waitFor("metis connection", metis, 120_000);
+    log("connected to metis");
+    // If the card click still goes nowhere, click again rather than wait.
+    for (let attempt = 1; ; attempt++) {
+      await this.click(await this.waitFor("SQL query card", card, 30_000));
+      try {
+        await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 15_000);
+        break;
+      } catch (e) {
+        if (attempt === 3) throw e;
+        log(`no SQL editor after the card click, clicking it again (attempt ${attempt + 1})`);
+      }
+    }
     // A click into the editor while it is still settling leaves it without
     // focus, and the typed text goes nowhere or lands late (seen on
     // windows_amd64 and linux_arm64). So: clear, type, and require exactly
@@ -566,9 +645,24 @@ class UI {
     return this.eval(`${code}; 0`);
   }
 
-  async screenshot(file) {
+  // diagnose saves what the page looks like into dir: a screenshot, the
+  // DOM and some page state. Each part is best effort.
+  async diagnose(dir) {
     const r = await this.cdp.send("Page.captureScreenshot", { format: "png" }, this.sid).catch(() => null);
-    if (r) writeFileSync(file, Buffer.from(r.data, "base64"));
+    if (r) writeFileSync(join(dir, "shot.png"), Buffer.from(r.data, "base64"));
+    const dom = await this.eval(`document.documentElement.outerHTML.slice(0, 2_000_000)`).catch(() => null);
+    if (dom) writeFileSync(join(dir, "dom.html"), dom);
+    const state = await this.eval(`(() => {
+      const ls = {};
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        ls[k] = localStorage.getItem(k).slice(0, 500);
+      }
+      return { href: location.href, readyState: document.readyState, title: document.title,
+        crossOriginIsolated: self.crossOriginIsolated, localStorage: ls,
+        text: document.body?.innerText.slice(0, 5000) };
+    })()`).catch((e) => ({ error: e.message }));
+    writeFileSync(join(dir, "state.json"), JSON.stringify(state, null, 2));
   }
 }
 
@@ -626,7 +720,11 @@ async function check(opts, env, rec, proxyHits, failures) {
     if (rec.api === 0) failures.push("UI: no POST to /api/, the query did not reach metis");
   } catch (e) {
     failures.push(e.message);
-    await ui.screenshot(join(env.tmp, "shot.png"));
+    note("fail", e.message);
+    log(`diagnostics in ${env.diag}`);
+    mkdirSync(env.diag, { recursive: true });
+    await ui.diagnose(env.diag);
+    writeFileSync(join(env.diag, "requests.txt"), rec.requestReport());
     opts.keep = true;
   }
   for (const inj of opts.inject) {
@@ -653,6 +751,7 @@ async function main() {
     env.tmp = mkdtempSync(join(tmpdir(), "metis-offline-"));
     env.ws = join(env.tmp, "ws");
     env.profile = join(env.tmp, "chrome");
+    env.diag = join(env.tmp, "diag");
     await check(opts, env, rec, proxyHits, failures);
   } catch (e) {
     setupError = e;
@@ -664,8 +763,10 @@ async function main() {
     if (env.serve) {
       await stopServe(env.serve, failures);
       if (failures.length || setupError) console.log(`--- metis serve output\n${env.serve.output()}---`);
+      if (env.diag && existsSync(env.diag)) writeFileSync(join(env.diag, "serve.log"), env.serve.output());
     }
     env.proxy?.close();
+    if (env.diag && existsSync(env.diag)) writeFileSync(join(env.diag, "trace.txt"), `${trace.join("\n")}\n`);
   }
 
   for (const r of rec.offending) failures.push(`outbound request: ${r}`);
