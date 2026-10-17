@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -192,89 +191,6 @@ func TestWindowsShutdown(t *testing.T) {
 		checkEnded(t, after)
 		t.Logf("stderr of serve with a console:\n%s", m.stderr())
 	})
-
-	// Closing the console window: metis runs in a console of its own, and a
-	// helper posts WM_CLOSE to that console's window, as the X button does.
-	// The console then sends CTRL_CLOSE_EVENT, which Go delivers as SIGTERM,
-	// and Windows kills metis if it is not gone within about 5 s.
-	t.Run("serve console closed", func(t *testing.T) {
-		if !ui.Available() {
-			t.Skip("UI bundle not extracted; run scripts/build.sh")
-		}
-		ws := newWorkspace(t)
-		m := startMetisFlags(t, bin, home, nil, windows.CREATE_NEW_CONSOLE, "serve", "-w", ws, "-no-open")
-		var url string
-		select {
-		case url = <-m.match(serveURL.FindString):
-		case err := <-m.done:
-			t.Fatalf("metis serve exited: %v\n%s", err, m.stderr())
-		case <-time.After(2 * time.Minute):
-			t.Fatalf("no URL in output\n%s", m.stderr())
-		}
-		engines := m.engines(t)
-		helper := exec.Command(os.Args[0], "-test.run=^TestCloseConsoleHelper$")
-		helper.Env = append(os.Environ(), closeConsoleEnv+"="+strconv.Itoa(m.cmd.Process.Pid))
-		out, err := helper.CombinedOutput()
-		if err != nil || !strings.Contains(string(out), "posted WM_CLOSE") {
-			t.Fatalf("close console helper: %v\n%s", err, out)
-		}
-		t.Logf("helper: %s", out)
-		start := time.Now()
-		code := m.exitCode(t)
-		t.Logf("metis exited %d after %s; stderr:\n%s", code, time.Since(start).Round(time.Millisecond), m.stderr())
-		if code != exitOK {
-			t.Errorf("exit code %d, want %d", code, exitOK)
-		}
-		if !strings.Contains(m.stderr(), "metis: stopping") {
-			t.Error("metis did not stop on its own: no \"metis: stopping\"")
-		}
-		addr := strings.TrimSuffix(strings.TrimPrefix(url, "http://"), "/")
-		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-			_ = c.Close()
-			t.Error("UI port still open")
-		}
-		checkEnded(t, engines)
-	})
-}
-
-const closeConsoleEnv = "METIS_TEST_CLOSE_CONSOLE"
-
-var (
-	kernel32         = windows.NewLazySystemDLL("kernel32.dll")
-	freeConsole      = kernel32.NewProc("FreeConsole")
-	attachConsole    = kernel32.NewProc("AttachConsole")
-	getConsoleWindow = kernel32.NewProc("GetConsoleWindow")
-	postMessage      = windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
-	getClassName     = windows.NewLazySystemDLL("user32.dll").NewProc("GetClassNameW")
-)
-
-// TestCloseConsoleHelper posts WM_CLOSE to the console window of the
-// process in closeConsoleEnv. It runs as its own process because it must
-// attach to that console, and detaches before the close event comes.
-func TestCloseConsoleHelper(t *testing.T) {
-	pid, _ := strconv.Atoi(os.Getenv(closeConsoleEnv))
-	if pid == 0 {
-		t.Skip("helper process only")
-	}
-	_, _, _ = freeConsole.Call()
-	if r, _, err := attachConsole.Call(uintptr(pid)); r == 0 {
-		t.Fatalf("AttachConsole(%d): %v", pid, err)
-	}
-	hwnd, _, _ := getConsoleWindow.Call()
-	if hwnd == 0 {
-		_, _, _ = freeConsole.Call()
-		t.Fatal("console has no window")
-	}
-	var class [256]uint16
-	_, _, _ = getClassName.Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
-	const wmClose, wmSysCommand, scClose = 0x0010, 0x0112, 0xF060
-	r, _, err := postMessage.Call(hwnd, wmSysCommand, scClose, 0)
-	_, _, _ = freeConsole.Call()
-	if r == 0 {
-		t.Fatalf("PostMessage: %v", err)
-	}
-	_ = wmClose
-	fmt.Printf("posted WM_CLOSE to %#x, class %q\n", hwnd, windows.UTF16ToString(class[:]))
 }
 
 // startSlowRun starts metis run on a workspace whose stage 20 runs for a
@@ -387,19 +303,13 @@ func (l lockedBuilder) Write(p []byte) (int, error) {
 // the null device.
 func startMetis(t *testing.T, bin, home string, stdin *os.File, args ...string) *metisProc {
 	t.Helper()
-	return startMetisFlags(t, bin, home, stdin, windows.CREATE_NEW_PROCESS_GROUP, args...)
-}
-
-// startMetisFlags starts metis with the given process creation flags.
-func startMetisFlags(t *testing.T, bin, home string, stdin *os.File, flags uint32, args ...string) *metisProc {
-	t.Helper()
 	m := &metisProc{done: make(chan error, 1)}
 	m.cmd = exec.Command(bin, args...)
 	if stdin != nil {
 		m.cmd.Stdin = stdin
 	}
 	m.cmd.Env = append(os.Environ(), engine.HomeEnv+"="+home)
-	m.cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: flags}
+	m.cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 	m.cmd.Stderr = lockedBuilder{&m.mu, &m.errOut}
 	stdout, err := m.cmd.StdoutPipe()
 	if err != nil {

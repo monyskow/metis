@@ -553,8 +553,7 @@ How metis ends on Windows:
 | Event | Go sees | Result | Tested |
 |---|---|---|---|
 | CTRL+C or CTRL+BREAK in the console | `os.Interrupt` | as CTRL+C on unix: `serve` exits 0, `run` exits 130 and writes the log and report | CTRL+BREAK |
-| Closing the console window | `SIGTERM` | as SIGTERM on unix: `serve` exits 0. Windows kills the process if it is not gone after about 5 s; the engine is stopped within 2 s, before that | `serve` |
-| Logoff, shutdown | `SIGTERM` | expected as for a closed console window | no |
+| Closing the console window, logoff, shutdown | `SIGTERM` | expected: as SIGTERM on unix, `serve` exits 0. Go keeps the handler blocked until metis exits; Windows kills the process if it is not gone after about 5 s, and the engine is stopped within 2 s, before that. Anything left dies with the job | no, see below |
 | `taskkill /PID` without `/F` | nothing | refused: taskkill can only close windows, and metis has none ("can only be terminated forcefully") | yes |
 | `taskkill /F`, End task in Task Scheduler or Task Manager | nothing | metis is killed, no report. The job object kills duckdb.exe with it | `run`, hard kill |
 
@@ -565,14 +564,19 @@ console, and `r` and Enter arrive as `r\r\n`, which the reader trims.
 release workflow) pins the "Tested" column: CTRL+BREAK to `serve` (exit 0,
 UI port closed, no duckdb.exe left) and to `run` (exit 130, report status
 `cancelled`, no duckdb.exe left), a hard kill of `run` in the middle of a
-query (no duckdb.exe left), the restart key typed into a real console, and
-`serve` in a console of its own whose window gets `WM_CLOSE`, as from its
-X button (exit 0, no duckdb.exe left). An engine that ends with
+query (no duckdb.exe left), and the restart key typed into a real console.
+An engine that ends with
 `0xC000013A` fails it: it got the console event meant for metis. The test
 sends CTRL+BREAK with `GenerateConsoleCtrlEvent` to metis started in a new
 process group; CTRL+C cannot be sent to one process group only.
 `TestKillChildrenOnExit` checks the job: a child dies with metis, the
 browser opener does not.
+
+The closed console is not tested: there is no API to send
+`CTRL_CLOSE_EVENT`, and posting `WM_CLOSE` or `SC_CLOSE` to the console
+window does nothing on the GitHub runner, where a new console is a
+pseudo console (window class `PseudoConsoleWindow`). Its row describes
+what Go and Windows document, not a measurement.
 
 ### Limits of this mode
 
