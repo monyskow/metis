@@ -1,6 +1,9 @@
 /dist/
 /build/
 /spike/
+# Duck-UI bundle, extracted by scripts/build.sh
+/internal/ui/dist/*
+!/internal/ui/dist/.gitkeep
 *.duckdb
 *.wal
 .claude/settings.local.json

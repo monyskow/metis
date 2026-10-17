@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Assemble a metis distribution folder for one platform:
-#   dist/metis-<version>-<platform>/{metis, bin/duckdb, extensions/...}
+#   dist/metis-<version>-<platform>/{metis, bin/duckdb, extensions/..., LICENSES/}
+# The pinned Duck-UI bundle is extracted into internal/ui/dist and embedded.
 # Usage: scripts/build.sh [platform]   (default: the host, e.g. osx_arm64)
 # Needs network for the downloads; they are cached in build/cache.
 set -euo pipefail
@@ -41,13 +42,52 @@ VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
 CACHE="build/cache/$DUCKDB_VERSION/$PLATFORM"
 OUT="dist/metis-$VERSION-$PLATFORM"
 
-fetch() { # url dest
+sha256() { # file
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+# With a sha256, a cached file that does not match is fetched again, and a
+# download that does not match never enters the cache.
+fetch() { # url dest [sha256]
+  if [ -s "$2" ] && [ -n "${3:-}" ] && [ "$(sha256 "$2")" != "$3" ]; then
+    echo "stale $2, fetching again"
+    rm -f "$2"
+  fi
   if [ ! -s "$2" ]; then
     echo "fetch $1"
     curl -fsSL --retry 3 -o "$2.part" "$1"
+    if [ -n "${3:-}" ]; then
+      local got
+      got="$(sha256 "$2.part")"
+      if [ "$got" != "$3" ]; then
+        echo "checksum mismatch for $1: got $got, want $3" >&2
+        rm -f "$2.part"
+        exit 1
+      fi
+    fi
     mv "$2.part" "$2"
   fi
 }
+
+# Duck-UI: platform independent, embedded into the binary from internal/ui/dist.
+UI_CACHE="build/cache/duck-ui/$DUCKUI_VERSION"
+UI_TAR="duck-ui-$DUCKUI_VERSION-dist.tar.gz"
+UI_DIST=internal/ui/dist
+mkdir -p "$UI_CACHE"
+fetch "https://github.com/caioricciuti/duck-ui/releases/download/$DUCKUI_VERSION/$UI_TAR" \
+  "$UI_CACHE/$UI_TAR" "$DUCKUI_SHA256"
+fetch "https://raw.githubusercontent.com/caioricciuti/duck-ui/$DUCKUI_VERSION/LICENSE.md" \
+  "$UI_CACHE/LICENSE.md" "$DUCKUI_LICENSE_SHA256"
+find "$UI_DIST" -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
+tar -xzf "$UI_CACHE/$UI_TAR" -C "$UI_DIST"
+if [ ! -f "$UI_DIST/index.html" ]; then
+  echo "Duck-UI bundle has no index.html at its root: $UI_CACHE/$UI_TAR" >&2
+  exit 1
+fi
 
 mkdir -p "$CACHE"
 fetch "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/$CLI_ZIP" "$CACHE/$CLI_ZIP"
@@ -65,8 +105,14 @@ chmod +x "$OUT/bin/duckdb$EXE"
 for e in $CORE_EXTENSIONS $COMMUNITY_EXTENSIONS; do
   gunzip -c "$CACHE/$e.duckdb_extension.gz" > "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM/$e.duckdb_extension"
 done
+mkdir -p "$OUT/LICENSES"
+cp "$UI_CACHE/LICENSE.md" "$OUT/LICENSES/duck-ui-LICENSE.md"
+# Fonts bundled by Duck-UI.
+cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt" "$OUT/LICENSES/"
 
+LDFLAGS="-s -w -X main.version=$VERSION"
+LDFLAGS="$LDFLAGS -X github.com/marcin-onyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
 CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$ARCH" \
-  go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$OUT/metis$EXE" ./cmd/metis
+  go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/metis$EXE" ./cmd/metis
 
 echo "built $OUT"

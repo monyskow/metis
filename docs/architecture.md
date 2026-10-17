@@ -27,7 +27,7 @@ file server, workspace conventions and logging. All data work is DuckDB.
 | `metis` | CLI and supervisor, Go, static binary | Embeds the Duck-UI bundle with `embed` |
 | `bin/duckdb` | The engine | Pinned exact version, currently targeting DuckDB 1.5.x |
 | `extensions/` | Offline extension store | Layout `v<ver>/<platform>/<name>.duckdb_extension` |
-| Duck-UI | Web UI | MIT, built once from source into `dist/`, embedded |
+| Duck-UI | Web UI | MIT, pinned release `dist` tarball (version and SHA-256 in `versions.env`), embedded |
 | `httpserver` extension | HTTP API for the UI | Community extension, MIT, repo Query-farm/httpserver |
 | `mssql` extension | SQL Server over native TDS | Community extension, v0.2.x, hugr-lab |
 | workspace | User's scripts and data | Plain folder, see below |
@@ -165,7 +165,11 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
    - `/api/` reverse-proxied to the httpserver port. The UI talks to one
      origin, the API port is never used by the browser directly, and metis
      can enforce a response size cap (see limits).
-   - The headers from Duck-UI's `serve.json` (COOP, COEP), SPA fallback to
+   - The COOP and COEP headers, hardcoded in metis
+     (`Cross-Origin-Opener-Policy: same-origin`,
+     `Cross-Origin-Embedder-Policy: credentialless`, as in upstream
+     `serve.json`, which is a separate release asset and not in the `dist`
+     tarball), SPA fallback to
      `index.html`, and a stricter CSP than upstream: no `https:` anywhere,
      no CDN in `script-src`, `connect-src 'self' data: blob:`. The browser
      itself then refuses any outbound request.
