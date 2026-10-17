@@ -265,15 +265,24 @@ var (
 	errStartTimeout = errors.New("start timeout")
 )
 
+// tokenVar holds the token for the httpserve_start call only.
+const tokenVar = "metis_api_key"
+
 // input is the engine's stdin. The token travels here, not on the command
-// line, so other users cannot read it from the process list.
+// line, so other users cannot read it from the process list. It goes in
+// through a variable, so DuckDB never prints it: not in an error that quotes
+// the httpserve_start statement, and not in the result header, which goes to
+// Options.Log. httpserver keeps its own copy, so the variable is reset at
+// once.
 func (s *Server) input(port int) string {
 	return s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
 		".print " + markerPreamble + "\n" +
 		".read " + engine.Quote(s.sources) + "\n" +
 		".print " + markerSources + "\n" +
 		"LOAD httpserver;\n" +
-		fmt.Sprintf("SELECT httpserve_start(%s, %d, %s);\n", engine.Quote(Host), port, engine.Quote(s.token))
+		"SET VARIABLE " + tokenVar + " = " + engine.Quote(s.token) + ";\n" +
+		fmt.Sprintf("SELECT httpserve_start(%s, %d, getvariable('%s')) AS httpserver;\n", engine.Quote(Host), port, tokenVar) +
+		"RESET VARIABLE " + tokenVar + ";\n"
 }
 
 // killWait bounds how long kill waits for Wait after the kill signal. Wait

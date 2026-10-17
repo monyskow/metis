@@ -5,8 +5,8 @@ Scripts are plain DuckDB SQL, the hand-off format is Parquet, and the whole
 tool is one folder you unzip. See [docs/vision.md](docs/vision.md),
 [docs/architecture.md](docs/architecture.md) and [docs/plan.md](docs/plan.md).
 
-Status: M1. `metis init`, `metis run` and `metis doctor` work; `metis serve`
-comes in M2.
+Status: M2. `metis init`, `metis run`, `metis serve` and `metis doctor`
+work.
 
 ## Build
 
@@ -45,6 +45,42 @@ cancelled.
 
 [examples/shop](examples/shop) is a four-stage workspace over SQLite and
 Parquet that runs without network.
+
+## SQL in the browser
+
+```sh
+metis serve                     # workspace in the current folder
+metis serve -w my-workspace -env prod -port 8080 -no-open
+```
+
+`metis serve` runs `sources.sql` in one DuckDB process, serves
+[Duck-UI](https://github.com/caioricciuti/duck-ui) on `127.0.0.1` and opens
+the browser. Everything is offline: the UI is inside the `metis` binary.
+
+- CTRL+C (or SIGTERM) stops the UI and DuckDB. A second CTRL+C exits at once.
+- A query cannot be cancelled from the UI. Type `r` and Enter in the
+  terminal to restart DuckDB: the running query ends, `sources.sql` runs
+  again, temp tables and `SET` settings are lost.
+- If DuckDB dies, the UI shows an error until you restart it with `r`.
+  Without a terminal (a service, `nohup`), `metis serve` exits with 1.
+- `-port` picks the UI port; without it metis takes a free one. DuckDB's own
+  port is internal.
+
+### On a server: SSH tunnel
+
+`metis serve` listens on `127.0.0.1` only and has no flag to change that:
+DuckDB behind it can read every file and attached database the user can,
+so it must not be reachable from the network. To use it on a server,
+forward a local port over SSH:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 server    # then, on the server:
+metis serve -w my-workspace -no-open -port 8080
+```
+
+Open <http://127.0.0.1:8080> on your machine. The local port may differ
+from the server's (`-L 9000:127.0.0.1:8080` and http://127.0.0.1:9000):
+the UI takes its address from the browser's request.
 
 ## Development
 

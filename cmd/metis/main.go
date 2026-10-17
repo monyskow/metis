@@ -36,6 +36,7 @@ const usage = `metis: portable SQL workbench and ETL runner on DuckDB
 Usage:
   metis init <dir>              create a workspace
   metis run [flags] [scripts]   run scripts stage by stage
+  metis serve [flags]           open the SQL UI in the browser
   metis doctor [flags]          check the tool folder and the workspace
   metis version                 print versions
 
@@ -65,6 +66,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdInit(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(ctx, args[1:], stdout, stderr)
+	case "serve":
+		return cmdServe(ctx, args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(ctx, args[1:], stdout, stderr)
 	case "version", "-version", "--version":

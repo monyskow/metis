@@ -51,7 +51,8 @@ func (fakeEngine) Preamble(tempDir string) string {
 }
 
 var (
-	serveCall  = regexp.MustCompile(`httpserve_start\('([^']*)', (\d+), '([^']*)'\)`)
+	setToken   = regexp.MustCompile(`^SET VARIABLE metis_api_key = '([^']*)';$`)
+	serveCall  = regexp.MustCompile(`httpserve_start\('([^']*)', (\d+), getvariable\('metis_api_key'\)\)`)
 	readyQuery = regexp.MustCompile(`^SELECT '([^']*)' AS metis_ready$`)
 )
 
@@ -65,7 +66,7 @@ func runFake() int {
 		return 94
 	}
 	var (
-		dump, bindfail      string
+		dump, bindfail, token string
 		bindfailN           int
 		noload, hang, first bool
 		exitAfter           time.Duration
@@ -131,6 +132,8 @@ func runFake() int {
 				fmt.Fprintln(os.Stderr, "IO Error: Extension httpserver not found")
 				return 1
 			}
+		case setToken.MatchString(line):
+			token = setToken.FindStringSubmatch(line)[1]
 		case serveCall.MatchString(line):
 			m := serveCall.FindStringSubmatch(line)
 			if bindfail != "" {
@@ -145,7 +148,6 @@ func runFake() int {
 				fmt.Fprintln(os.Stderr, "Failed to start HTTP server on", m[1]+":"+m[2])
 				return 134
 			}
-			token := m[3]
 			go func() {
 				_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Header.Get(APIKeyHeader) != token {

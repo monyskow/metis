@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/monyskow/metis/internal/lineout"
 	"github.com/monyskow/metis/internal/workspace"
 )
 
@@ -149,7 +150,7 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 		eng:     eng,
 		ws:      ws,
 		sources: sources,
-		sink:    &sink{w: io.MultiWriter(opt.Out, logFile)},
+		sink:    sink{lineout.NewSink(io.MultiWriter(opt.Out, logFile))},
 		par:     opt.Parallel,
 	}
 	r.sink.logf("run %s in %s, sources %s, %d stage(s), parallel %d",
@@ -180,7 +181,7 @@ type run struct {
 	eng     Engine
 	ws      *workspace.Workspace
 	sources string
-	sink    *sink
+	sink    sink
 	par     int
 }
 
@@ -244,7 +245,7 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	res := ScriptReport{Script: s.Path, Start: time.Now()}
 	r.sink.logf("start %s", s.Path)
 
-	out := &prefixWriter{sink: r.sink, prefix: "[" + s.Name + "] "}
+	out := lineout.NewPrefixer(r.sink.Sink, "["+s.Name+"] ")
 	cmd := r.eng.Command(ctx, r.ws.Root)
 	cmd.Stdin = strings.NewReader(r.input(s))
 	cmd.Stdout, cmd.Stderr = out, out
