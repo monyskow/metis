@@ -46,7 +46,36 @@ unzip metis-<version>-<platform>.zip
 ```
 
 On Windows, compare `Get-FileHash metis-<version>-windows_amd64.zip` with
-the line in `SHA256SUMS`. The binaries are not signed.
+the line in `SHA256SUMS`.
+
+### Unsigned binaries: macOS and Windows warnings
+
+The binaries are not code-signed or notarized. The OS marks files
+downloaded by a browser and may refuse to start them. Check the checksum
+first, then clear the mark.
+
+macOS: Gatekeeper says `"metis" cannot be opened` or `"duckdb" Not
+Opened`. Remove the quarantine attribute from the unzipped folder (`-r`
+covers `metis`, `bin/duckdb` and the extensions):
+
+```sh
+xattr -dr com.apple.quarantine metis-<version>-osx_arm64
+```
+
+Windows: SmartScreen shows "Windows protected your PC". Click
+**More info**, then **Run anyway**. To avoid the prompt, unblock the zip
+before you extract it, in PowerShell:
+
+```powershell
+Unblock-File metis-<version>-windows_amd64.zip
+```
+
+or right-click the zip, **Properties**, tick **Unblock**, **OK**. If you
+already extracted it, unblock the folder:
+
+```powershell
+Get-ChildItem -Recurse metis-<version>-windows_amd64 | Unblock-File
+```
 
 ## Use
 
