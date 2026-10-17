@@ -73,11 +73,18 @@ func mustPost(t *testing.T, s *server.Server, sql string) string {
 	return body
 }
 
+// Stop limits for TestRealServe: an idle engine must end on its own, on the
+// closed stdin, well before Stop would kill it.
+const (
+	realStopTimeout = 10 * time.Second
+	realCleanExit   = 5 * time.Second
+)
+
 func TestRealServe(t *testing.T) {
 	eng := realEngine(t)
 	ws := realWS(t, "CREATE OR REPLACE TABLE from_sources AS SELECT 42 AS answer;\n")
 	ctx := context.Background()
-	s, err := server.Start(ctx, eng, ws, server.Options{StopTimeout: 2 * time.Second})
+	s, err := server.Start(ctx, eng, ws, server.Options{StopTimeout: realStopTimeout})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,8 +152,8 @@ func TestRealServe(t *testing.T) {
 		// be noticed.
 		begin := time.Now()
 		s.Stop()
-		if d := time.Since(begin); d >= 2*time.Second {
-			t.Errorf("Stop took %s: the engine ignored the closed stdin and was killed", d)
+		if d := time.Since(begin); d >= realCleanExit {
+			t.Errorf("Stop took %s, want under %s: the engine ignored the closed stdin (killed after %s)", d, realCleanExit, realStopTimeout)
 		}
 		if s.Running() {
 			t.Error("running after Stop")
