@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,10 @@ type Options struct {
 	ToolVersion   string
 	DuckDBVersion string
 	Platform      string
+
+	// snapshot walks data/; nil means workspace.SnapshotData. Tests set it
+	// to count walks.
+	snapshot func(*workspace.Workspace) (workspace.Snapshot, error)
 }
 
 // Statuses of runs, stages and scripts.
@@ -93,9 +98,32 @@ func DefaultParallel() int {
 	return min(runtime.NumCPU(), 4)
 }
 
+// ErrUsage marks errors from Run caused by bad arguments or workspace
+// contents (missing sources file, no matching scripts), as opposed to I/O
+// errors. Test with errors.Is.
+var ErrUsage = errors.New("usage error")
+
+// usageError keeps the original message, unlike errors.Join, and matches
+// both ErrUsage and the wrapped error.
+type usageError struct{ err error }
+
+func (e usageError) Error() string   { return e.err.Error() }
+func (e usageError) Unwrap() []error { return []error{e.err, ErrUsage} }
+
+// argError marks a workspace error as a usage error, unless it is a file
+// system error (permission denied, I/O error) and not a missing file:
+// workspace returns those as *fs.PathError.
+func argError(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return usageError{err}
+}
+
 // Run executes the workspace. It returns an error only when the run could not
 // start or the report could not be written; script failures are in the
-// report's Status.
+// report's Status. Errors caused by the arguments match ErrUsage.
 func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) (*Report, error) {
 	if opt.Out == nil {
 		opt.Out = io.Discard
@@ -105,19 +133,19 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 	}
 	sources, err := ws.SourcesFile(opt.Env)
 	if err != nil {
-		return nil, err
+		return nil, argError(err)
 	}
 	scripts, err := ws.Scripts(opt.Paths)
 	if err != nil {
-		return nil, err
+		return nil, argError(err)
 	}
 	stages := filterStages(workspace.GroupStages(scripts), opt.Stages)
 	if len(stages) == 0 {
-		return nil, errors.New("no scripts match the stage filter")
+		return nil, usageError{errors.New("no scripts match the stage filter")}
 	}
 	for _, s := range scripts {
 		if strings.Contains(s.Path, "'") {
-			return nil, fmt.Errorf("script path %s contains a quote", s.Path)
+			return nil, usageError{fmt.Errorf("script path %s contains a quote", s.Path)}
 		}
 	}
 	// COPY TO does not create folders, and data/ is usually not versioned.
@@ -152,16 +180,24 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 		sources: sources,
 		sink:    sink{lineout.NewSink(io.MultiWriter(opt.Out, logFile))},
 		par:     opt.Parallel,
+		walk:    opt.snapshot,
+	}
+	if r.walk == nil {
+		r.walk = (*workspace.Workspace).SnapshotData
 	}
 	r.sink.logf("run %s in %s, sources %s, %d stage(s), parallel %d",
 		base, ws.Root, sources, len(stages), opt.Parallel)
 
+	// The snapshot after one stage is the snapshot before the next one:
+	// nothing runs in between, so data/ is walked once per stage boundary.
+	var snap *dataSnap
 	for _, st := range stages {
 		if rep.Status != StatusOK {
 			rep.Stages = append(rep.Stages, skippedStage(st))
 			continue
 		}
-		sr := r.stage(ctx, st)
+		var sr StageReport
+		sr, snap = r.stage(ctx, st, snap)
 		rep.Stages = append(rep.Stages, sr)
 		if sr.Status != StatusOK {
 			rep.Status = sr.Status
@@ -183,17 +219,23 @@ type run struct {
 	sources string
 	sink    sink
 	par     int
+	walk    func(*workspace.Workspace) (workspace.Snapshot, error)
 }
 
-func (r *run) stage(ctx context.Context, st workspace.Stage) StageReport {
+// stage runs one stage. before is the snapshot of data/ taken at the end of
+// the previous stage, or nil to take a fresh one. It returns the snapshot
+// taken after the stage, nil when that failed.
+func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (StageReport, *dataSnap) {
 	sr := StageReport{Stage: st.Num, Status: StatusOK, Start: time.Now()}
 	r.sink.logf("stage %d: %d script(s)", st.Num, len(st.Scripts))
 
-	before, err := r.ws.SnapshotData()
-	if err != nil {
-		// A partial snapshot would report bogus changes.
-		before = nil
-		r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
+	if before == nil {
+		var err error
+		// On error before stays nil: a partial snapshot would report bogus
+		// changes.
+		if before, err = r.takeSnap(ctx, nil); err != nil {
+			r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
+		}
 	}
 
 	sr.Scripts = make([]ScriptReport, len(st.Scripts))
@@ -230,15 +272,16 @@ func (r *run) stage(ctx context.Context, st workspace.Stage) StageReport {
 		}
 	}
 
-	if after, err := r.ws.SnapshotData(); err != nil {
+	after, err := r.takeSnap(ctx, before)
+	if err != nil {
 		r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
 	} else if before != nil {
-		sr.DataChanges = workspace.Diff(before, after)
+		sr.DataChanges = diffSnaps(before, after)
 	}
 	sr.End = time.Now()
 	r.sink.logf("stage %d %s in %s, %d data file(s) changed",
 		st.Num, sr.Status, sr.End.Sub(sr.Start).Round(time.Millisecond), len(sr.DataChanges))
-	return sr
+	return sr, after
 }
 
 func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {

@@ -26,8 +26,8 @@ var version = "dev"
 // Exit codes, stable for cron and the task scheduler.
 const (
 	exitOK        = 0
-	exitFailed    = 1 // a script failed, or doctor found a problem
-	exitUsage     = 2 // bad arguments, not a workspace, engine missing
+	exitFailed    = 1 // a script failed, run could not start (I/O, engine), or doctor found a problem
+	exitUsage     = 2 // bad arguments, not a workspace; serve: engine missing
 	exitCancelled = 130
 )
 
@@ -133,15 +133,17 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return exitUsage
 	}
+	// A missing or broken engine is an install problem, not a bad argument:
+	// no flag of metis run points at it.
 	eng, err := engine.Locate()
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return exitFailed
 	}
 	ver, err := eng.Version(ctx)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return exitFailed
 	}
 	plat, _ := eng.Platform(ctx)
 
@@ -157,15 +159,22 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		if rep == nil {
-			return exitUsage
-		}
-		return exitFailed
 	}
-	switch rep.Status {
-	case runner.StatusOK:
+	return runExit(rep, err)
+}
+
+// runExit maps the result of runner.Run to an exit code. Only argument
+// errors are usage errors; I/O errors (logs/ not writable, data/ folders not
+// creatable) are failures.
+func runExit(rep *runner.Report, err error) int {
+	switch {
+	case errors.Is(err, runner.ErrUsage):
+		return exitUsage
+	case err != nil:
+		return exitFailed
+	case rep.Status == runner.StatusOK:
 		return exitOK
-	case runner.StatusCancelled:
+	case rep.Status == runner.StatusCancelled:
 		return exitCancelled
 	default:
 		return exitFailed

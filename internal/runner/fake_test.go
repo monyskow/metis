@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ import (
 //	-- fake: spam 100 tag            (100 lines, each written in two writes)
 //	-- fake: write data/raw/x.parquet
 //	-- fake: remove data/raw/x.parquet
+//	-- fake: samesize data/raw/x.parquet (rewrite, same size and mtime)
 //	-- fake: dumpstdin <file>        (copy the received stdin to <file>)
 //	-- fake: record <file>           (append "name startNs endNs" at exit)
 //	-- fake: fail 3                  (exit with code 3)
@@ -124,6 +126,26 @@ func runFake() int {
 		case "write":
 			_ = os.MkdirAll(filepath.Dir(arg), 0o755)
 			_ = os.WriteFile(arg, []byte("data:"+script), 0o644)
+		case "samesize":
+			st, err := os.Stat(arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
+			}
+			b, err := os.ReadFile(arg)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
+			}
+			slices.Reverse(b)
+			if err := os.WriteFile(arg, b, 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
+			}
+			if err := os.Chtimes(arg, st.ModTime(), st.ModTime()); err != nil {
+				fmt.Fprintln(os.Stderr, "fake: samesize:", err)
+				return 95
+			}
 		case "remove":
 			_ = os.Remove(arg)
 		case "dumpstdin":

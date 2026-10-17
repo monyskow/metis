@@ -50,7 +50,10 @@ func (w *Workspace) SourcesFile(env string) (string, error) {
 		name = "sources." + env + ".sql"
 	}
 	if _, err := os.Stat(filepath.Join(w.Root, name)); err != nil {
-		return "", fmt.Errorf("%s not found in %s", name, w.Root)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("%s not found in %s", name, w.Root)
+		}
+		return "", err // permission or I/O error: keep the real cause
 	}
 	return name, nil
 }
@@ -111,7 +114,11 @@ func (w *Workspace) script(p string) (Script, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return Script{}, fmt.Errorf("%s is outside the workspace", p)
 	}
-	if st, err := os.Stat(abs); err != nil || st.IsDir() {
+	st, err := os.Stat(abs)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Script{}, err // permission or I/O error: keep the real cause
+	}
+	if err != nil || st.IsDir() {
 		return Script{}, fmt.Errorf("script %s not found", p)
 	}
 	name := filepath.Base(abs)

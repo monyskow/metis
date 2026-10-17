@@ -3,13 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/runner"
 )
 
 func newRunFlags() (*flag.FlagSet, *string, *bool) {
@@ -141,5 +146,41 @@ func TestRunInit(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "nothing to create") {
 		t.Errorf("stdout = %q", &stdout)
+	}
+}
+
+// A missing engine is an install problem, so metis run exits 1, not 2.
+func TestRunNoEngine(t *testing.T) {
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"run", "-w", newWorkspace(t)}, &stdout, &stderr)
+	if code != exitFailed {
+		t.Errorf("code = %d, want %d (stderr: %s)", code, exitFailed, &stderr)
+	}
+	if !strings.Contains(stderr.String(), "duckdb not found") {
+		t.Errorf("stderr = %q", &stderr)
+	}
+}
+
+func TestRunExit(t *testing.T) {
+	tests := []struct {
+		name string
+		rep  *runner.Report
+		err  error
+		want int
+	}{
+		{"usage error", nil, fmt.Errorf("wrapped: %w", runner.ErrUsage), exitUsage},
+		{"io error before start", nil, errors.New("mkdir logs: not a directory"), exitFailed},
+		{"report not written", &runner.Report{Status: runner.StatusOK}, errors.New("write report"), exitFailed},
+		{"ok", &runner.Report{Status: runner.StatusOK}, nil, exitOK},
+		{"failed", &runner.Report{Status: runner.StatusFailed}, nil, exitFailed},
+		{"cancelled", &runner.Report{Status: runner.StatusCancelled}, nil, exitCancelled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := runExit(tt.rep, tt.err); got != tt.want {
+				t.Errorf("runExit = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }
