@@ -196,8 +196,14 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can
-     move the engine to another port. The proxy keeps no idle connection
-     to the engine (see above). Only `GET` and `POST` pass.
+     move the engine to another port. While the engine is not running
+     (stopped, crashed, restarting) the proxy answers 502 without dialing:
+     another program may have bound the old port, and the token must not
+     go there. The proxy keeps no idle connection to the engine (see
+     above), gives up connecting after 5 s, and has no response timeout:
+     long queries are legitimate, and a stuck engine is a restart. Only
+     `GET` and `POST` pass. Security headers from the engine are dropped,
+     metis sets its own.
    - A response size cap on `/api/`, 256 MB by default. httpserver builds the
      whole result first and sends `Content-Length`, so the proxy normally
      refuses before sending any byte: status 500, `text/plain`, "metis: the
@@ -213,8 +219,11 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
    - Static files with SPA fallback: a path without a file extension that
      matches no file gets `index.html`; a missing path with an extension is
      a 404 (a script answered with HTML fails in confusing ways); no
-     directory listings. `assets/` names carry a content hash and are cached
-     as immutable; everything else is `no-cache`.
+     directory listings. `assets/` names carry a content hash (this
+     includes the DuckDB-WASM `.wasm` files) and are cached as immutable;
+     everything else is `no-cache`. Embedded files have no modification
+     time, so every file gets an ETag (a content hash, computed on first
+     use) and a matching `If-None-Match` gets 304 instead of the full file.
    - On every response: COOP and COEP, hardcoded in metis
      (`Cross-Origin-Opener-Policy: same-origin`,
      `Cross-Origin-Embedder-Policy: credentialless`, as in upstream
@@ -330,8 +339,8 @@ runs SQL with filesystem access.
   metis: the `/api/` proxy drops any `X-API-Key`, `Authorization`,
   `Cookie`, `Origin` and `Referer` from the browser and sets `X-API-Key` to
   the engine token itself.
-- A second random per-session UI key, which the browser gets in `env.js`
-  and must send as `X-API-Key` to `/api/` (401 otherwise). Duck-UI sends
+- A second random UI key, which the browser gets in `env.js` and must
+  send as `X-API-Key` to `/api/` (401 without a key). Duck-UI sends
   no key when `DUCK_UI_EXTERNAL_API_KEY` is empty, and then nothing would
   stop another site from making a form-style cross-origin `POST` to
   `/api/`: the browser blocks reading the answer, not sending the query. A
@@ -339,6 +348,16 @@ runs SQL with filesystem access.
   The UI key is separate from the engine token so the browser (and
   Duck-UI's IndexedDB, where it stores connections) never holds a key that
   works on the engine port directly.
+- The UI key is stable per workspace: `uiserver.LoadOrCreateKey` keeps it
+  in `tmp/ui.key` (git-ignored, mode 0600; whoever can read it can read
+  `sources.sql` too). A tab stays open across a restart of `metis serve`
+  and keeps the key from the `env.js` it loaded, so with a new key every
+  run its next query fails until reloaded (checked in headless Chrome).
+  With the stored key it just works. A wrong key (another workspace on the
+  same port, a deleted key file) gets 403 with "this page belongs to an
+  earlier metis session. Reload the page.", which Duck-UI shows as is; it
+  replaces the text of a 401 with "Authentication failed - check your
+  credentials".
 - `env.js` holds the UI key, so no other site may read it:
   `Cross-Origin-Resource-Policy: same-origin` stops `<script src>` from
   another origin, and requests marked `Sec-Fetch-Site: cross-site` or

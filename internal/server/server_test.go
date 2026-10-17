@@ -528,3 +528,13 @@ func TestTail(t *testing.T) {
 		t.Errorf("len %d", len(got))
 	}
 }
+
+func TestNewTransport(t *testing.T) {
+	tr := NewTransport()
+	if !tr.DisableKeepAlives || tr.Proxy != nil || tr.DialContext == nil {
+		t.Errorf("transport %+v", tr)
+	}
+	if tr.ResponseHeaderTimeout != 0 {
+		t.Error("long queries must not time out")
+	}
+}

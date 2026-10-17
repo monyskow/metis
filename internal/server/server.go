@@ -125,10 +125,7 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		sources: sources,
 		opt:     opt,
 		token:   token,
-		// Proxy nil: the API is on loopback and must never go through a proxy.
-		// No keep-alive: httpserver serves one connection at a time, so an
-		// idle probe connection would stall the next client for 5 s.
-		client: &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}},
+		client:  &http.Client{Transport: NewTransport()},
 	}
 	s.life, s.cancelLife = context.WithCancel(context.Background())
 	s.mu.Lock()
@@ -139,6 +136,23 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		return nil, err
 	}
 	return s, nil
+}
+
+// DialTimeout bounds connecting to the API. The engine is on loopback, so a
+// slow connect means it is gone or hung.
+const DialTimeout = 5 * time.Second
+
+// NewTransport returns the HTTP transport for clients of the API. Proxy is
+// nil: the API is on loopback and must never go through a proxy. No
+// keep-alive: httpserver serves one connection at a time and keeps idle ones
+// for 5 s, so a pooled idle connection would stall every other client.
+// There is no response timeout: long queries are legitimate.
+func NewTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:             nil,
+		DialContext:       (&net.Dialer{Timeout: DialTimeout}).DialContext,
+		DisableKeepAlives: true,
+	}
 }
 
 // Token returns the API key the engine requires in the X-API-Key header.

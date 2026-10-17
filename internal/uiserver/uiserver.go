@@ -5,7 +5,9 @@
 package uiserver
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"net/http/httputil"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/monyskow/metis/internal/server"
 )
@@ -24,8 +27,9 @@ import (
 // Engine is the part of server.Server the proxy needs. Both values are read
 // per request: after a restart the engine may listen on another port.
 type Engine interface {
-	URL() string   // API base URL, for example http://127.0.0.1:41234
+	Addr() string  // API host:port, for example 127.0.0.1:41234
 	Token() string // engine API key; it never reaches the browser
+	Running() bool // false while stopped, crashed or restarting
 }
 
 // DefaultMaxResponseBytes caps one /api/ response. Duck-UI cannot hold
@@ -78,6 +82,7 @@ type Handler struct {
 	proxy   *httputil.ReverseProxy
 	logger  *log.Logger
 	headers map[string]string
+	etags   sync.Map // file name -> quoted ETag
 }
 
 // New returns the UI handler for the bundle ui (index.html at its root) and
@@ -237,13 +242,38 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		r2.URL.Path = "/"
 		r2.URL.RawPath = ""
 		w.Header().Set("Cache-Control", "no-cache")
+		h.setETag(w, "index.html")
 		h.static.ServeHTTP(w, r2)
 		return
 	default:
 		http.NotFound(w, r)
 		return
 	}
+	h.setETag(w, name)
 	h.static.ServeHTTP(w, r)
+}
+
+// setETag sets a content-hash ETag, which the file server then matches
+// against If-None-Match for a 304. Embedded files have no modification time,
+// so without it every load would fetch every file again in full. Hashes are
+// computed on first use and kept for the life of the handler.
+func (h *Handler) setETag(w http.ResponseWriter, name string) {
+	if v, ok := h.etags.Load(name); ok {
+		w.Header().Set("ETag", v.(string))
+		return
+	}
+	f, err := h.files.Open(name)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return
+	}
+	tag := `"` + hex.EncodeToString(sum.Sum(nil)[:16]) + `"`
+	h.etags.Store(name, tag)
+	w.Header().Set("ETag", tag)
 }
 
 func textError(w http.ResponseWriter, code int, msg string) {

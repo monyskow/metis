@@ -1,6 +1,7 @@
 package uiserver
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -12,18 +13,23 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/monyskow/metis/internal/server"
 )
 
 // fakeEngine is a server.Server stand-in whose address can move.
 type fakeEngine struct {
-	url   atomic.Value // string
+	addr  atomic.Value // string, host:port
+	down  atomic.Bool
 	token string
 }
 
-func (f *fakeEngine) URL() string   { return f.url.Load().(string) }
+func (f *fakeEngine) Addr() string  { return f.addr.Load().(string) }
 func (f *fakeEngine) Token() string { return f.token }
+func (f *fakeEngine) Running() bool { return !f.down.Load() }
+
+func (f *fakeEngine) moveTo(ts *httptest.Server) { f.addr.Store(ts.Listener.Addr().String()) }
 
 var bundle = fstest.MapFS{
 	"index.html":        {Data: []byte("<html>index</html>")},
@@ -87,7 +93,7 @@ type fixture struct {
 func setup(t *testing.T, opt Options, up http.HandlerFunc) *fixture {
 	t.Helper()
 	f := &fixture{eng: &fakeEngine{token: "engine-token"}, up: newUpstream(t, up)}
-	f.eng.url.Store(f.up.URL)
+	f.eng.moveTo(f.up.Server)
 	h, err := New(bundle, f.eng, opt)
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +179,7 @@ func TestEnvJS(t *testing.T) {
 				t.Errorf("%s: %s = %v, want %v", tc.host, k, env[k], v)
 			}
 		}
-		if strings.Contains(body, "engine-token") || strings.Contains(body, f.up.URL) {
+		if strings.Contains(body, "engine-token") || strings.Contains(body, f.eng.Addr()) {
 			t.Error("env.js leaks the engine token or address")
 		}
 	}
@@ -316,9 +322,13 @@ func TestCrossSite(t *testing.T) {
 
 func TestProxyKey(t *testing.T) {
 	f := setup(t, Options{Key: "ui-key"}, nil)
-	for _, key := range []string{"", "wrong", "engine-token"} {
+	if resp, _ := f.do(t, "POST", "/api/", "SELECT 1"); resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("no key: %d", resp.StatusCode)
+	}
+	for _, key := range []string{"wrong", "engine-token"} {
+		// A tab from an earlier session: Duck-UI shows the text of a 403.
 		resp, body := f.do(t, "POST", "/api/", "SELECT 1", withKey(key))
-		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(body, "reload") {
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "Reload the page") {
 			t.Errorf("key %q: %d %s", key, resp.StatusCode, body)
 		}
 	}
@@ -383,7 +393,7 @@ func TestProxyNoKeepAlive(t *testing.T) {
 	}
 	up.Start()
 	defer up.Close()
-	f.eng.url.Store(up.URL)
+	f.eng.moveTo(up)
 	for range 3 {
 		f.do(t, "POST", "/api/", "SELECT 1", withKey("k"))
 	}
@@ -396,7 +406,7 @@ func TestProxyEngineMoves(t *testing.T) {
 	f := setup(t, Options{Key: "k"}, nil)
 	f.do(t, "POST", "/api/", "first", withKey("k"))
 	moved := newUpstream(t, nil)
-	f.eng.url.Store(moved.URL) // a restart picked a new port
+	f.eng.moveTo(moved.Server) // a restart picked a new port
 	resp, _ := f.do(t, "POST", "/api/", "second", withKey("k"))
 	if resp.StatusCode != 200 {
 		t.Fatal(resp.StatusCode)
@@ -419,10 +429,114 @@ func TestProxyEngineDown(t *testing.T) {
 	if resp.Header.Get("Content-Security-Policy") != CSP {
 		t.Error("error response lacks CSP")
 	}
-	f.eng.url.Store("::not a url")
-	resp, _ = f.do(t, "POST", "/api/", "SELECT 1", withKey("k"))
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Errorf("bad URL: %d", resp.StatusCode)
+}
+
+func TestProxyEngineNotRunning(t *testing.T) {
+	// The engine stopped, and its old port may now belong to someone else:
+	// the token must not go there.
+	f := setup(t, Options{Key: "k"}, nil)
+	f.eng.down.Store(true)
+	resp, body := f.do(t, "POST", "/api/", "SELECT 1", withKey("k"))
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(body, "DuckDB engine does not answer") {
+		t.Errorf("%d %s", resp.StatusCode, body)
+	}
+	if n := f.up.count(); n != 0 {
+		t.Errorf("proxy dialed a stopped engine's port: %d requests", n)
+	}
+	f.eng.down.Store(false)
+	if resp, _ := f.do(t, "POST", "/api/", "SELECT 1", withKey("k")); resp.StatusCode != 200 {
+		t.Errorf("engine back: %d", resp.StatusCode)
+	}
+}
+
+func TestProxyCancel(t *testing.T) {
+	// No response timeout, but a browser that gives up cancels the request
+	// to the engine.
+	gone := make(chan struct{})
+	f := setup(t, Options{Key: "k"}, func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		close(gone)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", f.ts.URL+"/api/", strings.NewReader("SELECT 1"))
+	req.Header.Set(server.APIKeyHeader, "k")
+	if resp, err := f.ts.Client().Do(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("request did not fail")
+	}
+	select {
+	case <-gone:
+	case <-time.After(5 * time.Second):
+		t.Error("engine request not cancelled")
+	}
+}
+
+func TestUpstreamSecurityHeaders(t *testing.T) {
+	f := setup(t, Options{Key: "k"}, func(w http.ResponseWriter, _ *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src *")
+		h.Set("X-Content-Type-Options", "whatever")
+		h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
+		h.Set("Cross-Origin-Embedder-Policy", "unsafe-none")
+		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+		h.Set("Referrer-Policy", "unsafe-url")
+		_, _ = io.WriteString(w, "ok")
+	})
+	resp, _ := f.do(t, "POST", "/api/", "SELECT 1", withKey("k"))
+	for k, v := range f.h.headers {
+		if got := resp.Header.Values(k); len(got) != 1 || got[0] != v {
+			t.Errorf("%s = %q, want only %q", k, got, v)
+		}
+	}
+}
+
+func TestCapLogsBrowserPath(t *testing.T) {
+	var log strings.Builder
+	var mu sync.Mutex
+	f := setup(t, Options{Key: "k", MaxResponseBytes: 10, Log: lockedWriter{&mu, &log}}, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 100))
+	})
+	f.do(t, "POST", "/api/", "SELECT 1", withKey("k"))
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(log.String(), "/api/:") {
+		t.Errorf("log %q", log.String())
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func TestETag(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	for _, path := range []string{"/", "/theme.js", "/fonts/x.woff2", "/assets/app-123.js", "/some/route"} {
+		resp, _ := f.do(t, "GET", path, "")
+		tag := resp.Header.Get("ETag")
+		if !strings.HasPrefix(tag, `"`) || len(tag) < 10 {
+			t.Errorf("%s: ETag %q", path, tag)
+			continue
+		}
+		resp, body := f.do(t, "GET", path, "", withHeader("If-None-Match", tag))
+		if resp.StatusCode != http.StatusNotModified || body != "" {
+			t.Errorf("%s: %d with matching ETag", path, resp.StatusCode)
+		}
+		if resp, _ := f.do(t, "GET", path, "", withHeader("If-None-Match", `"other"`)); resp.StatusCode != 200 {
+			t.Errorf("%s: %d with another ETag", path, resp.StatusCode)
+		}
+	}
+	a, _ := f.do(t, "GET", "/theme.js", "")
+	b, _ := f.do(t, "GET", "/fonts/x.woff2", "")
+	if a.Header.Get("ETag") == b.Header.Get("ETag") {
+		t.Error("different files share an ETag")
 	}
 }
 

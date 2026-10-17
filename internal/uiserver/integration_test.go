@@ -80,7 +80,7 @@ func TestRealProxy(t *testing.T) {
 	if d := time.Since(begin); d > 3*time.Second {
 		t.Errorf("three queries took %s: the proxy keeps engine connections alive", d)
 	}
-	if code, _ := query(s.Token(), "SELECT 1"); code != http.StatusUnauthorized {
+	if code, _ := query(s.Token(), "SELECT 1"); code != http.StatusForbidden {
 		t.Errorf("engine token accepted by the proxy: %d", code)
 	}
 	code, body := query(h.Key(), "SELEC nope")
@@ -123,7 +123,15 @@ func TestRealHoldUI(t *testing.T) {
 	}
 	s := realServer(t)
 	maxBytes, _ := strconv.ParseInt(os.Getenv("METIS_UI_MAX_BYTES"), 10, 64)
-	h, err := New(ui.FS(), s, Options{Log: os.Stderr, MaxResponseBytes: maxBytes})
+	var key string
+	if p := os.Getenv("METIS_UI_KEY_FILE"); p != "" { // stable across runs
+		k, err := LoadOrCreateKey(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key = k
+	}
+	h, err := New(ui.FS(), s, Options{Log: os.Stderr, MaxResponseBytes: maxBytes, Key: key})
 	if err != nil {
 		t.Fatal(err)
 	}

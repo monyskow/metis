@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"strings"
 
 	"github.com/monyskow/metis/internal/server"
@@ -15,6 +14,15 @@ import (
 
 // errTooLarge marks a response cut by the size cap.
 var errTooLarge = errors.New("response too large")
+
+// engineDown is the answer while the engine does not run or answer.
+const engineDown = "metis: the DuckDB engine does not answer (it may be restarting or stopped). Try again in a moment."
+
+// target is where one /api/ request goes, fixed when it arrives.
+type target struct {
+	addr string // engine host:port
+	path string // the browser's path, /api/..., for logs
+}
 
 type targetKey struct{}
 
@@ -30,41 +38,52 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
 		return
 	}
-	if !h.keyOK(r) {
-		// Duck-UI shows 401 as "Authentication failed".
-		textError(w, http.StatusUnauthorized, "metis: missing or wrong UI key; reload the page")
+	switch {
+	case r.Header.Get(server.APIKeyHeader) == "":
+		textError(w, http.StatusUnauthorized, "metis: missing UI key")
+		return
+	case !h.keyOK(r):
+		// Most likely a tab left open from an earlier metis serve with
+		// another key. Not 401: Duck-UI shows 401 as "Authentication failed
+		// - check your credentials" and drops this text.
+		textError(w, http.StatusForbidden, "metis: this page belongs to an earlier metis session. Reload the page.")
+		return
+	}
+	// A stopped or crashed engine leaves its old port behind, and another
+	// program may bind it: never send the token there.
+	if !h.eng.Running() {
+		textError(w, http.StatusBadGateway, engineDown)
 		return
 	}
 	// Read per request: a restart can move the engine to another port.
-	target, err := url.Parse(h.eng.URL())
-	if err != nil || target.Host == "" {
-		textError(w, http.StatusBadGateway, fmt.Sprintf("metis: bad engine address %q", h.eng.URL()))
-		return
-	}
-	ctx := context.WithValue(r.Context(), targetKey{}, target)
-	h.proxy.ServeHTTP(w, r.WithContext(ctx))
+	t := target{addr: h.eng.Addr(), path: r.URL.Path}
+	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
 }
 
 func (h *Handler) newProxy() *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: h.rewrite,
-		// Proxy nil: the engine is on loopback and must never go through a
-		// proxy. No keep-alive: httpserver serves one connection at a time
-		// and keeps idle ones for 5 s, so a pooled connection would stall
-		// every other client, the readiness probe included.
-		Transport:      &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		// No proxy, no keep-alive, a dial timeout, no response timeout. The
+		// request context still cancels a running request.
+		Transport:      server.NewTransport(),
 		ModifyResponse: h.modifyResponse,
 		ErrorHandler:   h.proxyError,
 		ErrorLog:       h.logger,
 	}
 }
 
+func targetOf(r *http.Request) target {
+	t, _ := r.Context().Value(targetKey{}).(target)
+	return t
+}
+
 func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
-	target := pr.In.Context().Value(targetKey{}).(*url.URL)
 	out := pr.Out
+	out.URL.Scheme = "http"
+	out.URL.Host = targetOf(pr.In).addr
 	out.URL.Path = "/" + strings.TrimPrefix(strings.TrimPrefix(out.URL.Path, "/api"), "/")
 	out.URL.RawPath = ""
-	pr.SetURL(target)
+	out.Host = ""
 	// Nothing the browser holds reaches the engine except the query.
 	for _, k := range []string{server.APIKeyHeader, "Authorization", "Cookie", "Origin", "Referer"} {
 		out.Header.Del(k)
@@ -79,6 +98,11 @@ func (h *Handler) modifyResponse(resp *http.Response) error {
 		if strings.HasPrefix(k, "Access-Control-") {
 			resp.Header.Del(k)
 		}
+	}
+	// metis sets its own security headers on every response; an upstream
+	// copy would be sent next to them.
+	for k := range h.headers {
+		resp.Header.Del(k)
 	}
 	if h.max < 0 {
 		return nil
@@ -101,7 +125,7 @@ func (h *Handler) tooLargeMessage() string {
 func (h *Handler) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, errTooLarge):
-		h.logger.Printf("%s: %v", r.URL.Path, err)
+		h.logger.Printf("%s: %v", targetOf(r).path, err)
 		// Duck-UI shows the body of any status but 401 and 404 as
 		// "HTTP error! Status: 500, Message: <body>", the same way it shows
 		// a DuckDB error, which httpserver sends as 500 text/plain.
@@ -111,9 +135,8 @@ func (h *Handler) proxyError(w http.ResponseWriter, r *http.Request, err error) 
 		// this answer.
 		w.WriteHeader(http.StatusBadGateway)
 	default:
-		h.logger.Printf("%s: %v", r.URL.Path, err)
-		textError(w, http.StatusBadGateway,
-			"metis: the DuckDB engine does not answer (it may be restarting or stopped). Try again in a moment.")
+		h.logger.Printf("%s: %v", targetOf(r).path, err)
+		textError(w, http.StatusBadGateway, engineDown)
 	}
 }
 
