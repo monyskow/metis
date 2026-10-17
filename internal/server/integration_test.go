@@ -140,7 +140,14 @@ func TestRealServe(t *testing.T) {
 	})
 
 	t.Run("stop", func(t *testing.T) {
+		// An idle engine ends on its own when stdin closes. If it only ends
+		// at StopTimeout, it was killed, and on every platform that has to
+		// be noticed.
+		begin := time.Now()
 		s.Stop()
+		if d := time.Since(begin); d >= 2*time.Second {
+			t.Errorf("Stop took %s: the engine ignored the closed stdin and was killed", d)
+		}
 		if s.Running() {
 			t.Error("running after Stop")
 		}
