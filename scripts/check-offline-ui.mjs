@@ -70,6 +70,7 @@ const MARKER = "metis-offline-42";
 const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log("check-offline-ui:", ...a);
 
@@ -484,6 +485,23 @@ class UI {
     return this.cdp.send("Input.insertText", { text }, this.sid);
   }
 
+  // editorText is the text of the last CodeMirror editor on the page.
+  editorText() {
+    return this.eval(`[...document.querySelectorAll(".cm-content")].at(-1)?.innerText ?? ""`);
+  }
+
+  // clearEditor selects everything in the focused editor and deletes it.
+  async clearEditor() {
+    const keys = [
+      { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, commands: ["selectAll"] },
+      { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, commands: ["deleteBackward"] },
+    ];
+    for (const k of keys) {
+      await this.cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...k }, this.sid);
+      await this.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode }, this.sid);
+    }
+  }
+
   async run(url) {
     await this.cdp.send("Page.navigate", { url }, this.sid);
     const name = `e.placeholder === "Your name"`;
@@ -499,14 +517,21 @@ class UI {
     log("waiting for the UI to boot");
     await this.click(await this.waitFor("SQL query card", card, 120_000));
     // A click into the editor while it is still settling leaves it without
-    // focus, and the typed text goes nowhere (seen on windows_amd64 and
-    // linux_arm64). Click and type again until the text is there.
-    const typed = `e.classList.contains("cm-content") && e.innerText.includes("metis-offline-")`;
-    for (let attempt = 1; !(await this.center(typed)); attempt++) {
-      if (attempt > 5) throw new Error("UI: the SQL editor takes no input");
+    // focus, and the typed text goes nowhere or lands late (seen on
+    // windows_amd64 and linux_arm64). So: clear, type, and require exactly
+    // the SQL in the editor; otherwise clear and type again.
+    const want = norm(SQL);
+    for (let attempt = 1; ; attempt++) {
+      if (attempt > 5) throw new Error(`UI: the SQL editor takes no input (it holds ${JSON.stringify(await this.editorText())})`);
+      if (attempt > 1) log(`typing again (attempt ${attempt}), editor held ${JSON.stringify(await this.editorText())}`);
       await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 30_000));
+      await this.clearEditor();
       await this.type(SQL);
-      for (const deadline = Date.now() + 2_000; Date.now() < deadline && !(await this.center(typed)); ) await sleep(250);
+      let got;
+      for (const deadline = Date.now() + 2_000; Date.now() < deadline; await sleep(250)) {
+        if ((got = norm(await this.editorText())) === want) break;
+      }
+      if (got === want) break;
     }
     // The same may happen to the Run click. The query is harmless to repeat.
     for (let attempt = 1; attempt <= 3; attempt++) {
