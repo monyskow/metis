@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -23,12 +24,16 @@ import (
 //	-- fake: sleep 200ms           (while reading the file)
 //	-- fake: noload                (LOAD httpserver fails)
 //	-- fake: bindfail <file>       (first start only: httpserve_start fails)
+//	-- fake: bindfailtimes N <file> (httpserve_start fails while <file> has < N bytes)
+//	-- fake: print N               (N lines of stdout noise)
+//	-- fake: exitafterfirst        (exit 3 right after the first answered query)
 //	-- fake: exitafter 100ms       (exit 3 that long after the API is up)
 //	-- fake: hang                  (ignore end of stdin; only a kill ends it)
 //	-- fake: pids <file>           (append the pid)
 //	-- fake: dumpstdin <file>      (append every stdin line)
 //
-// The API answers POST with 200 when X-API-Key matches, 401 otherwise.
+// The API answers POST with 200 when X-API-Key matches, 401 otherwise. A
+// "SELECT '<x>' AS metis_ready" query gets <x> back, like DuckDB would.
 const fakeEnv = "METIS_FAKE_DUCKDB"
 
 type fakeEngine struct{}
@@ -45,7 +50,10 @@ func (fakeEngine) Preamble(tempDir string) string {
 	return "SET temp_directory = '" + filepath.ToSlash(tempDir) + "';\n"
 }
 
-var serveCall = regexp.MustCompile(`httpserve_start\('([^']*)', (\d+), '([^']*)'\)`)
+var (
+	serveCall  = regexp.MustCompile(`httpserve_start\('([^']*)', (\d+), '([^']*)'\)`)
+	readyQuery = regexp.MustCompile(`^SELECT '([^']*)' AS metis_ready$`)
+)
 
 func runFake() int {
 	if _, ok := os.LookupEnv(foregroundEnv); ok {
@@ -57,9 +65,10 @@ func runFake() int {
 		return 94
 	}
 	var (
-		dump, bindfail string
-		noload, hang   bool
-		exitAfter      time.Duration
+		dump, bindfail      string
+		bindfailN           int
+		noload, hang, first bool
+		exitAfter           time.Duration
 	)
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
@@ -94,7 +103,18 @@ func runFake() int {
 				case "noload":
 					noload = true
 				case "bindfail":
-					bindfail = arg
+					bindfail, bindfailN = arg, 1
+				case "bindfailtimes":
+					n, file, _ := strings.Cut(arg, " ")
+					bindfailN, _ = strconv.Atoi(n)
+					bindfail = file
+				case "print":
+					n, _ := strconv.Atoi(arg)
+					for i := range n {
+						fmt.Printf("noise line %d %s\n", i, strings.Repeat("x", 100))
+					}
+				case "exitafterfirst":
+					first = true
 				case "exitafter":
 					exitAfter, _ = time.ParseDuration(arg)
 				case "hang":
@@ -114,7 +134,7 @@ func runFake() int {
 		case serveCall.MatchString(line):
 			m := serveCall.FindStringSubmatch(line)
 			if bindfail != "" {
-				if _, err := os.Stat(bindfail); err != nil {
+				if b, _ := os.ReadFile(bindfail); len(b) < bindfailN {
 					appendFile(bindfail, "x")
 					fmt.Fprintln(os.Stderr, `{"exception_message":"Failed to start HTTP server on `+m[1]+":"+m[2]+`"}`)
 					return 134
@@ -132,7 +152,16 @@ func runFake() int {
 						http.Error(w, "Unauthorized", http.StatusUnauthorized)
 						return
 					}
-					fmt.Fprintln(w, `{"1":1}`)
+					body, _ := io.ReadAll(r.Body)
+					if m := readyQuery.FindStringSubmatch(string(body)); m != nil {
+						fmt.Fprintf(w, "{\"metis_ready\":\"%s\"}\n", m[1])
+					} else {
+						fmt.Fprintln(w, `{"1":1}`)
+					}
+					if first {
+						w.(http.Flusher).Flush()
+						os.Exit(3)
+					}
 				}))
 			}()
 			if exitAfter > 0 {

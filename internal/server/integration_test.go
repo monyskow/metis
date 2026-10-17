@@ -44,6 +44,10 @@ func realWS(t *testing.T, sources string) *workspace.Workspace {
 	return ws
 }
 
+// client keeps no idle connections: httpserver serves one connection at a
+// time, and an idle keep-alive connection stalls every other client for 5 s.
+var client = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
 // post runs sql through the API and returns status and body.
 func post(ctx context.Context, s *server.Server, key, sql string) (int, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL()+"/", strings.NewReader(sql))
@@ -51,7 +55,7 @@ func post(ctx context.Context, s *server.Server, key, sql string) (int, string, 
 		return 0, "", err
 	}
 	req.Header.Set(server.APIKeyHeader, key)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err
 	}
@@ -159,6 +163,16 @@ func TestRealSourcesError(t *testing.T) {
 		if !strings.Contains(err.Error(), w) {
 			t.Errorf("error lacks %q", w)
 		}
+	}
+}
+
+func TestRealSourcesErrorAfterLongOutput(t *testing.T) {
+	eng := realEngine(t)
+	// About 50 KB of results scroll the step markers out of any output tail.
+	ws := realWS(t, ".mode list\nSELECT range FROM range(10000);\nSELECT * FROM no_such_table;\n")
+	_, err := server.Start(context.Background(), eng, ws, server.Options{})
+	if err == nil || !strings.Contains(err.Error(), "sources.sql failed") || !strings.Contains(err.Error(), "no_such_table") {
+		t.Errorf("err = %v", err)
 	}
 }
 

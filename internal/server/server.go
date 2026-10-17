@@ -16,12 +16,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/marcin-onyskow/metis/internal/engine"
 	"github.com/marcin-onyskow/metis/internal/workspace"
 )
 
@@ -53,7 +55,7 @@ var ErrStopped = errors.New("engine server stopped")
 type Options struct {
 	Env          string        // picks sources.<env>.sql
 	Port         int           // API port; 0 = a free loopback port
-	Token        string        // API key; "" = a random one
+	Token        string        // API key, [A-Za-z0-9_-]; "" = a random one
 	StartTimeout time.Duration // until the API answers; 0 = DefaultStartTimeout
 	StopTimeout  time.Duration // graceful stop before kill; 0 = DefaultStopTimeout
 	Log          io.Writer     // engine stdout and stderr; nil = discarded
@@ -74,14 +76,16 @@ type Server struct {
 	client  *http.Client
 
 	port atomic.Int32
+	cur  atomic.Pointer[process] // the running engine, nil when down; read without mu
 
 	life       context.Context // cancelled by Stop; aborts a pending start
 	cancelLife context.CancelFunc
 
 	mu      sync.Mutex // serializes Restart and Stop
-	proc    *process
 	stopped bool
 }
+
+var tokenRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // Start launches the engine in the workspace and waits until the API answers
 // with the token. A failure in sources.sql comes back as an error naming the
@@ -107,8 +111,9 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 			return nil, err
 		}
 	}
-	if strings.ContainsAny(token, `'\`) || strings.ContainsAny(sources, "'") {
-		return nil, errors.New("token and sources file name must not contain quotes")
+	// The token goes into the engine's stdin and into an HTTP header.
+	if !tokenRE.MatchString(token) {
+		return nil, errors.New("token must use only letters, digits, '-' and '_'")
 	}
 	if err := os.MkdirAll(filepath.Join(ws.Root, workspace.TempDir), 0o755); err != nil {
 		return nil, err
@@ -126,7 +131,10 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		client: &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}},
 	}
 	s.life, s.cancelLife = context.WithCancel(context.Background())
-	if err := s.launch(ctx, opt.Port); err != nil {
+	s.mu.Lock()
+	err = s.launchLocked(ctx, opt.Port)
+	s.mu.Unlock()
+	if err != nil {
 		s.cancelLife()
 		return nil, err
 	}
@@ -136,7 +144,9 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 // Token returns the API key the engine requires in the X-API-Key header.
 func (s *Server) Token() string { return s.token }
 
-// Port returns the API port. It stays the same across restarts.
+// Port returns the API port. Restart keeps it, except when the port was
+// picked automatically and is no longer free: then it moves. Clients such as
+// the /api proxy must read Port, Addr or URL per request, not once.
 func (s *Server) Port() int { return int(s.port.Load()) }
 
 // Addr returns host:port of the API.
@@ -145,28 +155,32 @@ func (s *Server) Addr() string { return net.JoinHostPort(Host, strconv.Itoa(s.Po
 // URL returns the API base URL, for example http://127.0.0.1:41234.
 func (s *Server) URL() string { return "http://" + s.Addr() }
 
-// Running reports whether an engine process is up.
+// Running reports whether an engine process is up. It does not wait for a
+// restart in progress (that reports false).
 func (s *Server) Running() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.proc != nil && !s.proc.exited()
+	p := s.cur.Load()
+	return p != nil && !p.exited()
 }
 
 // Restart kills the engine, without waiting for a running query, and starts
-// it again with the same port and token. sources.sql runs again; session
-// state (SET, temp tables) is lost. It also brings back an engine that
-// exited or failed to restart before.
+// it again with the same token and, if possible, the same port. sources.sql
+// runs again; session state (SET, temp tables) is lost. It also brings back
+// an engine that exited or failed to restart before.
 func (s *Server) Restart(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
 		return ErrStopped
 	}
-	if s.proc != nil {
-		s.proc.kill()
-		s.proc = nil
+	if p := s.cur.Swap(nil); p != nil {
+		p.kill()
 	}
-	return s.launchLocked(ctx, s.Port())
+	err := s.launchLocked(ctx, s.Port())
+	if errors.Is(err, errBind) && s.opt.Port == 0 {
+		// The old port was ours to pick; someone took it meanwhile.
+		err = s.launchLocked(ctx, 0)
+	}
+	return err
 }
 
 // Stop ends the engine: it closes stdin so DuckDB exits on its own, and kills
@@ -177,16 +191,9 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopped = true
-	if s.proc != nil {
-		s.proc.stop(s.opt.StopTimeout)
-		s.proc = nil
+	if p := s.cur.Swap(nil); p != nil {
+		p.stop(s.opt.StopTimeout)
 	}
-}
-
-func (s *Server) launch(ctx context.Context, port int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.launchLocked(ctx, port)
 }
 
 // bindAttempts covers two cases: a free port taken by someone else between
@@ -194,6 +201,7 @@ func (s *Server) launch(ctx context.Context, port int) error {
 // just killed.
 const bindAttempts = 5
 
+// launchLocked starts the engine on port, or on a free port when port is 0.
 func (s *Server) launchLocked(ctx context.Context, port int) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, s.opt.StartTimeout, errStartTimeout)
 	defer cancel()
@@ -211,7 +219,7 @@ func (s *Server) launchLocked(ctx context.Context, port int) error {
 		s.port.Store(int32(p))
 		proc, err := s.startProcess(ctx, p)
 		if err == nil {
-			s.proc = proc
+			s.cur.Store(proc)
 			return nil
 		}
 		if !errors.Is(err, errBind) {
@@ -248,37 +256,57 @@ var (
 func (s *Server) input(port int) string {
 	return s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
 		".print " + markerPreamble + "\n" +
-		".read '" + s.sources + "'\n" +
+		".read " + engine.Quote(s.sources) + "\n" +
 		".print " + markerSources + "\n" +
 		"LOAD httpserver;\n" +
-		fmt.Sprintf("SELECT httpserve_start('%s', %d, '%s');\n", Host, port, s.token)
+		fmt.Sprintf("SELECT httpserve_start(%s, %d, %s);\n", engine.Quote(Host), port, engine.Quote(s.token))
 }
 
+// killWait bounds how long kill waits for Wait after the kill signal. Wait
+// itself is bounded by the command's WaitDelay once the process is gone.
+const killWait = 10 * time.Second
+
 func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
-	// The engine's lifetime is not bound to ctx: ctx only covers the start.
-	cmd := s.eng.Command(context.Background(), s.root, Database)
+	// The engine outlives ctx, which covers only the start. Its own context
+	// is cancelled by kill, which also arms the command's WaitDelay.
+	pctx, pcancel := context.WithCancel(context.Background())
+	cmd := s.eng.Command(pctx, s.root, Database)
 	cmd.Env = withoutForeground(cmd.Env)
+	if cmd.WaitDelay == 0 {
+		// A grandchild holding stdout (".shell cmd &" in sources.sql) must
+		// not keep Wait from returning.
+		cmd.WaitDelay = 5 * time.Second
+	}
 	p := &process{
 		cmd:    cmd,
+		cancel: pcancel,
 		done:   make(chan struct{}),
 		stdout: &tail{},
 		stderr: &tail{},
+		steps:  &stepWriter{},
 	}
 	out := &lockedWriter{w: s.opt.Log}
-	cmd.Stdout = io.MultiWriter(p.stdout, out)
+	cmd.Stdout = io.MultiWriter(p.stdout, p.steps, out)
 	cmd.Stderr = io.MultiWriter(p.stderr, out)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		pcancel()
 		return nil, err
 	}
 	p.stdin = stdin
 	if err := cmd.Start(); err != nil {
+		pcancel()
 		return nil, fmt.Errorf("start duckdb: %w", err)
 	}
 	go func() {
-		p.err = cmd.Wait()
+		err := cmd.Wait()
+		p.mu.Lock()
+		p.err = err
 		close(p.done)
-		if p.ready.Load() && !p.expected.Load() && s.opt.OnExit != nil {
+		report := p.ready && !p.expected
+		p.mu.Unlock()
+		pcancel()
+		if report && s.opt.OnExit != nil {
 			s.opt.OnExit(p.exitError("engine exited"))
 		}
 	}()
@@ -291,7 +319,16 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 		p.kill()
 		return nil, err
 	}
-	p.ready.Store(true)
+	// Decided under p.mu together with the Wait goroutine: either the engine
+	// is still alive and a later exit goes to OnExit, or it already died and
+	// the start fails.
+	p.mu.Lock()
+	if p.exited() {
+		p.mu.Unlock()
+		return nil, s.startError(p)
+	}
+	p.ready = true
+	p.mu.Unlock()
 	return p, nil
 }
 
@@ -299,6 +336,10 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 // or ctx ends.
 func (s *Server) waitReady(ctx context.Context, p *process, port int) error {
 	url := "http://" + net.JoinHostPort(Host, strconv.Itoa(port)) + "/"
+	nonce, err := NewToken()
+	if err != nil {
+		return err
+	}
 	delay := 20 * time.Millisecond
 	// A ping stuck on a port someone else holds must not outlive our process.
 	pingCtx, cancel := context.WithCancel(ctx)
@@ -311,7 +352,7 @@ func (s *Server) waitReady(ctx context.Context, p *process, port int) error {
 		}
 	}()
 	for {
-		if ok, err := s.ping(pingCtx, url); ok || err != nil {
+		if ok, err := s.ping(pingCtx, url, nonce); ok || err != nil {
 			return err
 		}
 		select {
@@ -331,13 +372,15 @@ func (s *Server) waitReady(ctx context.Context, p *process, port int) error {
 	}
 }
 
-// ping returns true once the API runs a query with our token. A 401 or
-// another status means some other program holds the port, or the engine is
-// not ready; the caller keeps polling until our process exits or times out.
-func (s *Server) ping(ctx context.Context, url string) (bool, error) {
+// ping returns true once the API runs a query with our token and returns the
+// random nonce it selected. Anything else means the engine is not ready or
+// another program holds the port; the caller keeps polling until our
+// process exits or the start times out.
+func (s *Server) ping(ctx context.Context, url, nonce string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("SELECT 1"))
+	sql := "SELECT " + engine.Quote(nonce) + " AS metis_ready"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(sql))
 	if err != nil {
 		return false, err
 	}
@@ -347,21 +390,22 @@ func (s *Server) ping(ctx context.Context, url string) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK, nil
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return false, nil
+	}
+	return resp.StatusCode == http.StatusOK && bytes.Contains(body, []byte(nonce)), nil
 }
 
 // startError explains why the engine exited before its API answered.
 func (s *Server) startError(p *process) error {
-	stderr := p.stderr.String()
-	stdout := p.stdout.String()
 	switch {
-	case strings.Contains(stderr, "Failed to start HTTP server"):
+	case strings.Contains(p.stderr.String(), "Failed to start HTTP server"):
 		return errBind
-	case strings.Contains(stdout, markerSources):
+	case p.steps.seen(markerSources):
 		return p.exitError("engine failed to start the httpserver API")
-	case strings.Contains(stdout, markerPreamble):
+	case p.steps.seen(markerPreamble):
 		return p.exitError(s.sources + " failed")
 	default:
 		return p.exitError("duckdb failed to open " + Database)
@@ -395,13 +439,16 @@ func FreePort() (int, error) {
 // reading stdin instead, so that closing stdin, or metis dying, ends it.
 const foregroundEnv = "DUCKDB_HTTPSERVER_FOREGROUND"
 
+// withoutForeground drops foregroundEnv from env. Names are compared without
+// case, as Windows does.
 func withoutForeground(env []string) []string {
 	if env == nil {
 		env = os.Environ()
 	}
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
-		if !strings.HasPrefix(kv, foregroundEnv+"=") {
+		name, _, _ := strings.Cut(kv, "=")
+		if !strings.EqualFold(name, foregroundEnv) {
 			out = append(out, kv)
 		}
 	}
@@ -411,14 +458,18 @@ func withoutForeground(env []string) []string {
 // process is one duckdb run.
 type process struct {
 	cmd    *exec.Cmd
+	cancel context.CancelFunc
 	stdin  io.WriteCloser
 	stdout *tail
 	stderr *tail
+	steps  *stepWriter
 
-	done     chan struct{} // closed when Wait returned
-	err      error         // Wait's result, valid after done
-	ready    atomic.Bool   // the API answered
-	expected atomic.Bool   // Stop or Restart ended it
+	done chan struct{} // closed when Wait returned
+
+	mu       sync.Mutex
+	err      error // Wait's result, valid after done
+	ready    bool  // the start succeeded; a later exit is reported
+	expected bool  // Stop or Restart ended it
 }
 
 func (p *process) exited() bool {
@@ -430,9 +481,15 @@ func (p *process) exited() bool {
 	}
 }
 
+func (p *process) expect() {
+	p.mu.Lock()
+	p.expected = true
+	p.mu.Unlock()
+}
+
 // stop closes stdin and kills the process if it is still alive after timeout.
 func (p *process) stop(timeout time.Duration) {
-	p.expected.Store(true)
+	p.expect()
 	_ = p.stdin.Close()
 	select {
 	case <-p.done:
@@ -441,19 +498,30 @@ func (p *process) stop(timeout time.Duration) {
 	}
 }
 
-// kill ends the process at once and waits for it.
+// kill ends the process at once and waits for it, at most killWait: after
+// that the process is gone and only its pipes may linger, so the caller
+// must not stay blocked.
 func (p *process) kill() {
-	p.expected.Store(true)
+	p.expect()
+	p.cancel()
 	_ = p.cmd.Process.Kill()
 	_ = p.stdin.Close()
-	<-p.done
+	select {
+	case <-p.done:
+	case <-time.After(killWait):
+	}
 }
 
 // exitError is msg plus the exit status and the end of stderr (or stdout,
 // when stderr is empty).
 func (p *process) exitError(msg string) error {
-	if p.exited() && p.err != nil {
-		msg += " (" + p.err.Error() + ")"
+	if p.exited() {
+		p.mu.Lock()
+		err := p.err
+		p.mu.Unlock()
+		if err != nil {
+			msg += " (" + err.Error() + ")"
+		}
 	}
 	out := strings.TrimSpace(p.stderr.String())
 	if out == "" {
@@ -473,6 +541,52 @@ func stripMarkers(s string) string {
 		}
 	}
 	return strings.Join(keep, "\n")
+}
+
+// stepWriter watches stdout as it streams and remembers which marker lines
+// went by, however much output follows them.
+type stepWriter struct {
+	mu       sync.Mutex
+	line     []byte
+	overflow bool // current line is longer than any marker
+	marks    map[string]bool
+}
+
+const maxMarkerLine = 64
+
+func (w *stepWriter) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, c := range b {
+		if c == '\n' {
+			if !w.overflow {
+				line := strings.TrimSuffix(string(w.line), "\r")
+				if line == markerPreamble || line == markerSources {
+					if w.marks == nil {
+						w.marks = map[string]bool{}
+					}
+					w.marks[line] = true
+				}
+			}
+			w.line, w.overflow = w.line[:0], false
+			continue
+		}
+		if w.overflow {
+			continue
+		}
+		if len(w.line) == maxMarkerLine {
+			w.overflow = true
+			continue
+		}
+		w.line = append(w.line, c)
+	}
+	return len(b), nil
+}
+
+func (w *stepWriter) seen(marker string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.marks[marker]
 }
 
 // tail keeps the last tailSize bytes written to it.

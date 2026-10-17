@@ -56,6 +56,9 @@ func start(t *testing.T, ws *workspace.Workspace, opt Options) *Server {
 	return s
 }
 
+// testClient keeps no idle connections, like every client of httpserver must.
+var testClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
 // query posts sql with key and returns the status code.
 func query(t *testing.T, s *Server, key string) int {
 	t.Helper()
@@ -63,7 +66,7 @@ func query(t *testing.T, s *Server, key string) int {
 	if key != "" {
 		req.Header.Set(APIKeyHeader, key)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testClient.Do(req)
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -368,9 +371,127 @@ func TestStopAbortsRestart(t *testing.T) {
 	}
 }
 
-func TestStartRejectsQuotes(t *testing.T) {
-	if _, err := Start(context.Background(), fakeEngine{}, testWS(t, ""), Options{Token: "a'b"}); err == nil {
-		t.Error("quote in token accepted")
+func TestStartRejectsBadToken(t *testing.T) {
+	ws := testWS(t, "")
+	for _, tok := range []string{"a'b", "a b", "a\nb", "tok\x00", "zażółć", "a;b"} {
+		begin := time.Now()
+		_, err := Start(context.Background(), fakeEngine{}, ws, Options{Token: tok})
+		if err == nil || !strings.Contains(err.Error(), "token") {
+			t.Errorf("token %q: err = %v", tok, err)
+		}
+		if d := time.Since(begin); d > time.Second {
+			t.Errorf("token %q: took %s", tok, d)
+		}
+	}
+}
+
+func TestStartBlamesSourcesAfterLongOutput(t *testing.T) {
+	// More stdout than the tail keeps: the preamble marker scrolls out of it.
+	_, err := Start(context.Background(), fakeEngine{}, testWS(t, "-- fake: print 500\n-- fake: fail 1\n"), Options{})
+	if err == nil || !strings.Contains(err.Error(), "sources.sql failed") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestExitRightAfterReady(t *testing.T) {
+	// The engine dies right after answering the readiness query. Either
+	// Start fails, or it succeeds and OnExit reports the exit; never a
+	// silent success with a dead engine.
+	for range 5 {
+		exited := make(chan error, 1)
+		s, err := Start(context.Background(), fakeEngine{}, testWS(t, "-- fake: exitafterfirst\n"), Options{
+			StartTimeout: 10 * time.Second,
+			OnExit:       func(err error) { exited <- err },
+		})
+		if err != nil {
+			continue
+		}
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Fatal("engine died after Start succeeded, OnExit not called")
+		}
+		if s.Running() {
+			t.Error("Running after exit")
+		}
+		s.Stop()
+	}
+}
+
+func TestStartIgnoresForeignService(t *testing.T) {
+	// Something else answers 200 to everything on the port. It must not be
+	// taken for the engine, whose bind then fails.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "OK")
+	})}
+	go func() { _ = srv.Serve(l) }()
+	defer func() { _ = srv.Close() }()
+	port := l.Addr().(*net.TCPAddr).Port
+
+	s, err := Start(context.Background(), fakeEngine{}, testWS(t, ""), Options{Port: port})
+	if err == nil {
+		s.Stop()
+		t.Fatal("foreign service taken for the engine")
+	}
+	if !errors.Is(err, errBind) {
+		t.Errorf("err = %v, want errBind", err)
+	}
+}
+
+func TestRestartMovesAutoPickedPort(t *testing.T) {
+	ws := testWS(t, "")
+	s := start(t, ws, Options{})
+	flag := filepath.Join(t.TempDir(), "bindfail")
+	// The old port stays taken for every fixed-port attempt.
+	body := "-- fake: bindfailtimes " + strconv.Itoa(bindAttempts) + " " + flag + "\n"
+	if err := os.WriteFile(filepath.Join(ws.Root, "sources.sql"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restart(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(flag); len(b) != bindAttempts {
+		t.Errorf("%d bind failures, want %d", len(b), bindAttempts)
+	}
+	if code := query(t, s, s.Token()); code != http.StatusOK {
+		t.Errorf("status %d at the new port", code)
+	}
+}
+
+func TestRestartKeepsFixedPort(t *testing.T) {
+	port, err := FreePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := testWS(t, "")
+	s := start(t, ws, Options{Port: port})
+	flag := filepath.Join(t.TempDir(), "bindfail")
+	body := "-- fake: bindfailtimes " + strconv.Itoa(bindAttempts) + " " + flag + "\n"
+	if err := os.WriteFile(filepath.Join(ws.Root, "sources.sql"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restart(context.Background()); !errors.Is(err, errBind) {
+		t.Errorf("err = %v, want errBind", err)
+	}
+	if s.Port() != port {
+		t.Errorf("port moved from %d to %d", port, s.Port())
+	}
+}
+
+func TestStepWriter(t *testing.T) {
+	var w stepWriter
+	_, _ = w.Write([]byte(strings.Repeat("y", 1000) + "\nmetis: pre"))
+	_, _ = w.Write([]byte("amble done\r\n" + strings.Repeat("z", 100000)))
+	_, _ = w.Write([]byte("metis: sources done\n")) // tail of a long line, not a marker
+	if !w.seen(markerPreamble) {
+		t.Error("preamble marker split across writes not seen")
+	}
+	if w.seen(markerSources) {
+		t.Error("marker at the end of a long line taken as a marker")
 	}
 }
 
@@ -386,7 +507,7 @@ func TestNewToken(t *testing.T) {
 }
 
 func TestWithoutForeground(t *testing.T) {
-	got := withoutForeground([]string{"A=1", foregroundEnv + "=1", "B=2"})
+	got := withoutForeground([]string{"A=1", foregroundEnv + "=1", "B=2", strings.ToLower(foregroundEnv) + "=1"})
 	if strings.Join(got, ",") != "A=1,B=2" {
 		t.Errorf("got %v", got)
 	}

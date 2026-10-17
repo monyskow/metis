@@ -167,13 +167,16 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
      metis dies the pipe closes and the engine exits too (once a running
      query ends). With the foreground setting the CLI blocks in
      `httpserve_start` and ignores the end of stdin.
-   - Ready means a `POST SELECT 1` with the token returns 200 (`/ping`
-     answers without a token, so it proves nothing). If DuckDB exits first,
+   - Ready means a query with the token returns 200 and a random value it
+     selected (`/ping` answers without a token, and a foreign service on the
+     port could answer 200, so neither proves anything). If DuckDB exits first,
      the `.print` markers tell which step broke: opening `metis.duckdb`
      (for example locked by another process), `sources.sql` (reported with
      the file name and DuckDB's message), or `LOAD httpserver`.
    - Restart (the only cancel, see limits) kills the process and starts it
-     again with the same port and token; `sources.sql` runs again.
+     again with the same token and port; `sources.sql` runs again. If the
+     port was picked automatically and is taken meanwhile, the engine moves
+     to a new free port, so the `/api/` proxy reads the address per request.
    - httpserver handles one connection at a time and keeps idle
      connections for 5 s. A client that leaves a keep-alive connection
      open stalls every other client until it times out, so metis's own
