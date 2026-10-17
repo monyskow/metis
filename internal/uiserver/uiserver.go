@@ -1,0 +1,263 @@
+// Package uiserver serves the embedded Duck-UI for metis serve: the static
+// bundle, a per-session /env.js, and a same-origin /api/ reverse proxy to the
+// engine's httpserver API with a response size cap. Every response carries a
+// strict Content-Security-Policy, so the browser refuses outbound requests.
+package uiserver
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"path"
+	"strings"
+
+	"github.com/monyskow/metis/internal/server"
+)
+
+// Engine is the part of server.Server the proxy needs. Both values are read
+// per request: after a restart the engine may listen on another port.
+type Engine interface {
+	URL() string   // API base URL, for example http://127.0.0.1:41234
+	Token() string // engine API key; it never reaches the browser
+}
+
+// DefaultMaxResponseBytes caps one /api/ response. Duck-UI cannot hold
+// results of roughly 500 MB of JSON and then reports "0 rows returned".
+const DefaultMaxResponseBytes int64 = 256 << 20
+
+// DefaultConnectionName is the connection Duck-UI shows for the engine.
+const DefaultConnectionName = "metis"
+
+// APIPrefix is the path the UI sends queries to.
+const APIPrefix = "/api/"
+
+// CSP is the Content-Security-Policy of every response. See
+// docs/architecture.md for why each directive is there.
+const CSP = "default-src 'self'; " +
+	"script-src 'self' 'wasm-unsafe-eval'; " +
+	"worker-src 'self'; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob:; " +
+	"font-src 'self' data:; " +
+	"connect-src 'self' data: blob:; " +
+	"object-src 'none'; " +
+	"base-uri 'self'; " +
+	"form-action 'self'; " +
+	"frame-ancestors 'none'"
+
+// Options configure the UI server.
+type Options struct {
+	// ConnectionName is the engine connection's name in the UI;
+	// "" = DefaultConnectionName.
+	ConnectionName string
+	// MaxResponseBytes caps one /api/ response; 0 = DefaultMaxResponseBytes,
+	// negative = no cap.
+	MaxResponseBytes int64
+	// Key is the per-session UI key that env.js hands to the browser and the
+	// proxy requires; "" = a random one. It is not the engine token.
+	Key string
+	// Log receives proxy errors; nil = discarded.
+	Log io.Writer
+}
+
+// Handler serves the UI. It is an http.Handler.
+type Handler struct {
+	files   fs.FS
+	static  http.Handler
+	eng     Engine
+	name    string
+	key     string
+	max     int64
+	proxy   *httputil.ReverseProxy
+	logger  *log.Logger
+	headers map[string]string
+}
+
+// New returns the UI handler for the bundle ui (index.html at its root) and
+// the engine eng. It fails when the bundle is missing, which is the case for
+// a plain go build without scripts/build.sh.
+func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
+	if st, err := fs.Stat(ui, "index.html"); err != nil || st.IsDir() {
+		return nil, errors.New("the Duck-UI bundle is not embedded in this binary; build it with scripts/build.sh")
+	}
+	if opt.ConnectionName == "" {
+		opt.ConnectionName = DefaultConnectionName
+	}
+	if opt.MaxResponseBytes == 0 {
+		opt.MaxResponseBytes = DefaultMaxResponseBytes
+	}
+	if opt.Key == "" {
+		k, err := server.NewToken()
+		if err != nil {
+			return nil, err
+		}
+		opt.Key = k
+	}
+	if opt.Log == nil {
+		opt.Log = io.Discard
+	}
+	h := &Handler{
+		files:  ui,
+		static: http.FileServerFS(ui),
+		eng:    eng,
+		name:   opt.ConnectionName,
+		key:    opt.Key,
+		max:    opt.MaxResponseBytes,
+		logger: log.New(opt.Log, "metis ui: ", log.LstdFlags),
+		headers: map[string]string{
+			"Content-Security-Policy": CSP,
+			// Cross-origin isolation, as in Duck-UI's serve.json. The dist
+			// tarball does not ship serve.json, so the values live here.
+			"Cross-Origin-Opener-Policy":   "same-origin",
+			"Cross-Origin-Embedder-Policy": "credentialless",
+			// No other site may load env.js (which holds the UI key) or any
+			// other file with <script src> or similar.
+			"Cross-Origin-Resource-Policy": "same-origin",
+			"X-Content-Type-Options":       "nosniff",
+			"Referrer-Policy":              "no-referrer",
+		},
+	}
+	h.proxy = h.newProxy()
+	return h, nil
+}
+
+// Key returns the UI key the browser gets in env.js.
+func (h *Handler) Key() string { return h.key }
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	for k, v := range h.headers {
+		w.Header().Set(k, v)
+	}
+	// DNS rebinding: a foreign site resolved to 127.0.0.1 is same-origin for
+	// the browser, but its Host header still carries the foreign name.
+	if !loopbackHost(r.Host) {
+		textError(w, http.StatusForbidden, "metis: open the UI as http://127.0.0.1:<port>/ or http://localhost:<port>/")
+		return
+	}
+	p := r.URL.Path
+	switch {
+	case p == "/env.js":
+		if !sameOrigin(r) {
+			textError(w, http.StatusForbidden, "metis: cross-site request refused")
+			return
+		}
+		h.serveEnv(w, r)
+	case p == "/api" || strings.HasPrefix(p, APIPrefix):
+		h.serveAPI(w, r)
+	default:
+		h.serveStatic(w, r)
+	}
+}
+
+// loopbackHost reports whether the Host header names this machine: the UI is
+// reached directly or through an SSH tunnel, on any port.
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// sameOrigin rejects requests that a browser marks as coming from another
+// site. Clients that send no Sec-Fetch-Site header (curl, old browsers) pass;
+// the UI key still guards /api/.
+func sameOrigin(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+		return true
+	}
+	return false
+}
+
+// serveEnv writes the runtime configuration Duck-UI reads from window.env.
+// The bundle ships its own empty env.js; this one replaces it.
+func (h *Handler) serveEnv(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
+		return
+	}
+	port := "80"
+	if _, p, err := net.SplitHostPort(r.Host); err == nil && p != "" {
+		port = p
+	}
+	env, err := json.Marshal(map[string]any{
+		"DUCK_UI_EXTERNAL_CONNECTION_NAME": h.name,
+		// The host the browser used, so an SSH tunnel on another local port
+		// works. Duck-UI needs the scheme, or it prefixes https://.
+		"DUCK_UI_EXTERNAL_HOST":       "http://" + r.Host + strings.TrimSuffix(APIPrefix, "/"),
+		"DUCK_UI_EXTERNAL_PORT":       port,
+		"DUCK_UI_EXTERNAL_API_KEY":    h.key,
+		"DUCK_UI_DUCKDB_WASM_USE_CDN": false,
+		"DUCK_UI_STUN_URLS":           "",
+	})
+	if err != nil {
+		textError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = fmt.Fprintf(w, "window.env = %s;\n", env)
+}
+
+// serveStatic serves files of the bundle. Paths without a file extension
+// that match no file are client-side routes and get index.html. A missing
+// file with an extension is a 404, never index.html: a script or stylesheet
+// answered with HTML would fail in confusing ways.
+func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
+		return
+	}
+	name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if name == "" {
+		name = "index.html"
+	}
+	st, err := fs.Stat(h.files, name)
+	switch {
+	case err == nil && st.IsDir():
+		// No directory listings.
+		http.NotFound(w, r)
+		return
+	case err == nil && strings.HasPrefix(name, "assets/"):
+		// File names under assets/ carry a content hash.
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	case err == nil:
+		w.Header().Set("Cache-Control", "no-cache")
+	case path.Ext(name) == "":
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/"
+		r2.URL.RawPath = ""
+		w.Header().Set("Cache-Control", "no-cache")
+		h.static.ServeHTTP(w, r2)
+		return
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	h.static.ServeHTTP(w, r)
+}
+
+func textError(w http.ResponseWriter, code int, msg string) {
+	h := w.Header()
+	h.Del("Content-Length")
+	h.Del("Content-Encoding")
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_, _ = io.WriteString(w, msg+"\n")
+}
+
+// keyOK compares the UI key in constant time.
+func (h *Handler) keyOK(r *http.Request) bool {
+	got := r.Header.Get(server.APIKeyHeader)
+	return subtle.ConstantTimeCompare([]byte(got), []byte(h.key)) == 1
+}

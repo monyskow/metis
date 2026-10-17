@@ -1,0 +1,158 @@
+package uiserver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+
+	"github.com/monyskow/metis/internal/server"
+)
+
+// errTooLarge marks a response cut by the size cap.
+var errTooLarge = errors.New("response too large")
+
+type targetKey struct{}
+
+// serveAPI forwards /api/<path> to <engine>/<path>. The browser presents the
+// UI key; the proxy swaps it for the engine token, so the token and the
+// engine port never reach the browser.
+func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
+	if !sameOrigin(r) {
+		textError(w, http.StatusForbidden, "metis: cross-site request refused")
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
+		return
+	}
+	if !h.keyOK(r) {
+		// Duck-UI shows 401 as "Authentication failed".
+		textError(w, http.StatusUnauthorized, "metis: missing or wrong UI key; reload the page")
+		return
+	}
+	// Read per request: a restart can move the engine to another port.
+	target, err := url.Parse(h.eng.URL())
+	if err != nil || target.Host == "" {
+		textError(w, http.StatusBadGateway, fmt.Sprintf("metis: bad engine address %q", h.eng.URL()))
+		return
+	}
+	ctx := context.WithValue(r.Context(), targetKey{}, target)
+	h.proxy.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func (h *Handler) newProxy() *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite: h.rewrite,
+		// Proxy nil: the engine is on loopback and must never go through a
+		// proxy. No keep-alive: httpserver serves one connection at a time
+		// and keeps idle ones for 5 s, so a pooled connection would stall
+		// every other client, the readiness probe included.
+		Transport:      &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		ModifyResponse: h.modifyResponse,
+		ErrorHandler:   h.proxyError,
+		ErrorLog:       h.logger,
+	}
+}
+
+func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
+	target := pr.In.Context().Value(targetKey{}).(*url.URL)
+	out := pr.Out
+	out.URL.Path = "/" + strings.TrimPrefix(strings.TrimPrefix(out.URL.Path, "/api"), "/")
+	out.URL.RawPath = ""
+	pr.SetURL(target)
+	// Nothing the browser holds reaches the engine except the query.
+	for _, k := range []string{server.APIKeyHeader, "Authorization", "Cookie", "Origin", "Referer"} {
+		out.Header.Del(k)
+	}
+	out.Header.Set(server.APIKeyHeader, h.eng.Token())
+}
+
+func (h *Handler) modifyResponse(resp *http.Response) error {
+	// httpserver answers CORS with "*". The UI is same-origin and no other
+	// site may read API responses.
+	for k := range resp.Header {
+		if strings.HasPrefix(k, "Access-Control-") {
+			resp.Header.Del(k)
+		}
+	}
+	if h.max < 0 {
+		return nil
+	}
+	// httpserver builds the whole result before it answers, so it sends
+	// Content-Length and the cap usually applies before any byte goes out.
+	if resp.ContentLength > h.max {
+		return fmt.Errorf("%w: %d bytes", errTooLarge, resp.ContentLength)
+	}
+	resp.Body = &capReader{rc: resp.Body, left: h.max}
+	return nil
+}
+
+// tooLargeMessage is shown by Duck-UI as the query's error.
+func (h *Handler) tooLargeMessage() string {
+	return fmt.Sprintf("metis: the result is larger than %s, the limit for the UI. "+
+		"Add LIMIT to the query, or write the result to a file with COPY TO.", sizeString(h.max))
+}
+
+func (h *Handler) proxyError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, errTooLarge):
+		h.logger.Printf("%s: %v", r.URL.Path, err)
+		// Duck-UI shows the body of any status but 401 and 404 as
+		// "HTTP error! Status: 500, Message: <body>", the same way it shows
+		// a DuckDB error, which httpserver sends as 500 text/plain.
+		textError(w, http.StatusInternalServerError, h.tooLargeMessage())
+	case r.Context().Err() != nil:
+		// The browser went away (tab closed, query cancelled). Nobody reads
+		// this answer.
+		w.WriteHeader(http.StatusBadGateway)
+	default:
+		h.logger.Printf("%s: %v", r.URL.Path, err)
+		textError(w, http.StatusBadGateway,
+			"metis: the DuckDB engine does not answer (it may be restarting or stopped). Try again in a moment.")
+	}
+}
+
+// capReader passes at most left bytes and fails with errTooLarge when the
+// upstream has more. The reverse proxy then aborts the response, so the
+// browser sees a broken download instead of a truncated result.
+type capReader struct {
+	rc   io.ReadCloser
+	left int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		var one [1]byte
+		n, err := c.rc.Read(one[:])
+		if n > 0 {
+			return 0, errTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.rc.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
+
+func (c *capReader) Close() error { return c.rc.Close() }
+
+// sizeString prints n in the largest whole binary unit, e.g. "256 MB".
+func sizeString(n int64) string {
+	for _, u := range []struct {
+		name string
+		size int64
+	}{{"GB", 1 << 30}, {"MB", 1 << 20}, {"KB", 1 << 10}} {
+		if n >= u.size && n%u.size == 0 {
+			return fmt.Sprintf("%d %s", n/u.size, u.name)
+		}
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
