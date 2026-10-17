@@ -260,10 +260,19 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    fonts, `sw.js` and `workbox-*.js` (Duck-UI registers a service worker,
    which precaches the small top-level files and caches `env.js`
    network-first), and the DuckDB-WASM `eh` build: `duckdb-eh-*.wasm`
-   (about 35 MB) and its workers. The `mvp` `.wasm` is not fetched by a
-   browser with WASM exceptions. The WASM engine always boots, because the
-   in-browser connection is always in Duck-UI's list (input for dropping
-   it, issue #28).
+   (about 35 MB) and its workers. The WASM engine always boots, because the
+   in-browser connection is always in Duck-UI's list, so `eh` stays.
+
+   The `mvp` build (`duckdb-mvp-*.wasm` and its worker, about 42 MB) is
+   removed by `scripts/build.sh`; the binary shrinks from about 105 MB to
+   62 MB. It is only the fallback for browsers without WebAssembly
+   exception handling: Chrome and Edge before 95, Firefox before 100,
+   Safari before 15.2. These are not supported; the UI does not start
+   there. The tiny JS stubs that export the `mvp` URLs stay, because
+   Duck-UI imports them on every start. The build fails if the `eh` or
+   `mvp` files cannot be found, so a Duck-UI bump that changes the layout
+   does not ship a broken bundle. The service worker does not precache
+   either build.
    The UI port is taken before the engine starts, so a busy `-port` fails
    at once. The HTTP server has a header timeout but no write timeout: a
    long query is legitimate.

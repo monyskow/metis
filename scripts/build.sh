@@ -89,6 +89,35 @@ if [ ! -f "$UI_DIST/index.html" ]; then
   exit 1
 fi
 
+# duckdb-wasm ships two builds: eh (needs WebAssembly exception handling)
+# and mvp (fallback for browsers without it). Current browsers all load eh,
+# so the mvp wasm and worker are dropped to save about 42 MB. Each build is
+# reached through tiny JS stubs (duckdb-<v>-*.js, duckdb-browser-<v>.worker-*.js)
+# that only export the hashed asset URL. Duck-UI imports the stubs of both
+# builds on startup, so they stay; only the files they point at are removed.
+duckdb_wasm_assets() { # variant -> prints the wasm and main worker paths
+  local v="$1" stub ref wasm="" worker=""
+  for stub in "$UI_DIST"/assets/duckdb-"$v"-*.js "$UI_DIST"/assets/duckdb-browser-"$v".worker-*.js; do
+    [ -f "$stub" ] || continue
+    ref="$(grep -oE "/assets/duckdb-(browser-)?${v}[-.][^\`\"' ]+" "$stub" || true)"
+    [ -n "$ref" ] || continue
+    case "$ref" in
+      *.wasm) [ -z "$wasm" ] || { echo "several $v wasm stubs" >&2; return 1; }; wasm="$UI_DIST$ref" ;;
+      *.worker-*.js) [ -z "$worker" ] || { echo "several $v worker stubs" >&2; return 1; }; worker="$UI_DIST$ref" ;;
+    esac
+  done
+  if [ ! -f "$wasm" ] || [ ! -f "$worker" ]; then
+    echo "Duck-UI bundle layout changed: no duckdb-wasm $v build found (wasm '$wasm', worker '$worker')" >&2
+    return 1
+  fi
+  echo "$wasm"
+  echo "$worker"
+}
+duckdb_wasm_assets eh >/dev/null
+mvp_assets="$(duckdb_wasm_assets mvp)"
+# shellcheck disable=SC2086 # paths have no spaces
+rm -f $mvp_assets
+
 mkdir -p "$CACHE"
 fetch "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/$CLI_ZIP" "$CACHE/$CLI_ZIP"
 for e in $CORE_EXTENSIONS; do
