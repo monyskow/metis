@@ -35,6 +35,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if !ui.Available() && version != "dev" {
 		ok = false
 	}
+	endChildrenWithMetis(stderr)
 	eng, err := engine.Locate()
 	if eng != nil {
 		row("home", eng.Home)

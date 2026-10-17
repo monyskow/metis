@@ -115,12 +115,38 @@ func TestWindowsShutdown(t *testing.T) {
 		}
 		var rep struct {
 			Status string `json:"status"`
+			Stages []struct {
+				Scripts []struct {
+					Script   string `json:"script"`
+					Status   string `json:"status"`
+					ExitCode int    `json:"exit_code"`
+				} `json:"scripts"`
+			} `json:"stages"`
 		}
 		if err := json.Unmarshal(b, &rep); err != nil {
 			t.Fatalf("report: %v\n%s", err, b)
 		}
 		if rep.Status != "cancelled" {
 			t.Errorf("report status %q, want cancelled\n%s", rep.Status, b)
+		}
+		// The engine ends because metis kills it, never on its own first:
+		// the script is cancelled (exit -1), not failed with DuckDB's exit
+		// code, and the next stage is skipped.
+		want := map[string]string{"scripts/20_slow.sql": "cancelled", "scripts/30_after.sql": "skipped"}
+		for _, st := range rep.Stages {
+			for _, s := range st.Scripts {
+				w, ok := want[s.Script]
+				if !ok {
+					continue
+				}
+				delete(want, s.Script)
+				if s.Status != w || s.ExitCode != -1 {
+					t.Errorf("%s: status %q exit %d, want %q exit -1", s.Script, s.Status, s.ExitCode, w)
+				}
+			}
+		}
+		if len(want) > 0 {
+			t.Errorf("report lacks %v\n%s", want, b)
 		}
 	})
 

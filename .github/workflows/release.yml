@@ -141,8 +141,11 @@ jobs:
           grep -E '^(ok|FAIL|---|panic)|^\s+--- (FAIL|SKIP)' "$RUNNER_TEMP/test.log" | grep -v -- '--- PASS' || true
           if [ "$rc" != 0 ]; then cat "$RUNNER_TEMP/test.log"; exit "$rc"; fi
           # The Windows shutdown test logs what taskkill and the console do.
-          # On failure the whole log is printed above instead.
-          sed -n '/^=== RUN   TestWindowsShutdown$/,/^--- [A-Z]*: TestWindowsShutdown /p' "$RUNNER_TEMP/test.log"
+          # On failure the whole log is printed above instead. The range is
+          # printed only when its end line is there.
+          if [ "$RUNNER_OS" = Windows ] && grep -q '^--- PASS: TestWindowsShutdown ' "$RUNNER_TEMP/test.log"; then
+            sed -n '/^=== RUN   TestWindowsShutdown$/,/^--- PASS: TestWindowsShutdown /p' "$RUNNER_TEMP/test.log"
+          fi
 
       # The arm64 Ubuntu image has no Chrome, and Google ships no linux arm64
       # build. Playwright builds Chromium for it.

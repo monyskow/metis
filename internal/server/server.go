@@ -296,8 +296,10 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	cmd := s.eng.Command(pctx, s.root, Database)
 	cmd.Env = withoutForeground(cmd.Env)
 	if cmd.WaitDelay == 0 {
-		// A grandchild holding stdout (".shell cmd &" in sources.sql) must
-		// not keep Wait from returning.
+		// A grandchild holding stdout (".shell cmd &" in sources.sql, or
+		// ".shell start /b cmd" on Windows) must not keep Wait from
+		// returning. On unix it outlives the engine; on Windows it dies
+		// with metis, through metis's job object (cmd/metis).
 		cmd.WaitDelay = 5 * time.Second
 	}
 	p := &process{

@@ -34,12 +34,12 @@ func TestJobHelper(t *testing.T) {
 		fmt.Printf("error %v\n", err)
 		os.Exit(1)
 	}
-	out, err := startOutsideJob("ping", "-n", "60", "127.0.0.1")
+	out, outside, err := startOutsideJob("ping", "-n", "60", "127.0.0.1")
 	if err != nil {
 		fmt.Printf("error %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("pids %d %d\n", in.Process.Pid, out.Process.Pid)
+	fmt.Printf("pids %d %d %t\n", in.Process.Pid, out.Process.Pid, outside)
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	os.Exit(0)
 }
@@ -63,11 +63,12 @@ func TestKillChildrenOnExit(t *testing.T) {
 	t.Cleanup(func() { _ = helper.Process.Kill() })
 	line, _ := bufio.NewReader(stdout).ReadString('\n')
 	f := strings.Fields(line)
-	if len(f) != 3 || f[0] != "pids" {
+	if len(f) != 4 || f[0] != "pids" {
 		t.Fatalf("helper said %q", line)
 	}
+	outside := f[3] == "true"
 	var hs [2]windows.Handle
-	for i, s := range f[1:] {
+	for i, s := range f[1:3] {
 		pid, _ := strconv.Atoi(s)
 		h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, uint32(pid))
 		if err != nil {
@@ -83,6 +84,10 @@ func TestKillChildrenOnExit(t *testing.T) {
 	_ = helper.Wait()
 	if ev, _ := windows.WaitForSingleObject(hs[0], 5000); ev != windows.WAIT_OBJECT_0 {
 		t.Error("child in the job still running after metis exited")
+	}
+	if !outside {
+		// An outer job (the CI runner's, say) forbids leaving it.
+		t.Skip("breakaway refused by an outer job; the opener runs inside metis's job")
 	}
 	if ev, _ := windows.WaitForSingleObject(hs[1], 0); ev != uint32(windows.WAIT_TIMEOUT) {
 		t.Error("child started outside the job ended with metis")

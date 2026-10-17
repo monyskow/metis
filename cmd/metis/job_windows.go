@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"syscall"
@@ -47,15 +48,20 @@ func killChildrenOnExit() error {
 }
 
 // startOutsideJob starts a program that must outlive metis: the browser
-// opener, which may start the browser itself. When an outer job forbids
-// leaving it, the program starts inside metis's job; a browser it starts
-// then closes with metis.
-func startOutsideJob(name string, args ...string) (*exec.Cmd, error) {
-	cmd := exec.Command(name, args...)
+// opener, which may start the browser itself. outside reports whether it
+// left metis's job. An outer job that forbids leaving makes the breakaway
+// fail with ERROR_ACCESS_DENIED; the program then starts inside the job,
+// and a browser it starts closes with metis. Any other error is returned.
+func startOutsideJob(name string, args ...string) (cmd *exec.Cmd, outside bool, err error) {
+	cmd = exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_BREAKAWAY_FROM_JOB}
-	if err := cmd.Start(); err == nil {
-		return cmd, nil
+	err = cmd.Start()
+	if err == nil {
+		return cmd, true, nil
+	}
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return nil, false, err
 	}
 	cmd = exec.Command(name, args...)
-	return cmd, cmd.Start()
+	return cmd, false, cmd.Start()
 }

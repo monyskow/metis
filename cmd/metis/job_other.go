@@ -9,7 +9,7 @@ import "os/exec"
 func killChildrenOnExit() error { return nil }
 
 // startOutsideJob starts a program. There are no job objects here.
-func startOutsideJob(name string, args ...string) (*exec.Cmd, error) {
+func startOutsideJob(name string, args ...string) (*exec.Cmd, bool, error) {
 	cmd := exec.Command(name, args...)
-	return cmd, cmd.Start()
+	return cmd, true, cmd.Start()
 }
