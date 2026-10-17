@@ -91,3 +91,26 @@ an assembled folder:
 METIS_HOME=dist/metis-dev-osx_arm64 go run ./cmd/metis doctor
 go test ./...
 ```
+
+### Offline UI check
+
+`scripts/check-offline-ui.mjs` proves the UI makes no outbound request. It
+runs `metis serve -no-open` from a built folder on a fresh workspace, opens
+the UI in headless Chrome behind a proxy that refuses everything, creates a
+profile, runs a query through `/api/`, then stops serve with SIGTERM and
+expects exit code 0. It fails on any request to a host other than
+127.0.0.1, localhost or [::1], and on any CSP violation. Needs Node 22+ and
+Chrome or Chromium; no npm packages. CI runs it on linux_amd64.
+
+```sh
+scripts/build.sh
+node scripts/check-offline-ui.mjs                       # newest dist/metis-*
+node scripts/check-offline-ui.mjs -dist dist/metis-dev-osx_arm64 -chrome /path/to/chrome
+node scripts/check-offline-ui.mjs -inject https://example.com/   # must fail
+```
+
+Allowed, and listed in the output: the in-browser engine's fetch of the
+`excel` and `ducklake` WASM extensions from `extensions.duckdb.org` (CSP
+blocks it), one CSP eval report from zod probing `Function("")`, and
+Chrome's own background traffic to Google hosts, which the proxy refuses.
+A page request to a Google host still fails the check.
