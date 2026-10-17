@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,7 +57,7 @@ func TestWindowsShutdown(t *testing.T) {
 			t.Skip("UI bundle not extracted; run scripts/build.sh")
 		}
 		ws := newWorkspace(t)
-		m := startMetis(t, bin, home, "serve", "-w", ws, "-no-open")
+		m := startMetis(t, bin, home, nil, "serve", "-w", ws, "-no-open")
 		var url string
 		select {
 		case url = <-m.match(serveURL.FindString):
@@ -97,29 +98,7 @@ func TestWindowsShutdown(t *testing.T) {
 	})
 
 	t.Run("run", func(t *testing.T) {
-		ws := newWorkspace(t)
-		// Long enough that only CTRL+BREAK ends it: 10^12 rows.
-		slow := "SELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b;\n"
-		if err := os.WriteFile(filepath.Join(ws, "scripts", "20_slow.sql"), []byte(slow), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(ws, "scripts", "30_after.sql"), []byte("SELECT 1;\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		m := startMetis(t, bin, home, "run", "-w", ws)
-		select {
-		case <-m.match(func(s string) string {
-			if strings.Contains(s, "start scripts/20_slow.sql") {
-				return s
-			}
-			return ""
-		}):
-		case err := <-m.done:
-			t.Fatalf("metis run exited: %v\n%s\n%s", err, m.stdout(), m.stderr())
-		case <-time.After(2 * time.Minute):
-			t.Fatalf("20_slow.sql did not start\n%s\n%s", m.stdout(), m.stderr())
-		}
-		engines := m.engines(t)
+		m, ws, engines := startSlowRun(t, bin, home)
 		m.ctrlBreak(t)
 		if code := m.exitCode(t); code != exitCancelled {
 			t.Errorf("exit code %d, want %d\n%s\n%s", code, exitCancelled, m.stdout(), m.stderr())
@@ -144,6 +123,139 @@ func TestWindowsShutdown(t *testing.T) {
 			t.Errorf("report status %q, want cancelled\n%s", rep.Status, b)
 		}
 	})
+
+	// metis killed outright: what End task in Task Scheduler, taskkill /F
+	// without /T, and Windows after the grace period of a closed console do.
+	// Nothing in metis runs, so only the job object can end the engine,
+	// which is in the middle of a query and would not read its closed stdin
+	// for a long time.
+	t.Run("run killed", func(t *testing.T) {
+		m, _, engines := startSlowRun(t, bin, home)
+		// taskkill without /F asks a program to close its windows. metis
+		// has none, so this is expected to fail and change nothing.
+		out, err := exec.Command("taskkill", "/PID", strconv.Itoa(m.cmd.Process.Pid)).CombinedOutput()
+		t.Logf("taskkill without /F: err=%v: %s", err, strings.TrimSpace(string(out)))
+		select {
+		case err := <-m.done:
+			t.Logf("metis exited on taskkill without /F: %v", err)
+		case <-time.After(time.Second):
+			t.Log("metis still running after taskkill without /F")
+			if err := m.cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			<-m.done
+		}
+		checkEnded(t, engines)
+	})
+
+	// The restart key on a real console: stdin is the console's input
+	// buffer, and the keys go in with WriteConsoleInput as if typed.
+	t.Run("serve restart key", func(t *testing.T) {
+		if !ui.Available() {
+			t.Skip("UI bundle not extracted; run scripts/build.sh")
+		}
+		conin, err := os.OpenFile("CONIN$", os.O_RDWR, 0)
+		if err != nil {
+			t.Skipf("no console input: %v", err)
+		}
+		defer func() { _ = conin.Close() }()
+		ws := newWorkspace(t)
+		m := startMetis(t, bin, home, conin, "serve", "-w", ws, "-no-open")
+		select {
+		case <-m.match(func(s string) string {
+			if strings.Contains(s, "Type r and Enter") {
+				return s
+			}
+			return ""
+		}):
+		case err := <-m.done:
+			t.Fatalf("metis serve exited: %v\n%s", err, m.stderr())
+		case <-time.After(2 * time.Minute):
+			t.Fatalf("no restart key in the banner: console stdin not seen as a terminal\n%s\n%s", m.stdout(), m.stderr())
+		}
+		before := m.engines(t)
+		typeKeys(t, conin, "r\r")
+		deadline := time.Now().Add(time.Minute)
+		for !strings.Contains(m.stderr(), "metis: engine running again") {
+			if time.Now().After(deadline) {
+				t.Fatalf("no restart after r and Enter\n%s", m.stderr())
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		checkEnded(t, before)
+		after := m.engines(t)
+		m.ctrlBreak(t)
+		if code := m.exitCode(t); code != exitOK {
+			t.Errorf("exit code %d, want %d\n%s", code, exitOK, m.stderr())
+		}
+		checkEnded(t, after)
+		t.Logf("stderr of serve with a console:\n%s", m.stderr())
+	})
+}
+
+// startSlowRun starts metis run on a workspace whose stage 20 runs for a
+// long time, and returns once that script's engine is up.
+func startSlowRun(t *testing.T, bin, home string) (*metisProc, string, []windows.Handle) {
+	t.Helper()
+	ws := newWorkspace(t)
+	// Long enough that only metis can end it: 10^12 rows.
+	slow := "SELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b;\n"
+	if err := os.WriteFile(filepath.Join(ws, "scripts", "20_slow.sql"), []byte(slow), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "scripts", "30_after.sql"), []byte("SELECT 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := startMetis(t, bin, home, nil, "run", "-w", ws)
+	select {
+	case <-m.match(func(s string) string {
+		if strings.Contains(s, "start scripts/20_slow.sql") {
+			return s
+		}
+		return ""
+	}):
+	case err := <-m.done:
+		t.Fatalf("metis run exited: %v\n%s\n%s", err, m.stdout(), m.stderr())
+	case <-time.After(2 * time.Minute):
+		t.Fatalf("20_slow.sql did not start\n%s\n%s", m.stdout(), m.stderr())
+	}
+	return m, ws, m.engines(t)
+}
+
+// inputRecord is INPUT_RECORD holding a KEY_EVENT_RECORD.
+type inputRecord struct {
+	eventType   uint16
+	_           uint16
+	keyDown     int32
+	repeatCount uint16
+	virtualKey  uint16
+	scanCode    uint16
+	char        uint16
+	controlKeys uint32
+}
+
+var writeConsoleInput = windows.NewLazySystemDLL("kernel32.dll").NewProc("WriteConsoleInputW")
+
+// typeKeys puts s into the console input buffer as key presses. Enter is
+// "\r".
+func typeKeys(t *testing.T, conin *os.File, s string) {
+	t.Helper()
+	const keyEvent = 1
+	var recs []inputRecord
+	for _, c := range s {
+		vk := uint16(c)
+		if c >= 'a' && c <= 'z' {
+			vk = uint16(c - 'a' + 'A')
+		}
+		for _, down := range []int32{1, 0} {
+			recs = append(recs, inputRecord{eventType: keyEvent, keyDown: down, repeatCount: 1, virtualKey: vk, char: uint16(c)})
+		}
+	}
+	var n uint32
+	r, _, err := writeConsoleInput.Call(conin.Fd(), uintptr(unsafe.Pointer(&recs[0])), uintptr(len(recs)), uintptr(unsafe.Pointer(&n)))
+	if r == 0 {
+		t.Fatalf("WriteConsoleInput: %v", err)
+	}
 }
 
 // serveURL is the UI address in the banner of metis serve.
@@ -177,10 +289,15 @@ func (l lockedBuilder) Write(p []byte) (int, error) {
 	return l.b.Write(p)
 }
 
-func startMetis(t *testing.T, bin, home string, args ...string) *metisProc {
+// startMetis starts metis in a process group of its own. stdin nil means
+// the null device.
+func startMetis(t *testing.T, bin, home string, stdin *os.File, args ...string) *metisProc {
 	t.Helper()
 	m := &metisProc{done: make(chan error, 1)}
 	m.cmd = exec.Command(bin, args...)
+	if stdin != nil {
+		m.cmd.Stdin = stdin
+	}
 	m.cmd.Env = append(os.Environ(), engine.HomeEnv+"="+home)
 	m.cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 	m.cmd.Stderr = lockedBuilder{&m.mu, &m.errOut}
