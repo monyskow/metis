@@ -500,10 +500,15 @@ class UI {
     await this.click(await this.waitFor("SQL query card", card, 120_000));
     await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 30_000));
     await this.type(SQL);
-    log(`running ${SQL}`);
-    await this.click(await this.waitFor("Run button", `(e.title || "").startsWith("Run the selection")`, 10_000));
-    for (const deadline = Date.now() + 60_000; Date.now() < deadline; await sleep(250)) {
-      if ((await this.eval("document.body.innerText"))?.includes(MARKER)) return;
+    await this.waitFor("SQL in the editor", `e.classList.contains("cm-content") && e.innerText.includes("metis-offline-")`, 10_000);
+    // A click that lands while the editor is still settling runs nothing
+    // (seen once on windows_amd64). The query is harmless to run again.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      log(`running ${SQL}${attempt > 1 ? ` (attempt ${attempt})` : ""}`);
+      await this.click(await this.waitFor("Run button", `(e.title || "").startsWith("Run the selection")`, 10_000));
+      for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(250)) {
+        if ((await this.eval("document.body.innerText"))?.includes(MARKER)) return;
+      }
     }
     throw new Error(`UI: query result ${MARKER} not shown`);
   }
