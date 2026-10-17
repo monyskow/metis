@@ -19,10 +19,11 @@ var initFiles = map[string]string{
 -- Extensions are bundled with metis; LOAD never downloads anything.
 -- Keep this file out of version control when it holds passwords.
 
--- SQL Server:
+-- SQL Server, password from the environment (see README, Credentials):
 -- LOAD mssql;
--- ATTACH 'Server=host,1433;Database=erp;User Id=reader;Password=...;TrustServerCertificate=true'
---     AS erp (TYPE mssql, READ_ONLY);
+-- CREATE SECRET erp_secret (TYPE mssql, HOST 'host', PORT 1433,
+--     DATABASE 'erp', USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS'));
+-- ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
 
 -- SQLite:
 -- ATTACH 'source/app.sqlite' AS app (TYPE sqlite, READ_ONLY);

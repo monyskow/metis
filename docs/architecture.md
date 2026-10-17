@@ -576,9 +576,21 @@ Source: community-extensions `description.yml` for `mssql` (v0.2.5) and
   git-ignored and never leave the machine. The init file is passed by path
   to `-init`, so it is readable by the user only; the build sets no
   permissions, the user's umask does.
-- If this is not enough, the one allowed addition is `${VAR}` substitution
-  from the process environment and an optional `.env` file in the workspace,
-  applied by metis before the text reaches DuckDB. No other templating.
+- Credentials from the environment need no metis feature: DuckDB's
+  `getenv()` works inside `CREATE SECRET`, and `ATTACH '' AS x (TYPE mssql,
+  SECRET s)` uses the secret. `ATTACH` itself accepts only a literal string.
+  `CREATE SECRET` does not autoload the extension, so `LOAD mssql;` comes
+  first (a plain `ATTACH ... (TYPE mssql)` does autoload it). Like the rest
+  of `sources.sql`, none of it is echoed to the log. Checked on DuckDB
+  v1.5.6 with mssql against SQL Server 2022; postgres secrets accept
+  `getenv()` too (#12, 2026-10-17).
+- `getenv()` hides the password from files, not from SQL: `metis serve`
+  and `metis run` pass the environment to DuckDB, so any script or UI
+  query can `SELECT getenv(...)`. Same exposure as a password in
+  `sources.sql`, which DuckDB can read from disk.
+- `${VAR}` substitution by metis (from the environment and an optional
+  `.env`) stays the one allowed addition if `getenv()` ever falls short.
+  Not implemented. No other templating.
 
 ## Security model
 

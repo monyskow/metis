@@ -105,6 +105,36 @@ exit codes, log line format and report schema are frozen and described in
 [examples/shop](examples/shop) is a four-stage workspace over SQLite and
 Parquet that runs without network.
 
+### Credentials
+
+`sources.sql` and `sources.<env>.sql` are git-ignored, so a password can
+sit in them. To keep it out of the file, read it from an environment
+variable with DuckDB's `getenv()` inside a secret, and attach through the
+secret. `ATTACH` itself only takes a literal string, so `getenv()` cannot
+go there directly.
+
+```sql
+LOAD mssql;  -- CREATE SECRET does not autoload the extension, ATTACH does
+CREATE SECRET erp_secret (
+    TYPE mssql,
+    HOST getenv('ERP_HOST'), PORT 1433, DATABASE 'erp',
+    USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS')
+);
+ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
+```
+
+- `sources.sql` is not echoed to the run log, so neither the call nor the
+  value shows up there.
+- An unset variable is an empty string. The run fails with
+  `Field 'host' cannot be empty` (or `'user'`, `'password'`).
+- The secret encrypts the connection by default (`USE_ENCRYPT true`). A
+  self-signed server certificate was accepted in testing; there is no
+  separate trust-certificate option on the secret.
+- Postgres secrets (`TYPE postgres`) accept `getenv()` as well.
+- This keeps the password out of files, not out of reach: anyone who can
+  run SQL in that DuckDB (a script, or the browser UI of `metis serve`)
+  can `SELECT getenv('ERP_PASS')`.
+
 ## Scheduled runs
 
 `metis run` is made for cron and the Windows Task Scheduler. What to know
@@ -122,6 +152,14 @@ first:
 - **No environment needed.** metis finds DuckDB next to its own binary, so
   `PATH` does not matter. Call metis by its full path. Set `METIS_HOME`
   only if the `metis` binary does not sit in the tool folder.
+- **Credentials from the environment.** If `sources.sql` or
+  `sources.<env>.sql` reads passwords with `getenv()`
+  ([Credentials](#credentials)), the scheduled job must see those
+  variables. cron starts with almost no environment: keep them in a file
+  only that user can read (`chmod 600`) and source it in the wrapper. Task
+  Scheduler has no per-task variables: set them as user variables of the
+  account the task runs as (`setx ERP_PASS ...` as that user, or System
+  Properties, Environment Variables).
 - **No overlap protection.** If a run is still going when the next one is
   due, both run. Space the schedule out, or use a lock (below).
 - **No log cleanup.** Old logs stay in `logs/` until you delete them.
