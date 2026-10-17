@@ -563,9 +563,9 @@ Community extensions are signed, so `allow_unsigned_extensions` stays off.
 | linux_amd64 | yes | yes | yes | yes |
 | linux_arm64 | yes | yes | yes | yes |
 | osx_arm64 | yes | yes | yes | yes |
-| osx_amd64 | yes | yes | **no** (excluded upstream) | no, or without mssql |
+| osx_amd64 | yes | yes | **no** (excluded upstream) | no (#18) |
 | windows_amd64 | yes | yes | yes | yes |
-| windows_arm64 | yes | yes | **no** | no |
+| windows_arm64 | yes | yes | **no** | no (#18) |
 
 Source: community-extensions `description.yml` for `mssql` (v0.2.5) and
 `httpserver` (2026-07-07), checked 2026-10-16.
