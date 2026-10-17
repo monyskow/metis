@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,7 +44,8 @@ type Options struct {
 	snapshot func(*workspace.Workspace) (workspace.Snapshot, error)
 }
 
-// Statuses of runs, stages and scripts.
+// Statuses of runs, stages and scripts. They appear in the log and the JSON
+// report and are part of the stable format.
 const (
 	StatusOK        = "ok"
 	StatusFailed    = "failed"
@@ -53,8 +53,15 @@ const (
 	StatusCancelled = "cancelled"
 )
 
+// SchemaVersion is the version of the JSON report format. Adding a key keeps
+// it; renaming or removing a key, or changing a value's type or meaning,
+// bumps it. The format is described in docs/architecture.md ("Stable
+// interface") and pinned by testdata/report-schema.golden.
+const SchemaVersion = 1
+
 // Report is written to logs/run-<ts>.json.
 type Report struct {
+	SchemaVersion int           `json:"schema_version"`
 	ToolVersion   string        `json:"tool_version"`
 	DuckDBVersion string        `json:"duckdb_version"`
 	Platform      string        `json:"platform"`
@@ -111,14 +118,43 @@ func (e usageError) Error() string   { return e.err.Error() }
 func (e usageError) Unwrap() []error { return []error{e.err, ErrUsage} }
 
 // argError marks a workspace error as a usage error, unless it is a file
-// system error (permission denied, I/O error) and not a missing file:
-// workspace returns those as *fs.PathError.
+// system error (see workspace.IsIOError).
 func argError(err error) error {
-	var pe *fs.PathError
-	if errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist) {
+	if workspace.IsIOError(err) {
 		return err
 	}
 	return usageError{err}
+}
+
+// Validate checks the arguments in opt against the workspace (sources file,
+// scripts, stage filter) without running anything, so a caller can report
+// bad arguments before it looks for the engine. Run does the same checks.
+// Errors caused by the arguments match ErrUsage.
+func Validate(ws *workspace.Workspace, opt Options) error {
+	_, _, err := plan(ws, opt)
+	return err
+}
+
+// plan returns the sources file and the stages to run.
+func plan(ws *workspace.Workspace, opt Options) (string, []workspace.Stage, error) {
+	sources, err := ws.SourcesFile(opt.Env)
+	if err != nil {
+		return "", nil, argError(err)
+	}
+	scripts, err := ws.Scripts(opt.Paths)
+	if err != nil {
+		return "", nil, argError(err)
+	}
+	stages := filterStages(workspace.GroupStages(scripts), opt.Stages)
+	if len(stages) == 0 {
+		return "", nil, usageError{errors.New("no scripts match the stage filter")}
+	}
+	for _, s := range scripts {
+		if strings.Contains(s.Path, "'") {
+			return "", nil, usageError{fmt.Errorf("script path %s contains a quote", s.Path)}
+		}
+	}
+	return sources, stages, nil
 }
 
 // Run executes the workspace. It returns an error only when the run could not
@@ -131,22 +167,9 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 	if opt.Parallel <= 0 {
 		opt.Parallel = DefaultParallel()
 	}
-	sources, err := ws.SourcesFile(opt.Env)
+	sources, stages, err := plan(ws, opt)
 	if err != nil {
-		return nil, argError(err)
-	}
-	scripts, err := ws.Scripts(opt.Paths)
-	if err != nil {
-		return nil, argError(err)
-	}
-	stages := filterStages(workspace.GroupStages(scripts), opt.Stages)
-	if len(stages) == 0 {
-		return nil, usageError{errors.New("no scripts match the stage filter")}
-	}
-	for _, s := range scripts {
-		if strings.Contains(s.Path, "'") {
-			return nil, usageError{fmt.Errorf("script path %s contains a quote", s.Path)}
-		}
+		return nil, err
 	}
 	// COPY TO does not create folders, and data/ is usually not versioned.
 	dirs := append([]string{workspace.LogsDir, workspace.TempDir}, workspace.DataDirs...)
@@ -164,6 +187,7 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 	defer func() { _ = logFile.Close() }()
 
 	rep := &Report{
+		SchemaVersion: SchemaVersion,
 		ToolVersion:   opt.ToolVersion,
 		DuckDBVersion: opt.DuckDBVersion,
 		Platform:      opt.Platform,
@@ -279,8 +303,14 @@ func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (
 		sr.DataChanges = diffSnaps(before, after)
 	}
 	sr.End = time.Now()
-	r.sink.logf("stage %d %s in %s, %d data file(s) changed",
-		st.Num, sr.Status, sr.End.Sub(sr.Start).Round(time.Millisecond), len(sr.DataChanges))
+	// DataChanges is nil, not empty, when a snapshot failed: the report
+	// then says null, and the log must not claim zero changes.
+	changes := "data changes not measured"
+	if sr.DataChanges != nil {
+		changes = fmt.Sprintf("%d data file(s) changed", len(sr.DataChanges))
+	}
+	r.sink.logf("stage %d %s in %s, %s",
+		st.Num, sr.Status, sr.End.Sub(sr.Start).Round(time.Millisecond), changes)
 	return sr, after
 }
 

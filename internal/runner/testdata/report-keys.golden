@@ -1,0 +1,12 @@
+data_change: op path size
+report cancelled: duckdb_version end log platform schema_version sources stages start status tool_version workspace
+report failed: duckdb_version end log platform schema_version sources stages start status tool_version workspace
+report ok: duckdb_version end log platform schema_version sources stages start status tool_version workspace
+script cancelled: duration_ms end exit_code script start status
+script failed: duration_ms end exit_code script start status
+script ok: duration_ms end exit_code script start status
+script skipped: duration_ms exit_code script status
+stage cancelled: data_changes end scripts stage start status
+stage failed: data_changes end scripts stage start status
+stage ok: data_changes end scripts stage start status
+stage skipped: data_changes end scripts stage start status

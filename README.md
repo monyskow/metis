@@ -96,12 +96,141 @@ metis run -env prod             # sources.prod.sql instead of sources.sql
 ```
 
 Each run writes `logs/run-<timestamp>.log` and `logs/run-<timestamp>.json`.
-Exit codes of `metis run`: 0 ok, 1 a script failed or the run could not
-start (engine missing, `logs/` or `data/` not writable), 2 bad arguments
-(not a workspace, unknown script, missing sources file), 130 cancelled.
+Exit codes: 0 ok, 1 failed, 2 bad arguments, 130 interrupted. The exact
+exit codes, log line format and report schema are frozen and described in
+[docs/architecture.md, Stable interface](docs/architecture.md#stable-interface).
 
 [examples/shop](examples/shop) is a four-stage workspace over SQLite and
 Parquet that runs without network.
+
+## Scheduled runs
+
+`metis run` is made for cron and the Windows Task Scheduler. What to know
+first:
+
+- **Where the results land.** In the workspace: `logs/run-<YYYYMMDD-HHMMSS>.log`
+  and `logs/run-<YYYYMMDD-HHMMSS>.json`, local start time. The workspace is
+  the `-w` folder, or the current folder without `-w`. Neither scheduler
+  starts in your workspace, so always pass `-w` (or set the start folder).
+- **What the exit code says.** 0 ok, 1 failed, 2 bad arguments, 130
+  interrupted. Anything but 0 needs a look.
+- **Errors before the run starts** (bad argument, engine missing) go to
+  stderr and no log file is written. Redirect stderr somewhere, or you
+  will not see them.
+- **No environment needed.** metis finds DuckDB next to its own binary, so
+  `PATH` does not matter. Call metis by its full path. Set `METIS_HOME`
+  only if the `metis` binary does not sit in the tool folder.
+- **No overlap protection.** If a run is still going when the next one is
+  due, both run. Space the schedule out, or use a lock (below).
+- **No log cleanup.** Old logs stay in `logs/` until you delete them.
+
+To read the newest report (with [jq](https://jqlang.org)):
+
+```sh
+r=$(ls -t /srv/etl/shop/logs/run-*.json | head -n 1)
+jq -r '.status' "$r"
+jq -r '.stages[].scripts[] | select(.status == "failed") | "\(.script) exit \(.exit_code)"' "$r"
+```
+
+### cron (Linux, macOS)
+
+cron starts jobs in your home folder with a minimal environment.
+`crontab -e`, then for example every night at 02:30:
+
+```cron
+30 2 * * *  /opt/metis/metis run -w /srv/etl/shop -env prod >>"$HOME/metis-shop.cron.log" 2>&1
+```
+
+The redirect keeps early errors that never reach `logs/`. Without it, cron
+mails the output to the user (if mail is set up) or drops it.
+
+To act on a failure, wrap the run in a small script and call that from
+cron instead:
+
+```sh
+#!/bin/sh
+# /srv/etl/shop-nightly.sh
+cd /srv/etl/shop || exit 1
+/opt/metis/metis run -env prod
+code=$?
+if [ "$code" -ne 0 ]; then
+  report=$(ls -t logs/run-*.json 2>/dev/null | head -n 1)
+  echo "metis run exited $code, report: ${report:-none}" | mail -s "ETL shop failed" ops@example.com
+fi
+exit "$code"
+```
+
+```cron
+30 2 * * *  flock -n /tmp/metis-shop.lock /srv/etl/shop-nightly.sh >>"$HOME/metis-shop.cron.log" 2>&1
+```
+
+`flock -n` (Linux, util-linux) skips the run when the previous one still
+holds the lock. Delete logs older than 30 days:
+
+```cron
+0 3 * * 0  find /srv/etl/shop/logs -name 'run-*' -mtime +30 -delete
+```
+
+### Windows Task Scheduler
+
+From a command prompt, every night at 02:30:
+
+```bat
+schtasks /Create /TN "metis\shop nightly" /SC DAILY /ST 02:30 /TR "C:\metis\metis.exe run -w D:\etl\shop -env prod"
+```
+
+This runs only while you are logged on. To run whether you are logged on
+or not, add `/RU <domain>\<user> /RP` (schtasks asks for the password).
+Paths with spaces need escaped quotes inside `/TR`
+(`/TR "\"C:\Program Files\metis\metis.exe\" run -w \"D:\etl\my shop\""`);
+a wrapper script (below) is easier.
+
+The same in the GUI (Task Scheduler, **Create Task**):
+
+1. **General**: a name; pick **Run whether user is logged on or not** for
+   a server.
+2. **Triggers**: **New**, Daily, 02:30.
+3. **Actions**: **New**, **Start a program**.
+   - **Program/script**: `C:\metis\metis.exe`
+   - **Add arguments**: `run -env prod`
+   - **Start in**: `D:\etl\shop` (the workspace, no quotes). Without it the
+     task starts in `C:\Windows\System32` and metis says it is not a
+     workspace. `-w D:\etl\shop` in the arguments works too.
+4. **Settings**: keep **Do not start a new instance** so runs never
+   overlap.
+
+The task's exit code shows as **Last Run Result** in hex: `(0x0)` ok,
+`(0x1)` failed, `(0x2)` bad arguments, `(0x82)` interrupted (130).
+`(0x41301)` means the task is still running. From the command line:
+
+```bat
+schtasks /Query /TN "metis\shop nightly" /V /FO LIST
+```
+
+prints it in decimal as **Last Result**.
+
+A task has no console, so stdout and stderr are lost. The run's own log
+is in `logs\` anyway; to keep early errors too, run a wrapper
+`D:\etl\shop-nightly.cmd` as the task (Program/script: the `.cmd` file):
+
+```bat
+@echo off
+cd /d D:\etl\shop
+C:\metis\metis.exe run -env prod >> "%USERPROFILE%\metis-shop.log" 2>&1
+exit /b %ERRORLEVEL%
+```
+
+`exit /b %ERRORLEVEL%` passes metis's exit code on, so Last Run Result
+still shows it. Ending the task (**End**, or **Stop the task if it runs
+longer than**) kills metis without a CTRL+C: the log stops mid-run and no
+JSON report is written. Delete logs older than 30 days:
+
+```bat
+forfiles /p D:\etl\shop\logs /m run-* /d -30 /c "cmd /c del @path"
+```
+
+If Windows blocks `metis.exe` from a downloaded zip, unblock it first (see
+[macOS and Windows block the download](#macos-and-windows-block-the-download)).
 
 ## SQL in the browser
 

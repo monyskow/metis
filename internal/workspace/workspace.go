@@ -26,17 +26,41 @@ type Workspace struct {
 	Root string
 }
 
-// Open checks that dir is a workspace.
+// IsIOError reports whether err is a file system error other than a missing
+// file: permission denied, an I/O error, too many open files. Workspace
+// functions return those as *fs.PathError with the real cause. Every other
+// error they return is about the arguments or the workspace contents (not a
+// workspace, missing sources file, unknown script). Callers use this to tell
+// exit code 1 from 2.
+func IsIOError(err error) bool {
+	var pe *fs.PathError
+	return errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist)
+}
+
+// Open checks that dir is a workspace. A folder that cannot be read gives
+// the real error, not "not a workspace".
 func Open(dir string) (*Workspace, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	// A deployed workspace may carry only sources.<env>.sql.
-	if m, _ := filepath.Glob(filepath.Join(root, "sources*.sql")); len(m) == 0 {
-		return nil, fmt.Errorf("%s is not a workspace: no sources.sql (create one with metis init)", root)
+	entries, err := os.ReadDir(root)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil, fmt.Errorf("%s is not a workspace: no such folder", root)
+	case err != nil:
+		if st, serr := os.Stat(root); serr == nil && !st.IsDir() {
+			return nil, fmt.Errorf("%s is not a workspace: not a folder", root)
+		}
+		return nil, err // permission or I/O error: keep the real cause
 	}
-	return &Workspace{Root: root}, nil
+	// A deployed workspace may carry only sources.<env>.sql.
+	for _, e := range entries {
+		if ok, _ := filepath.Match("sources*.sql", e.Name()); ok {
+			return &Workspace{Root: root}, nil
+		}
+	}
+	return nil, fmt.Errorf("%s is not a workspace: no sources.sql (create one with metis init)", root)
 }
 
 // SourcesFile returns the workspace-relative init file for env: sources.sql
@@ -77,13 +101,15 @@ var stagePrefix = regexp.MustCompile(`^(\d+)_`)
 // directly in scripts/. Paths are relative to the workspace root.
 func (w *Workspace) Scripts(paths []string) ([]Script, error) {
 	if len(paths) == 0 {
-		matches, err := filepath.Glob(filepath.Join(w.Root, ScriptsDir, "*.sql"))
-		if err != nil {
-			return nil, err
+		// filepath.Glob would hide an unreadable scripts/ as "no scripts".
+		entries, err := os.ReadDir(filepath.Join(w.Root, ScriptsDir))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err // permission or I/O error: keep the real cause
 		}
-		for _, m := range matches {
-			rel, _ := filepath.Rel(w.Root, m)
-			paths = append(paths, rel)
+		for _, e := range entries {
+			if ok, _ := filepath.Match("*.sql", e.Name()); ok {
+				paths = append(paths, filepath.Join(ScriptsDir, e.Name()))
+			}
 		}
 	}
 	var out []Script

@@ -23,12 +23,13 @@ import (
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
-// Exit codes, stable for cron and the task scheduler.
+// Exit codes, frozen for cron and the task scheduler. The contract is in
+// docs/architecture.md ("Stable interface"); TestExitCodeContract pins it.
 const (
 	exitOK        = 0
-	exitFailed    = 1 // a script failed, run could not start (I/O, engine), or doctor found a problem
-	exitUsage     = 2 // bad arguments, not a workspace; serve: engine missing
-	exitCancelled = 130
+	exitFailed    = 1   // a script failed, the command could not start (engine or UI missing, I/O error), or doctor found a problem
+	exitUsage     = 2   // bad arguments: unknown command or flag, not a workspace, missing sources file, unknown script
+	exitCancelled = 130 // interrupted (CTRL+C, SIGTERM) before the work was done
 )
 
 const usage = `metis: portable SQL workbench and ETL runner on DuckDB
@@ -131,7 +132,19 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	ws, err := workspace.Open(*dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return workspaceExit(err)
+	}
+	opt := runner.Options{
+		Env:      *env,
+		Parallel: *par,
+		Stages:   only,
+		Paths:    paths,
+		Out:      stdout,
+	}
+	// Arguments first: a bad one exits 2 even on a machine without DuckDB.
+	if err := runner.Validate(ws, opt); err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return runExit(nil, err)
 	}
 	// A missing or broken engine is an install problem, not a bad argument:
 	// no flag of metis run points at it.
@@ -146,17 +159,9 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	plat, _ := eng.Platform(ctx)
+	opt.ToolVersion, opt.DuckDBVersion, opt.Platform = version, ver, plat
 
-	rep, err := runner.Run(ctx, eng, ws, runner.Options{
-		Env:           *env,
-		Parallel:      *par,
-		Stages:        only,
-		Paths:         paths,
-		Out:           stdout,
-		ToolVersion:   version,
-		DuckDBVersion: ver,
-		Platform:      plat,
-	})
+	rep, err := runner.Run(ctx, eng, ws, opt)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 	}
@@ -214,6 +219,15 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 		args = args[1:]
 	}
 	return append(pos, rest...), nil
+}
+
+// workspaceExit maps an error from the workspace package to an exit code:
+// a permission or I/O error is a failure, anything else a bad argument.
+func workspaceExit(err error) int {
+	if workspace.IsIOError(err) {
+		return exitFailed
+	}
+	return exitUsage
 }
 
 // parseExit maps a flag parse error to an exit code: -h is not an error.
