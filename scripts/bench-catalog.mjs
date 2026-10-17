@@ -9,11 +9,15 @@
 //
 //   engine     `metis serve` started -> engine ready (serve prints the UI URL)
 //   connected  -> Duck-UI shows "metis" as the current connection
-//   catalog    -> the last DESCRIBE answered (Duck-UI's catalog loop is over)
-//   sidebar    -> the attached database shows up in the explorer
-//   query      -> a query typed right after "connected" shows its result;
-//                 it is run while the catalog still loads, then once more
-//                 after the catalog is done (its latency is printed too)
+//   catalog    -> the last DESCRIBE answered (Duck-UI's catalog loop is over);
+//                 a catalog request httpserver refuses ends the run
+//   explorer   -> the explorer entry of the attached database counts all
+//                 tables and lists a row for each (a MutationObserver in
+//                 the page notes it; the script never scans the page DOM
+//                 while the catalog loads)
+//   query      -> a query typed right after "connected" shows its result
+//                 (Duck-UI shows "connected" only once the catalog is
+//                 loaded); it runs once more later, both latencies printed
 //   reload     a CREATE run from the UI makes Duck-UI load the whole
 //              catalog again: its time, and a query's latency meanwhile
 //
@@ -22,7 +26,7 @@
 //
 // Sources:
 //   -sources FILE     use FILE as sources.sql (for example an mssql ATTACH);
-//                     the database to wait for in the sidebar is -db
+//                     the database to wait for in the explorer is -db
 //   -generate KIND:N  build a local source with N tables in the temporary
 //                     workspace and ATTACH it as "bench": KIND is duckdb
 //                     (five schemas) or sqlite (one schema, schema name as a
@@ -242,20 +246,22 @@ function generate(env, { kind, n }) {
   return attach([...type, "READ_ONLY"]);
 }
 
+// startServe runs metis serve. stdout and stderr are kept apart, so a
+// chunk of one never splits the "ui http://..." line of the other.
 function startServe(bin, ws) {
   const { p, exited } = start(bin, ["serve", "-w", ws, "-no-open"], { stdio: ["ignore", "pipe", "pipe"] });
-  let out = "";
-  const s = { p, exited, output: () => out, url: null, readyAt: null };
-  const onData = (b) => {
-    out += b;
-    const m = !s.url && out.match(/^ui\s+(http:\/\/127\.0\.0\.1:\d+\/)/m);
+  let stdout = "";
+  let stderr = "";
+  const s = { p, exited, output: () => `${stdout}${stderr ? `--- stderr\n${stderr}` : ""}`, url: null, readyAt: null };
+  p.stdout.on("data", (b) => {
+    stdout += b;
+    const m = !s.url && stdout.match(/^ui\s+(http:\/\/127\.0\.0\.1:\d+\/)$/m);
     if (m) {
       s.url = m[1];
       s.readyAt = Date.now();
     }
-  };
-  p.stdout.on("data", onData);
-  p.stderr.on("data", onData);
+  });
+  p.stderr.on("data", (b) => (stderr += b));
   return s;
 }
 
@@ -280,14 +286,17 @@ function startChrome(chrome, profile) {
   return start(chrome, args, { stdio: "ignore" });
 }
 
-async function devtoolsURL(profile) {
+async function devtoolsURL(profile, exited) {
   const file = join(profile, "DevToolsActivePort");
-  for (const deadline = Date.now() + 30_000; Date.now() < deadline; await sleep(100)) {
+  let gone = null;
+  exited.then((r) => (gone = r));
+  for (const deadline = Date.now() + 30_000; Date.now() < deadline && !gone; await sleep(100)) {
     if (!existsSync(file)) continue;
     const [port, path] = readFileSync(file, "utf8").split("\n");
     if (port && path) return `ws://127.0.0.1:${port}${path}`;
   }
-  throw new SetupError("Chrome did not start");
+  const why = gone?.error ? gone.error.message : gone ? `exited with code ${gone.code}` : "no DevToolsActivePort";
+  throw new SetupError(`Chrome did not start: ${why}`);
 }
 
 // CDP is a minimal DevTools Protocol client with flattened sessions.
@@ -374,7 +383,15 @@ class ApiLog {
     this.tableRows = 0; // sum of rows of information_schema.tables answers
     this.tablesDone = 0;
     this.describeDone = 0;
+    this.catalogEnd = 0; // latest end of a counted catalog request
     this.catalogAt = null;
+    this.error = null; // first catalog request httpserver refused
+  }
+
+  // response keeps the HTTP status; loadingFinished does not carry it.
+  response(sid, p) {
+    const r = this.open.get(`${sid}:${p.requestId}`);
+    if (r) r.status = p.response.status;
   }
 
   // willBeSent records a request. Its SQL may need one more CDP call;
@@ -397,22 +414,34 @@ class ApiLog {
     });
   }
 
+  // finished counts a request. It awaits CDP calls, so requests can be
+  // counted in another order than they ended: catalogAt is the latest end
+  // of all counted catalog requests, not the end of the last one counted.
   async finished(sid, p, failed) {
     const key = `${sid}:${p.requestId}`;
     const r = this.open.get(key);
     if (!r) return;
     r.end = Date.now();
     await r.ready;
-    this.open.delete(key);
-    r.failed = failed;
-    if (!failed && (r.kind === "databases" || r.kind === "tables")) {
+    const ok = !failed && r.status >= 200 && r.status < 300;
+    r.failed = !ok;
+    const catalog = r.kind !== "other";
+    if (catalog || !ok) {
       const body = await this.cdp
         .send("Network.getResponseBody", { requestId: p.requestId }, sid)
         .then((x) => (x.base64Encoded ? Buffer.from(x.body, "base64").toString("utf8") : x.body))
         .catch(() => "");
-      r.rows = rowCount(body);
+      if (ok) r.rows = rowCount(body);
+      else if (catalog && !this.error) {
+        // Duck-UI goes on without that part of the catalog, so the numbers
+        // would describe a smaller catalog than the source has.
+        const why = failed ? "request failed" : `HTTP ${r.status}`;
+        this.error = `${r.sql.trim().slice(0, 120)}: ${why}: ${body.trim().slice(0, 500)}`;
+      }
     }
+    this.open.delete(key);
     this.done.push(r);
+    if (catalog) this.catalogEnd = Math.max(this.catalogEnd, r.end);
     if (r.kind === "databases" && this.databases === null) this.databases = r.rows ?? 0;
     if (r.kind === "tables") {
       this.tablesDone++;
@@ -425,8 +454,13 @@ class ApiLog {
       this.tablesDone >= this.databases &&
       this.describeDone >= this.tableRows
     ) {
-      this.catalogAt = r.end;
+      this.catalogAt = this.catalogEnd;
     }
+  }
+
+  // check throws when a catalog request failed.
+  check() {
+    if (this.error) throw new Error(`catalog request failed: ${this.error}`);
   }
 
   summary() {
@@ -528,6 +562,42 @@ class UI {
   }
 }
 
+// watcher is installed in the page before it loads. A MutationObserver
+// notes when the metis connection becomes current and every change of the
+// explorer entry of database db: its table count and how many table rows
+// it lists. The script polls only window.__bench, so it never scans the
+// DOM of the page it measures.
+function watcher(db) {
+  return `(() => {
+    const db = ${JSON.stringify(db)};
+    const b = (window.__bench = { connectedAt: null, explorer: [], stop: false });
+    let last = "";
+    const look = () => {
+      if (b.stop) return obs.disconnect();
+      const conn = window.env?.DUCK_UI_EXTERNAL_CONNECTION_NAME;
+      if (!b.connectedAt && conn && document.querySelector('[aria-label="Switch connection, current: ' + conn + '"]')) {
+        b.connectedAt = Date.now();
+      }
+      const tree = document.querySelector('ul[role=tree][aria-label="Database schema"]');
+      if (!tree) return;
+      for (const li of tree.children) {
+        if (li.querySelector(":scope > button span.font-medium")?.textContent.trim() !== db) continue;
+        const count = Number.parseInt(li.querySelector(":scope > button span.tabular-nums")?.textContent, 10);
+        const listed = li.querySelectorAll(":scope > ul[role=group] > li[role=treeitem]").length;
+        const key = count + "/" + listed;
+        if (key !== last) {
+          last = key;
+          b.explorer.push({ at: Date.now(), count, listed });
+        }
+      }
+    };
+    const obs = new MutationObserver(look);
+    const start = () => obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label"] });
+    if (document.documentElement) start();
+    else document.addEventListener("readystatechange", start, { once: true });
+  })()`;
+}
+
 async function measure(opts, env) {
   execFileSync(env.bin, ["init", env.ws], { stdio: "ignore" });
   const sources = opts.generate ? generate(env, opts.generate) : readFileSync(opts.sources, "utf8");
@@ -535,7 +605,7 @@ async function measure(opts, env) {
 
   // Chrome starts first, so its start-up is not part of the numbers.
   env.browser = startChrome(env.chrome, env.profile);
-  const cdp = await CDP.connect(await devtoolsURL(env.profile));
+  const cdp = await CDP.connect(await devtoolsURL(env.profile, env.browser.exited));
   env.cdp = cdp;
   const api = new ApiLog(cdp);
   const pages = new Map();
@@ -555,6 +625,9 @@ async function measure(opts, env) {
       }
       case "Network.requestWillBeSent":
         api.willBeSent(sid, p);
+        break;
+      case "Network.responseReceived":
+        api.response(sid, p);
         break;
       case "Network.loadingFinished":
         api.finished(sid, p, false);
@@ -587,6 +660,8 @@ async function measure(opts, env) {
 
   const deadline = t0 + opts.timeout * 1000;
   const left = () => Math.max(1000, deadline - Date.now());
+  await cdp.send("Page.enable", {}, ui.sid);
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: watcher(opts.db) }, ui.sid);
   await cdp.send("Page.navigate", { url: env.serve.url }, ui.sid);
   const name = `e.placeholder === "Your name"`;
   const card = `e.textContent.trim().startsWith("SQL query")`;
@@ -597,27 +672,17 @@ async function measure(opts, env) {
     await ui.type("metis");
     await ui.click(await ui.waitFor("Create profile button", `e.textContent.trim() === "Create profile"`, 10_000));
   }
-  const conn = await ui.eval(`window.env?.DUCK_UI_EXTERNAL_CONNECTION_NAME ?? ""`);
-  await ui.waitFor(`${conn} connection`, `e.getAttribute("aria-label") === ${JSON.stringify(`Switch connection, current: ${conn}`)}`, left());
-  res.connected = since(Date.now());
-  log(`connected to ${conn}`);
-
-  // Watch the explorer from now on, next to the first query. It lists each
-  // database with its table count: "bench\n110".
-  const sidebar = (async () => {
-    const entry = `\n${opts.db}\n`;
-    for (;; await sleep(100)) {
-      if (Date.now() > deadline) throw new Error(`database ${opts.db} not shown in the explorer`);
-      const text = `\n${(await ui.eval("document.body.innerText")) ?? ""}`;
-      const at = text.indexOf(entry);
-      if (at >= 0) {
-        res.sidebar = since(Date.now());
-        res.sidebarCount = Number.parseInt(text.slice(at + entry.length), 10);
-        return;
-      }
+  const bench = () => ui.eval("window.__bench");
+  for (;; await sleep(100)) {
+    api.check();
+    if (Date.now() > deadline) throw new Error(`no metis connection in ${opts.timeout} s (${api.describeDone} of ${api.tableRows} DESCRIBE)`);
+    const b = await bench();
+    if (b?.connectedAt) {
+      res.connected = since(b.connectedAt);
+      break;
     }
-  })();
-  sidebar.catch(() => {});
+  }
+  log("connected to metis");
 
   // First query, typed as soon as the connection is there.
   await ui.click(await ui.waitFor("SQL query card", card, left()));
@@ -628,11 +693,29 @@ async function measure(opts, env) {
   log(`first query shown after ${res.firstQueryMs} ms${res.firstQueryDuringCatalog ? ", catalog still loading" : ""}`);
 
   for (; api.catalogAt === null; await sleep(100)) {
+    api.check();
     if (Date.now() > deadline) throw new Error(`catalog not loaded in ${opts.timeout} s (${api.describeDone} of ${api.tableRows} DESCRIBE)`);
   }
   res.catalog = since(api.catalogAt);
   log(`catalog loaded: ${api.describeDone} DESCRIBE`);
-  await sidebar;
+
+  // The explorer is done when its entry for db counts every table and
+  // lists a row for each. Duck-UI hides a database without tables when
+  // there are others, so with no tables there is nothing to wait for.
+  for (; api.tableRows > 0; await sleep(100)) {
+    const b = await bench();
+    const full = b?.explorer.find((e) => e.count === api.tableRows && e.listed === api.tableRows);
+    if (full) {
+      res.sidebar = since(full.at);
+      res.sidebarCount = full.listed;
+      break;
+    }
+    if (Date.now() > deadline) {
+      const e = b?.explorer.at(-1);
+      throw new Error(`explorer does not list all ${api.tableRows} tables of ${opts.db}: ${e ? `count ${e.count}, ${e.listed} rows` : "no entry"}`);
+    }
+  }
+  await ui.eval("window.__bench.stop = true");
 
   const q2 = await ui.query(2, 60_000);
   res.queryAfterMs = q2.shown - q2.clicked;
@@ -644,13 +727,20 @@ async function measure(opts, env) {
   // CREATE, ALTER, DROP, ATTACH, DETACH, INSTALL or LOAD. Run one, then a
   // plain query while that reload runs.
   const d0 = api.describeDone;
+  if (d0 === 0) {
+    // Nothing to describe, so a reload sends no DESCRIBE to wait for.
+    res.reloadS = null;
+    return res;
+  }
   const ddl = await ui.run("CREATE OR REPLACE TEMP TABLE metis_bench AS SELECT 1 AS x");
   for (; api.describeDone === d0; await sleep(50)) {
+    api.check();
     if (Date.now() > deadline) throw new Error("no catalog reload after CREATE");
   }
   const q4 = await ui.query(4, left());
   res.queryDuringReloadMs = q4.shown - q4.clicked;
   for (;; await sleep(100)) {
+    api.check();
     if (Date.now() > deadline) throw new Error(`catalog reload after CREATE did not end: ${api.describeDone - d0} DESCRIBE of ${d0}`);
     const last = api.done.at(-1);
     const busy = [...api.open.values()].some((r) => r.kind !== "other");
@@ -658,7 +748,7 @@ async function measure(opts, env) {
   }
   const reload = api.done.filter((r) => r.kind === "describe" && r.at >= ddl);
   res.reloadDescribes = reload.length;
-  res.reloadS = reload.length ? (reload.at(-1).end - ddl) / 1000 : 0;
+  res.reloadS = Math.max(...reload.map((r) => r.end)) / 1000 - ddl / 1000;
   return res;
 }
 
@@ -671,9 +761,13 @@ function fmt(res, opts) {
     `connected   ${s(res.connected)}`,
     `first query ${s(res.firstQuery)} (${res.firstQueryMs} ms after Run${res.firstQueryDuringCatalog ? ", while the catalog loaded" : ""})`,
     `catalog     ${s(res.catalog)}`,
-    `sidebar     ${s(res.sidebar)} (${opts.db} listed with ${res.sidebarCount} tables)`,
+    res.sidebar == null
+      ? "explorer    - (no tables to list)"
+      : `explorer    ${s(res.sidebar)} (${opts.db} lists all ${res.sidebarCount} tables)`,
     `query after ${res.queryAfterMs} ms after Run`,
-    `reload      ${res.reloadS.toFixed(1)} s, ${res.reloadDescribes} DESCRIBE again after one CREATE; a query meanwhile took ${res.queryDuringReloadMs} ms`,
+    res.reloadS == null
+      ? "reload      - (no tables)"
+      : `reload      ${res.reloadS.toFixed(1)} s, ${res.reloadDescribes} DESCRIBE again after one CREATE; a query meanwhile took ${res.queryDuringReloadMs} ms`,
     "",
     "requests to /api/   count  failed  total s  avg ms  max ms",
   ];

@@ -656,18 +656,22 @@ Docker under x86 emulation (amd64 image on arm64), so its per-query cost is
 higher than on a real server. Every database has N tables in five schemas
 (`dbo`, `sales`, `hr`, `ops`, `fin`), 5 to 30 columns each (18 on
 average), primary keys, plus 10 views. The DuckDB and SQLite files hold the
-same tables (SQLite with the schema as a name prefix). One run per cell.
+same tables (SQLite with the schema as a name prefix). One run per cell;
+two full runs a few hours apart differed by less than 5 %.
 
-Time from `metis serve` start until the UI is usable (the catalog is
-loaded, the explorer lists all tables, a query can be typed). The engine
-itself is ready in 0.1-0.6 s in every case.
+Time from `metis serve` start until the UI is usable: the explorer entry
+of the database counts all its tables and lists a row for each, and a
+query can be typed (Duck-UI shows the connection as current at the same
+moment). A `MutationObserver` in the page notes it, so the measurement
+does not scan the page while it loads. The engine itself is ready in
+0.1-0.6 s in every case.
 
 | Tables + 10 views | DuckDB file | SQLite file | SQL Server, warm | SQL Server, cold |
 |---|---|---|---|---|
-| 100 | 0.7 s | 0.7 s | 0.9 s | 3.1 s |
-| 1000 | 1.3 s | 4.6 s | 3.4 s | 25.5 s |
-| 5000 | 3.9 s | 101 s | 17.8 s | 127 s |
-| 5000, `schema_filter` keeps 2 of 5 schemas | | | | 51 s (2010 tables) |
+| 100 | 0.8 s | 0.8 s | 1.0 s | 3.2 s |
+| 1000 | 1.4 s | 4.8 s | 3.5 s | 26.3 s |
+| 5000 | 4.4 s | 103 s | 17.8 s | 124 s |
+| 5000, `schema_filter` keeps 2 of 5 schemas | | | | 49 s (2010 tables) |
 
 Cold means SQL Server's plan cache is empty (a fresh server, or `DBCC
 FREEPROCCACHE`); warm is a second start against the same server. The
@@ -680,7 +684,7 @@ cached, so the reload after a `CREATE` takes 3 s at 5000 tables on SQL
 Server, the same as on a DuckDB file. SQLite has no such cache: every
 `DESCRIBE` rereads the schema, so its cost grows with the table count (20
 ms per table at 5000, 1.2 ms at 100) and the reload takes as long as the
-first load (99.5 s at 5000).
+first load (100 s at 5000).
 
 Where the time goes at 5000 tables, the same work in one `duckdb` CLI
 process, without the UI:
@@ -691,21 +695,27 @@ process, without the UI:
 | SQLite file | 94.9 s | 1.5 s |
 | SQL Server, cold | 107.8 s | 3.4 s |
 
-So the UI and HTTP path adds about 0.65 ms per request (3.9 s for 5010
-requests on a DuckDB file, of which 2.6 s are inside httpserver). That is
+So the UI and HTTP path adds about 0.65 ms per request: on a DuckDB file
+the last of 5010 `DESCRIBE`s answers 3.9 s after `metis serve` starts,
+against 0.64 s for the same work in the CLI, and the requests spend 2.5 s
+in total between the browser sending them and the answer arriving. That is
 small next to the source's own cost per `DESCRIBE`, and one query for all
 columns would cut the worst case from two minutes to a few seconds.
 
 Recommendation:
 
-- Up to about 1000 tables nothing needs doing: a few seconds warm, about
-  25 s on a cold SQL Server under emulation.
-- For larger SQL Server databases, attach only the schemas the UI needs:
-  `schema_filter` and `table_filter` are regex ATTACH (or secret) options
-  of the mssql extension and hide the rest from the catalog (per the
-  extension's docs also from queries; `mssql_scan()` still reaches them).
-  Start time scales with the tables that stay visible. Documented
-  in the README.
+- Up to about 1000 tables in a local file nothing needs doing (1.4 s on
+  DuckDB, 4.8 s on SQLite). On SQL Server, 1000 tables take 3.5 s warm but
+  26 s cold under emulation; a real server compiles faster, but expect
+  seconds to tens of seconds after a server restart.
+- For larger SQL Server databases, give `metis serve` its own sources file
+  (`sources.ui.sql`, `metis serve -env ui`) that attaches only the schemas
+  the UI needs: `schema_filter` and `table_filter` are regex ATTACH (or
+  secret) options of the mssql extension. They hide the rest from queries
+  too, not only from the explorer (checked: `FROM bench.hr.t00002` fails
+  with "schema hr does not exist"), which is why they do not belong in the
+  `sources.sql` that `metis run` uses. Start time scales with the tables
+  that stay visible. Documented in the README.
 - Big SQLite catalogs are slow in the UI whatever metis does; copy what is
   needed to Parquet with `metis run`.
 - The real fix is upstream in Duck-UI: one `duckdb_columns()` query per
