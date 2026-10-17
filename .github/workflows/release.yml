@@ -139,9 +139,10 @@ jobs:
           rc=0
           METIS_HOME="$DIST" go test -v ./... >"$RUNNER_TEMP/test.log" 2>&1 || rc=$?
           grep -E '^(ok|FAIL|---|panic)|^\s+--- (FAIL|SKIP)' "$RUNNER_TEMP/test.log" | grep -v -- '--- PASS' || true
-          # The Windows shutdown test logs what taskkill and the console do.
-          sed -n '/^=== RUN   TestWindowsShutdown$/,/^--- [A-Z]*: TestWindowsShutdown /p' "$RUNNER_TEMP/test.log"
           if [ "$rc" != 0 ]; then cat "$RUNNER_TEMP/test.log"; exit "$rc"; fi
+          # The Windows shutdown test logs what taskkill and the console do.
+          # On failure the whole log is printed above instead.
+          sed -n '/^=== RUN   TestWindowsShutdown$/,/^--- [A-Z]*: TestWindowsShutdown /p' "$RUNNER_TEMP/test.log"
 
       # The arm64 Ubuntu image has no Chrome, and Google ships no linux arm64
       # build. Playwright builds Chromium for it.

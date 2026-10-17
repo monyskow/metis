@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -74,9 +75,9 @@ func TestWindowsShutdown(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPost, url+"api/", strings.NewReader("SELECT 6 * 7 AS answer"))
 		req.Header.Set(server.APIKeyHeader, strings.TrimSpace(string(key)))
 		req.Header.Set("format", "JSONCompact")
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("query: %v\n%s", err, m.stderr())
 		}
 		b, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
@@ -191,6 +192,84 @@ func TestWindowsShutdown(t *testing.T) {
 		checkEnded(t, after)
 		t.Logf("stderr of serve with a console:\n%s", m.stderr())
 	})
+
+	// Closing the console window: metis runs in a console of its own, and a
+	// helper posts WM_CLOSE to that console's window, as the X button does.
+	// The console then sends CTRL_CLOSE_EVENT, which Go delivers as SIGTERM,
+	// and Windows kills metis if it is not gone within about 5 s.
+	t.Run("serve console closed", func(t *testing.T) {
+		if !ui.Available() {
+			t.Skip("UI bundle not extracted; run scripts/build.sh")
+		}
+		ws := newWorkspace(t)
+		m := startMetisFlags(t, bin, home, nil, windows.CREATE_NEW_CONSOLE, "serve", "-w", ws, "-no-open")
+		var url string
+		select {
+		case url = <-m.match(serveURL.FindString):
+		case err := <-m.done:
+			t.Fatalf("metis serve exited: %v\n%s", err, m.stderr())
+		case <-time.After(2 * time.Minute):
+			t.Fatalf("no URL in output\n%s", m.stderr())
+		}
+		engines := m.engines(t)
+		helper := exec.Command(os.Args[0], "-test.run=^TestCloseConsoleHelper$")
+		helper.Env = append(os.Environ(), closeConsoleEnv+"="+strconv.Itoa(m.cmd.Process.Pid))
+		out, err := helper.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "posted WM_CLOSE") {
+			t.Fatalf("close console helper: %v\n%s", err, out)
+		}
+		start := time.Now()
+		code := m.exitCode(t)
+		t.Logf("metis exited %d after %s; stderr:\n%s", code, time.Since(start).Round(time.Millisecond), m.stderr())
+		if code != exitOK {
+			t.Errorf("exit code %d, want %d", code, exitOK)
+		}
+		if !strings.Contains(m.stderr(), "metis: stopping") {
+			t.Error("metis did not stop on its own: no \"metis: stopping\"")
+		}
+		addr := strings.TrimSuffix(strings.TrimPrefix(url, "http://"), "/")
+		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+			_ = c.Close()
+			t.Error("UI port still open")
+		}
+		checkEnded(t, engines)
+	})
+}
+
+const closeConsoleEnv = "METIS_TEST_CLOSE_CONSOLE"
+
+var (
+	kernel32         = windows.NewLazySystemDLL("kernel32.dll")
+	freeConsole      = kernel32.NewProc("FreeConsole")
+	attachConsole    = kernel32.NewProc("AttachConsole")
+	getConsoleWindow = kernel32.NewProc("GetConsoleWindow")
+	postMessage      = windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
+)
+
+// TestCloseConsoleHelper posts WM_CLOSE to the console window of the
+// process in closeConsoleEnv. It runs as its own process because it must
+// attach to that console, and detaches before the close event comes.
+func TestCloseConsoleHelper(t *testing.T) {
+	pid, _ := strconv.Atoi(os.Getenv(closeConsoleEnv))
+	if pid == 0 {
+		t.Skip("helper process only")
+	}
+	_, _, _ = freeConsole.Call()
+	if r, _, err := attachConsole.Call(uintptr(pid)); r == 0 {
+		t.Fatalf("AttachConsole(%d): %v", pid, err)
+	}
+	hwnd, _, _ := getConsoleWindow.Call()
+	if hwnd == 0 {
+		_, _, _ = freeConsole.Call()
+		t.Fatal("console has no window")
+	}
+	const wmClose = 0x0010
+	r, _, err := postMessage.Call(hwnd, wmClose, 0, 0)
+	_, _, _ = freeConsole.Call()
+	if r == 0 {
+		t.Fatalf("PostMessage: %v", err)
+	}
+	fmt.Printf("posted WM_CLOSE to %#x\n", hwnd)
 }
 
 // startSlowRun starts metis run on a workspace whose stage 20 runs for a
@@ -219,7 +298,17 @@ func startSlowRun(t *testing.T, bin, home string) (*metisProc, string, []windows
 	case <-time.After(2 * time.Minute):
 		t.Fatalf("20_slow.sql did not start\n%s\n%s", m.stdout(), m.stderr())
 	}
-	return m, ws, m.engines(t)
+	// Stage 10 is over when stage 20 starts, so the one running engine is
+	// 20_slow.sql's. Still running a second later, it is in the query.
+	engines := m.engines(t)
+	if len(engines) != 1 {
+		t.Fatalf("%d running engines, want the one of 20_slow.sql", len(engines))
+	}
+	time.Sleep(time.Second)
+	if !alive(engines[0]) {
+		t.Fatalf("engine of 20_slow.sql ended early\n%s\n%s", m.stdout(), m.stderr())
+	}
+	return m, ws, engines
 }
 
 // inputRecord is INPUT_RECORD holding a KEY_EVENT_RECORD.
@@ -293,13 +382,19 @@ func (l lockedBuilder) Write(p []byte) (int, error) {
 // the null device.
 func startMetis(t *testing.T, bin, home string, stdin *os.File, args ...string) *metisProc {
 	t.Helper()
+	return startMetisFlags(t, bin, home, stdin, windows.CREATE_NEW_PROCESS_GROUP, args...)
+}
+
+// startMetisFlags starts metis with the given process creation flags.
+func startMetisFlags(t *testing.T, bin, home string, stdin *os.File, flags uint32, args ...string) *metisProc {
+	t.Helper()
 	m := &metisProc{done: make(chan error, 1)}
 	m.cmd = exec.Command(bin, args...)
 	if stdin != nil {
 		m.cmd.Stdin = stdin
 	}
 	m.cmd.Env = append(os.Environ(), engine.HomeEnv+"="+home)
-	m.cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
+	m.cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: flags}
 	m.cmd.Stderr = lockedBuilder{&m.mu, &m.errOut}
 	stdout, err := m.cmd.StdoutPipe()
 	if err != nil {
@@ -388,7 +483,13 @@ func (m *metisProc) exitCode(t *testing.T) int {
 	}
 }
 
-// engines returns handles to the duckdb.exe children of metis, waiting up
+// alive reports whether the process h is still running.
+func alive(h windows.Handle) bool {
+	ev, err := windows.WaitForSingleObject(h, 0)
+	return err == nil && ev == uint32(windows.WAIT_TIMEOUT)
+}
+
+// engines returns handles to the running duckdb.exe children of metis, waiting up
 // to 30 s for one to show up. The handles keep the pids from being reused.
 func (m *metisProc) engines(t *testing.T) []windows.Handle {
 	t.Helper()
@@ -397,9 +498,16 @@ func (m *metisProc) engines(t *testing.T) []windows.Handle {
 		var hs []windows.Handle
 		for _, pid := range duckdbChildren(t, uint32(m.cmd.Process.Pid)) {
 			h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-			if err == nil {
-				hs = append(hs, h)
+			if err != nil {
+				continue
 			}
+			// An engine that already ended (a finished script, the engine
+			// a restart replaced) can still be listed.
+			if !alive(h) {
+				_ = windows.CloseHandle(h)
+				continue
+			}
+			hs = append(hs, h)
 		}
 		if len(hs) > 0 {
 			t.Cleanup(func() {
