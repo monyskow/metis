@@ -77,11 +77,25 @@ const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// trace is a timeline of the run (our steps, console messages, exceptions,
-// failed requests) for the diagnostics written when the UI flow fails.
+// trace is a timeline of the run (our steps, clicks, console messages,
+// exceptions, failed requests) for the diagnostics written when the UI flow
+// fails. It keeps the last TRACE_MAX entries, each cut to TRACE_LEN chars.
 const t0 = Date.now();
+const TRACE_MAX = 5000;
+const TRACE_LEN = 2000;
 const trace = [];
-const note = (kind, text) => trace.push(`${((Date.now() - t0) / 1000).toFixed(3).padStart(8)}s ${kind} ${text}`);
+let traceDropped = 0;
+const note = (kind, text) => {
+  let line = `${((Date.now() - t0) / 1000).toFixed(3).padStart(8)}s ${kind} ${text}`;
+  if (line.length > TRACE_LEN) line = `${line.slice(0, TRACE_LEN)} [cut]`;
+  trace.push(line);
+  if (trace.length > TRACE_MAX) {
+    trace.shift();
+    traceDropped++;
+  }
+};
+const traceText = () =>
+  `${traceDropped ? `[${traceDropped} earlier entries dropped]\n` : ""}${trace.join("\n")}\n`;
 const log = (...a) => {
   console.log("check-offline-ui:", ...a);
   note("step", a.join(" "));
@@ -357,8 +371,15 @@ class Recorder {
   }
 
   // started, finished and failedReq track requests for the diagnostics.
+  // data: and blob: URLs never reach the network and may never finish.
   started(key, type, url) {
+    if (/^(data|blob):/.test(url)) return;
     this.inflight.set(key, { url, type, at: Date.now() });
+  }
+
+  // detached drops the open requests of a target that went away.
+  detached(sessionId) {
+    for (const key of this.inflight.keys()) if (key.startsWith(`${sessionId}:`)) this.inflight.delete(key);
   }
 
   finished(key) {
@@ -446,6 +467,9 @@ async function attachAll(cdp, rec) {
         rec.request(p.type || "request", p.request.url, p.request.method);
         rec.started(`${sid}:${p.requestId}`, p.type || "request", p.request.url);
         break;
+      case "Target.detachedFromTarget":
+        rec.detached(p.sessionId);
+        break;
       case "Network.loadingFinished":
         rec.finished(`${sid}:${p.requestId}`);
         break;
@@ -493,28 +517,36 @@ async function newPage(cdp, pages, url) {
 
 // UI drives Duck-UI through one page session.
 class UI {
-  constructor(cdp, sid) {
+  constructor(cdp, sid, rec) {
     this.cdp = cdp;
     this.sid = sid;
+    this.rec = rec;
   }
 
-  async eval(expr) {
+  // eval returns the value of expr in the page; undefined when it throws.
+  async eval(expr, timeout = 30_000) {
     const r = await this.cdp.send(
       "Runtime.evaluate",
       { expression: expr, awaitPromise: true, returnByValue: true },
       this.sid,
+      timeout,
     );
     return r?.result?.value;
   }
 
-  // center returns the middle of the last element matching pred, or null.
+  // center returns [x, y, what] for the middle of the last element matching
+  // pred, or null. what describes the element at that point, for the trace;
+  // it is read in the same evaluate, so the click follows right after.
   center(pred, sel = "button, a, [role=button], .cm-content, input") {
     return this.eval(`(() => {
       const el = [...document.querySelectorAll(${JSON.stringify(sel)})].findLast((e) => ${pred});
       if (!el) return null;
       el.scrollIntoView({ block: "center" });
       const b = el.getBoundingClientRect();
-      return [b.x + b.width / 2, b.y + b.height / 2];
+      const x = b.x + b.width / 2, y = b.y + b.height / 2;
+      const at = document.elementFromPoint(x, y);
+      const what = at ? at.tagName.toLowerCase() + " " + (at.textContent || "").trim().slice(0, 60) : "nothing";
+      return [x, y, what];
     })()`);
   }
 
@@ -527,11 +559,7 @@ class UI {
   }
 
   async click(at) {
-    const what = await this.eval(`(() => {
-      const e = document.elementFromPoint(${at[0]}, ${at[1]});
-      return e ? e.tagName.toLowerCase() + " " + (e.textContent || "").trim().slice(0, 60) : "nothing";
-    })()`).catch(() => "?");
-    note("click", `(${Math.round(at[0])}, ${Math.round(at[1])}) on ${what}`);
+    note("click", `(${Math.round(at[0])}, ${Math.round(at[1])}) on ${at[2] ?? "?"}`);
     for (const type of ["mousePressed", "mouseReleased"]) {
       await this.cdp.send(
         "Input.dispatchMouseEvent",
@@ -582,20 +610,14 @@ class UI {
     // and no SQL tab opens (the windows_amd64 flake, #43); a query typed
     // before the switch runs in the browser, not in metis. So wait until
     // metis is the current connection: the switch is over by then.
-    const metis = `e.getAttribute("aria-label") === "Switch connection, current: " + window.env?.DUCK_UI_EXTERNAL_CONNECTION_NAME`;
-    await this.waitFor("metis connection", metis, 120_000);
-    log("connected to metis");
-    // If the card click still goes nowhere, click again rather than wait.
-    for (let attempt = 1; ; attempt++) {
-      await this.click(await this.waitFor("SQL query card", card, 30_000));
-      try {
-        await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 15_000);
-        break;
-      } catch (e) {
-        if (attempt === 3) throw e;
-        log(`no SQL editor after the card click, clicking it again (attempt ${attempt + 1})`);
-      }
-    }
+    const conn = await this.eval(`window.env?.DUCK_UI_EXTERNAL_CONNECTION_NAME ?? ""`);
+    if (!conn) throw new Error("UI: window.env has no DUCK_UI_EXTERNAL_CONNECTION_NAME, metis serve set no connection");
+    const current = JSON.stringify(`Switch connection, current: ${conn}`);
+    await this.waitFor(`${conn} connection`, `e.getAttribute("aria-label") === ${current}`, 120_000);
+    log(`connected to ${conn}`);
+    const editor = `e.classList.contains("cm-content")`;
+    await this.click(await this.waitFor("SQL query card", card, 30_000));
+    await this.waitFor("SQL editor", editor, 60_000);
     // A click into the editor while it is still settling leaves it without
     // focus, and the typed text goes nowhere or lands late (seen on
     // windows_amd64 and linux_arm64). So: clear, type, and require exactly
@@ -604,7 +626,7 @@ class UI {
     for (let attempt = 1; ; attempt++) {
       if (attempt > 5) throw new Error(`UI: the SQL editor takes no input (it holds ${JSON.stringify(await this.editorText())})`);
       if (attempt > 1) log(`typing again (attempt ${attempt}), editor held ${JSON.stringify(await this.editorText())}`);
-      await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 60_000));
+      await this.click(await this.waitFor("SQL editor", editor, 60_000));
       await this.clearEditor();
       await this.type(SQL);
       let got;
@@ -614,11 +636,18 @@ class UI {
       if (got === want) break;
     }
     // The same may happen to the Run click. The query is harmless to repeat.
+    // The result must come from DuckDB behind metis, not the in-browser
+    // engine, so the Run click has to send a POST to /api/. Connection setup
+    // sends some too: count only those from here on.
+    const api = this.rec.api;
     for (let attempt = 1; attempt <= 3; attempt++) {
       log(`running ${SQL}${attempt > 1 ? ` (attempt ${attempt})` : ""}`);
       await this.click(await this.waitFor("Run button", `(e.title || "").startsWith("Run the selection")`, 10_000));
       for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(250)) {
-        if ((await this.eval("document.body.innerText"))?.includes(MARKER)) return;
+        if ((await this.eval("document.body.innerText"))?.includes(MARKER)) {
+          if (this.rec.api === api) throw new Error("UI: the query sent no POST to /api/, it did not reach metis");
+          return;
+        }
       }
     }
     throw new Error(`UI: query result ${MARKER} not shown`);
@@ -648,11 +677,17 @@ class UI {
   // diagnose saves what the page looks like into dir: a screenshot, the
   // DOM and some page state. Each part is best effort.
   async diagnose(dir) {
-    const r = await this.cdp.send("Page.captureScreenshot", { format: "png" }, this.sid).catch(() => null);
-    if (r) writeFileSync(join(dir, "shot.png"), Buffer.from(r.data, "base64"));
-    const dom = await this.eval(`document.documentElement.outerHTML.slice(0, 2_000_000)`).catch(() => null);
-    if (dom) writeFileSync(join(dir, "dom.html"), dom);
-    const state = await this.eval(`(() => {
+    const t = 10_000;
+    await bestEffort("screenshot", async () => {
+      const r = await this.cdp.send("Page.captureScreenshot", { format: "png" }, this.sid, t);
+      writeFileSync(join(dir, "shot.png"), Buffer.from(r.data, "base64"));
+    });
+    await bestEffort("DOM", async () => {
+      const dom = await this.eval(`document.documentElement.outerHTML.slice(0, 2_000_000)`, t);
+      writeFileSync(join(dir, "dom.html"), dom ?? "(the page could not be read)\n");
+    });
+    await bestEffort("page state", async () => {
+      const state = await this.eval(`(() => {
       const ls = {};
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
@@ -661,8 +696,18 @@ class UI {
       return { href: location.href, readyState: document.readyState, title: document.title,
         crossOriginIsolated: self.crossOriginIsolated, localStorage: ls,
         text: document.body?.innerText.slice(0, 5000) };
-    })()`).catch((e) => ({ error: e.message }));
-    writeFileSync(join(dir, "state.json"), JSON.stringify(state, null, 2));
+    })()`, t);
+      writeFileSync(join(dir, "state.json"), `${JSON.stringify(state ?? { error: "the page could not be read" }, null, 2)}\n`);
+    });
+  }
+}
+
+// bestEffort runs one diagnostics step; a failure is logged, not thrown.
+async function bestEffort(what, fn) {
+  try {
+    await fn();
+  } catch (e) {
+    log(`diagnostics: no ${what}: ${e.message}`);
   }
 }
 
@@ -712,20 +757,20 @@ async function check(opts, env, rec, proxyHits, failures) {
   env.browser = startChrome(env.chrome, env.profile, env.proxy.address().port);
   env.cdp = await CDP.connect(await devtoolsURL(env.profile, env.browser.exited));
   const pages = await attachAll(env.cdp, rec);
-  const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank"));
+  const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank"), rec);
   try {
     await ui.run(url);
     log("query result shown");
-    // The result must come from DuckDB behind metis, not the in-browser engine.
-    if (rec.api === 0) failures.push("UI: no POST to /api/, the query did not reach metis");
   } catch (e) {
     failures.push(e.message);
     note("fail", e.message);
-    log(`diagnostics in ${env.diag}`);
-    mkdirSync(env.diag, { recursive: true });
-    await ui.diagnose(env.diag);
-    writeFileSync(join(env.diag, "requests.txt"), rec.requestReport());
     opts.keep = true;
+    log(`diagnostics in ${env.diag}`);
+    await bestEffort("diag folder", async () => {
+      mkdirSync(env.diag, { recursive: true });
+      await ui.diagnose(env.diag);
+      writeFileSync(join(env.diag, "requests.txt"), rec.requestReport());
+    });
   }
   for (const inj of opts.inject) {
     log(`injecting ${inj.kind}${inj.url ? ` ${inj.url}` : ""}`);
@@ -763,10 +808,10 @@ async function main() {
     if (env.serve) {
       await stopServe(env.serve, failures);
       if (failures.length || setupError) console.log(`--- metis serve output\n${env.serve.output()}---`);
-      if (env.diag && existsSync(env.diag)) writeFileSync(join(env.diag, "serve.log"), env.serve.output());
+      if (env.diag && existsSync(env.diag)) await bestEffort("serve.log", () => writeFileSync(join(env.diag, "serve.log"), env.serve.output()));
     }
     env.proxy?.close();
-    if (env.diag && existsSync(env.diag)) writeFileSync(join(env.diag, "trace.txt"), `${trace.join("\n")}\n`);
+    if (env.diag && existsSync(env.diag)) await bestEffort("trace.txt", () => writeFileSync(join(env.diag, "trace.txt"), traceText()));
   }
 
   for (const r of rec.offending) failures.push(`outbound request: ${r}`);
