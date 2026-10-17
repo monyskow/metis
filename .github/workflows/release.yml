@@ -1,0 +1,149 @@
+name: release
+
+# Builds the distribution natively on each platform and checks it: doctor,
+# a run of examples/shop, the tests against the real DuckDB, and the offline
+# UI check. A tag v* also publishes a draft GitHub release with the zips and
+# SHA256SUMS; pull requests and manual runs only keep them as artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+      - versions.env
+      - go.mod
+      - go.sum
+      - cmd/**
+      - internal/**
+      - examples/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux_amd64, runner: ubuntu-latest }
+          - { platform: linux_arm64, runner: ubuntu-24.04-arm }
+          - { platform: osx_arm64, runner: macos-latest }
+          - { platform: windows_amd64, runner: windows-latest }
+    defaults:
+      run:
+        shell: bash # Git Bash on Windows
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # git describe needs the tags for the version
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: build/cache
+          key: build-cache-${{ matrix.platform }}-${{ hashFiles('versions.env') }}
+
+      - name: Build
+        run: |
+          scripts/build.sh "$PLATFORM"
+          dist="$(ls -d dist/metis-*-"$PLATFORM")"
+          # A path both bash and native Windows programs (Go, node) accept.
+          abs="$PWD/$dist"
+          if command -v cygpath >/dev/null; then abs="$(cygpath -m "$abs")"; fi
+          echo "DIST=$abs" >>"$GITHUB_ENV"
+          echo "NAME=${dist#dist/}" >>"$GITHUB_ENV"
+
+      - name: Doctor
+        run: |
+          ws="$RUNNER_TEMP/shop"
+          cp -R examples/shop "$ws"
+          "$DIST/metis" doctor -w "$ws" | tee "$RUNNER_TEMP/doctor.txt"
+          for want in '^ui +Duck-UI v' '^platform +'"$PLATFORM"'$' \
+            ' mssql +ok$' ' httpserver +ok$' ' sqlite_scanner +ok$' \
+            ' postgres_scanner +ok$' ' mysql_scanner +ok$' ' excel +ok$'; do
+            grep -Eq -- "$want" <(tr -d '\r' <"$RUNNER_TEMP/doctor.txt") ||
+              { echo "::error::doctor output has no line matching '$want'"; exit 1; }
+          done
+
+      - name: Run examples/shop
+        run: |
+          cd "$RUNNER_TEMP/shop"
+          "$DIST/metis" run
+          for f in data/raw/customers.parquet data/raw/orders.parquet \
+            data/stage/orders.parquet data/mart/sales_by_segment_month.parquet; do
+            [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
+          done
+          ls logs/run-*.json >/dev/null
+
+      - name: Tests against the real DuckDB
+        run: METIS_HOME="$DIST" go test ./...
+
+      - name: Offline UI check
+        run: node scripts/check-offline-ui.mjs -dist "$DIST"
+
+      - name: Package
+        run: |
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip -bso0 "$NAME.zip" "$NAME"
+          else
+            zip -qry "$NAME.zip" "$NAME" # -y keeps symlinks; zip keeps exec bits
+          fi
+          ls -l "$NAME.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: dist/${{ env.NAME }}.zip
+          compression-level: 0 # already a zip
+          if-no-files-found: error
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: metis-*
+          merge-multiple: true
+      - run: sha256sum metis-*.zip | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum -c SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
+            metis-*.zip SHA256SUMS
