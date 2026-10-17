@@ -135,7 +135,9 @@ SET extension_directory = '<tool>/extensions'; ...   -- offline settings, see be
   Scripts inside a stage run concurrently, up to `--parallel` (default:
   number of CPUs, capped at 4). After a failure no new script starts;
   running ones finish; the rest of the run is reported as skipped.
-- Cancellation: SIGINT/CTRL+C or SIGTERM kills all child processes.
+- Cancellation: SIGINT/CTRL+C or SIGTERM kills all child processes. What
+  that leaves behind, and how Windows differs: [Shutdown on
+  Windows](#shutdown-on-windows).
 - Exit codes: see [Stable interface](#stable-interface).
 
 No parsing of SQL happens in metis. Splitting a big table across workers is
@@ -524,35 +526,57 @@ binds anything but loopback. A `-host` flag is deliberately absent in v1.
 
 Windows has no signals and does not end child processes with their
 parent, so two things differ from unix (issue #37). Both cover every
-process metis starts, in every command:
+engine metis starts, in `run`, `serve`, `doctor` and `version`:
 
-- **Job object.** At startup metis puts itself into a new job object with
+- **Job object.** Before it starts the first engine (after its arguments
+  are checked) metis puts itself into a new job object with
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`cmd/metis/job_windows.go`).
-  Every process metis starts joins the job when it is created, and so does
-  every process those start (a `.shell` command in a script), so none can
-  slip out. metis holds the only handle, so the job, and everything in it,
-  is killed when metis ends, however it ends. Without it a duckdb.exe in
-  the middle of a query kept running after metis was killed. A metis
-  already in a job (Task Scheduler, a CI runner) gets a nested job, which
-  Windows 8 and later allow. If the job cannot be set up, metis prints a
-  warning and runs on: an idle engine still ends when its stdin closes.
-  The browser opener starts with `CREATE_BREAKAWAY_FROM_JOB`, so a browser
-  metis starts stays open; when an outer job forbids that, it starts
-  inside the job and such a browser closes with metis. Unlike on unix, a
-  program a script starts in the background with `.shell` ends with metis.
+  Every process metis starts from then on joins the job when it is
+  created, and so does every process those start, so none can slip out.
+  metis holds the only handle, so the job, and everything in it, is
+  killed when metis ends, however it ends. Without it a duckdb.exe in the
+  middle of a query kept running after metis was killed. A metis already
+  in a job (Task Scheduler, a CI runner) gets a nested job, which Windows
+  8 and later allow. If the job cannot be set up, metis prints a warning
+  and runs on: an idle engine still ends when its stdin closes. The
+  browser opener starts with `CREATE_BREAKAWAY_FROM_JOB`, so a browser
+  metis starts stays open; when an outer job forbids that
+  (`ERROR_ACCESS_DENIED`), it starts inside the job and such a browser
+  closes with metis.
 - **Own console.** duckdb.exe starts with `CREATE_NO_WINDOW`: a hidden
   console of its own. A console sends CTRL+C, CTRL+BREAK and the close
   event to every process attached to it, and duckdb.exe dies at once on
   CTRL+BREAK (exit `0xC000013A`, seen in CI) and on a closed window.
   Sharing metis's console, it would die at the same moment metis gets the
-  signal, and `metis serve` could report that as an engine crash. Now only
-  metis stops it.
+  signal: `metis serve` could report that as an engine crash, and `metis
+  run` could record the script as failed with DuckDB's exit code instead
+  of cancelled. Now only metis stops it. The cost is one hidden
+  `conhost.exe` per engine: about 20 ms per process on the GitHub runner
+  (mean 79 ms against 59 ms for `SELECT 1`, 20 runs each), so about 0.4 s
+  for a run of 20 scripts.
+
+Programs a script starts with `.shell` inherit both: they run in the
+hidden console (no window, no CTRL+C from the user's console) and they
+end when metis ends, also when they were started in the background
+(`start /b`). On unix they keep the terminal and outlive metis.
+
+How `metis run` cancels an engine: on CTRL+C, CTRL+BREAK or SIGTERM metis
+kills each running engine at once (`exec.CommandContext`: SIGKILL on unix,
+`TerminateProcess` on Windows), marks the script `cancelled` with exit
+code -1, skips the rest and writes the log and report. That is the same on
+both systems. On a unix terminal CTRL+C also reaches DuckDB as SIGINT, but
+the kill follows at once, so DuckDB gets no time to clean up there either.
+What a killed script was doing is lost as on any crash: an open
+transaction in a database file is rolled back when the file is opened
+next (the WAL is replayed only up to the last commit), and a file a `COPY`
+was writing may be left incomplete in `data/`. Scripts that must not leave
+half-written files write to a temporary name and rename at the end.
 
 How metis ends on Windows:
 
 | Event | Go sees | Result | Tested |
 |---|---|---|---|
-| CTRL+C or CTRL+BREAK in the console | `os.Interrupt` | as CTRL+C on unix: `serve` exits 0, `run` exits 130 and writes the log and report | CTRL+BREAK |
+| CTRL+C or CTRL+BREAK in the console | `os.Interrupt` | as CTRL+C on unix: `serve` exits 0; `run` kills the running engines, exits 130 and writes the log and report | CTRL+BREAK |
 | Closing the console window, logoff, shutdown | `SIGTERM` | expected: as SIGTERM on unix, `serve` exits 0. Go keeps the handler blocked until metis exits; Windows kills the process if it is not gone after about 5 s, and the engine is stopped within 2 s, before that. Anything left dies with the job | no, see below |
 | `taskkill /PID` without `/F` | nothing | refused: taskkill can only close windows, and metis has none ("can only be terminated forcefully") | yes |
 | `taskkill /F`, End task in Task Scheduler or Task Manager | nothing | metis is killed, no report. The job object kills duckdb.exe with it | `run`, hard kill |
@@ -563,14 +587,15 @@ console, and `r` and Enter arrive as `r\r\n`, which the reader trims.
 `TestWindowsShutdown` (`cmd/metis`, real engine, windows_amd64 in the
 release workflow) pins the "Tested" column: CTRL+BREAK to `serve` (exit 0,
 UI port closed, no duckdb.exe left) and to `run` (exit 130, report status
-`cancelled`, no duckdb.exe left), a hard kill of `run` in the middle of a
+`cancelled`, the running script `cancelled` with exit -1, the next stage
+`skipped`, no duckdb.exe left), a hard kill of `run` in the middle of a
 query (no duckdb.exe left), and the restart key typed into a real console.
-An engine that ends with
-`0xC000013A` fails it: it got the console event meant for metis. The test
-sends CTRL+BREAK with `GenerateConsoleCtrlEvent` to metis started in a new
-process group; CTRL+C cannot be sent to one process group only.
-`TestKillChildrenOnExit` checks the job: a child dies with metis, the
-browser opener does not.
+An engine that ends with `0xC000013A` fails it: it got the console event
+meant for metis. The test sends CTRL+BREAK with `GenerateConsoleCtrlEvent`
+to metis started in a new process group; CTRL+C cannot be sent to one
+process group only. `TestKillChildrenOnExit` checks the job: a child dies
+with metis, the browser opener does not (skipped when an outer job forbids
+breakaway).
 
 The closed console is not tested: there is no API to send
 `CTRL_CLOSE_EVENT`, and posting `WM_CLOSE` or `SC_CLOSE` to the console
