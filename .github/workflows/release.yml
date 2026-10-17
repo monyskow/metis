@@ -1,0 +1,221 @@
+name: release
+
+# Builds the distribution natively on each platform and checks it: doctor,
+# a run of examples/shop, the tests against the real DuckDB, and the offline
+# UI check. A tag v* also publishes a draft GitHub release with the zips and
+# SHA256SUMS; pull requests and manual runs only keep them as artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/**
+      - versions.env
+      - go.mod
+      - go.sum
+      - cmd/**
+      - internal/**
+      - examples/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux_amd64, runner: ubuntu-latest }
+          - { platform: linux_arm64, runner: ubuntu-24.04-arm }
+          - { platform: osx_arm64, runner: macos-latest }
+          - { platform: windows_amd64, runner: windows-latest }
+    defaults:
+      run:
+        shell: bash # Git Bash on Windows
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # git describe needs the tags for the version
+      # Release binaries carry the Go runtime and standard library, so they
+      # are built with the newest patch of the current Go release, not the
+      # minimum in go.mod (which would miss security fixes). Bump the minor
+      # here when a new Go release is out and supported.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: build/cache
+          key: build-cache-${{ matrix.platform }}-${{ hashFiles('versions.env') }}
+
+      - name: Build
+        run: |
+          scripts/build.sh "$PLATFORM"
+          dist="$(ls -d dist/metis-*-"$PLATFORM")"
+          # A path both bash and native Windows programs (Go, node) accept.
+          abs="$PWD/$dist"
+          if command -v cygpath >/dev/null; then abs="$(cygpath -m "$abs")"; fi
+          echo "DIST=$abs" >>"$GITHUB_ENV"
+          echo "NAME=${dist#dist/}" >>"$GITHUB_ENV"
+
+      - name: Doctor
+        run: |
+          ws="$RUNNER_TEMP/shop"
+          cp -R examples/shop "$ws"
+          # Editors on Windows save CRLF; the run must cope with it. The
+          # checkout may already be CRLF (autocrlf), so normalise, then check
+          # every line ends in exactly one CR.
+          if [ "$RUNNER_OS" = Windows ]; then
+            find "$ws" -name '*.sql' -exec sed -i 's/\r*$/\r/' {} +
+            for f in "$ws"/*.sql "$ws"/scripts/*.sql; do
+              # -U: Git Bash's grep strips a CR before LF without it.
+              if grep -qU $'\r\r' "$f" || grep -qvU $'\r$' "$f"; then
+                echo "::error::$f is not exactly CRLF"; exit 1
+              fi
+            done
+          fi
+          "$DIST/metis" doctor -w "$ws" | tee "$RUNNER_TEMP/doctor.txt"
+          for want in '^ui +Duck-UI v' '^platform +'"$PLATFORM"'$' \
+            ' mssql +ok$' ' httpserver +ok$' ' sqlite_scanner +ok$' \
+            ' postgres_scanner +ok$' ' mysql_scanner +ok$' ' excel +ok$'; do
+            grep -Eq -- "$want" <(tr -d '\r' <"$RUNNER_TEMP/doctor.txt") ||
+              { echo "::error::doctor output has no line matching '$want'"; exit 1; }
+          done
+
+      - name: Run examples/shop
+        run: |
+          cd "$RUNNER_TEMP/shop"
+          "$DIST/metis" run
+          for f in data/raw/customers.parquet data/raw/orders.parquet \
+            data/stage/orders.parquet data/mart/sales_by_segment_month.parquet; do
+            [ -s "$f" ] || { echo "::error::missing $f"; exit 1; }
+          done
+          ls logs/run-*.json >/dev/null
+
+      # Linux makes a network-free run cheap: a new, empty network namespace.
+      - name: Doctor and run without network
+        if: runner.os == 'Linux'
+        run: |
+          ws="$RUNNER_TEMP/shop-offline"
+          cp -R examples/shop "$ws"
+          sudo unshare --net -- sudo -u "$(id -un)" -- sh -euc '
+            links="$(ip -o link | cut -d: -f2 | tr -d " " | tr "\n" " ")"
+            if [ "$links" != "lo " ]; then
+              echo "::error::namespace has links other than lo: $links"; exit 1
+            fi
+            # 6: cannot resolve, 7: cannot connect. Anything else (a timeout,
+            # a TLS error) could mean a path out.
+            rc=0
+            curl -sS --max-time 5 -o /dev/null https://extensions.duckdb.org/ || rc=$?
+            case "$rc" in 6 | 7) ;; *) echo "::error::curl exit $rc, want 6 or 7"; exit 1 ;; esac
+            cd "$1"
+            "$2/metis" doctor
+            "$2/metis" run
+            test -s data/mart/sales_by_segment_month.parquet
+          ' sh "$ws" "$DIST"
+
+      # The real-DuckDB tests are gated on METIS_HOME. Skips are listed so a
+      # platform that silently skips a test shows up in the log.
+      - name: Tests against the real DuckDB
+        run: |
+          rc=0
+          METIS_HOME="$DIST" go test -v ./... >"$RUNNER_TEMP/test.log" 2>&1 || rc=$?
+          grep -E '^(ok|FAIL|---|panic)|^\s+--- (FAIL|SKIP)' "$RUNNER_TEMP/test.log" | grep -v -- '--- PASS' || true
+          if [ "$rc" != 0 ]; then cat "$RUNNER_TEMP/test.log"; exit "$rc"; fi
+
+      # The arm64 Ubuntu image has no Chrome, and Google ships no linux arm64
+      # build. Playwright builds Chromium for it.
+      - name: Install Chromium
+        if: matrix.platform == 'linux_arm64'
+        run: |
+          npx -y playwright@1.56.0 install --with-deps chromium
+          chrome="$(ls -d "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | head -n1)"
+          echo "CHROME=$chrome" >>"$GITHUB_ENV"
+      - name: Offline UI check
+        run: node scripts/check-offline-ui.mjs -dist "$DIST"
+        env: # node's tmpdir(), so a failure's screenshot can be uploaded
+          TMPDIR: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-ui-${{ matrix.platform }}
+          path: ${{ runner.temp }}/metis-offline-*/shot.png
+          if-no-files-found: ignore
+
+      - name: Package
+        run: |
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip -bso0 "$NAME.zip" "$NAME"
+          else
+            zip -qry "$NAME.zip" "$NAME" # -y keeps symlinks; zip keeps exec bits
+            for f in metis bin/duckdb; do
+              zipinfo "$NAME.zip" "$NAME/$f" | grep -q '^-rwx' ||
+                { echo "::error::$f is not executable in the zip"; exit 1; }
+            done
+          fi
+          ls -l "$NAME.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: dist/${{ env.NAME }}.zip
+          compression-level: 0 # already a zip
+          if-no-files-found: error
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: metis-*
+          merge-multiple: true
+      - run: sha256sum metis-*.zip | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: metis-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: SHA256SUMS
+      - run: sha256sum -c SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
+            metis-*.zip SHA256SUMS

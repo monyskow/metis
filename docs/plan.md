@@ -97,6 +97,23 @@ runs a query over a 10M-row mssql table. Open: linux and windows runs.
 - Document macOS quarantine (`xattr -d com.apple.quarantine`) and
   Windows SmartScreen. Code signing is a separate, later decision.
 
+Status 2026-10-17: the matrix runs in `.github/workflows/release.yml` on
+pull requests that touch the build, on manual runs and on tags `v*` (draft
+release with the zips and `SHA256SUMS`). Each job builds natively and checks:
+
+| Step | linux_amd64 | linux_arm64 | osx_arm64 | windows_amd64 |
+|---|---|---|---|---|
+| `scripts/build.sh` | yes | yes | yes | yes (Git Bash) |
+| `metis doctor`, all six extensions and the UI | yes | yes | yes | yes |
+| `metis run` on examples/shop | yes | yes | yes | yes, CRLF scripts |
+| doctor and run with no network (`unshare --net`) | yes | yes | no | no |
+| `go test ./...` with `METIS_HOME` | yes | yes | yes | yes, without the unix-only serve e2e test |
+| offline UI check | yes | yes (Playwright Chromium) | yes | yes, serve killed, shutdown not checked |
+| zip, exec bits checked | yes | yes | yes | n/a |
+
+Open: clean shutdown of serve and run on Windows (#37), osx_amd64 (#18),
+clean VMs (#19), quarantine and SmartScreen notes (#20).
+
 ## Backlog, not scheduled
 
 - Own minimal frontend (editor, grid, live reload log, data/ browser) if

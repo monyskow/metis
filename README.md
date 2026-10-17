@@ -10,7 +10,7 @@ work.
 
 ## Build
 
-Needs Go, bash, curl and unzip. Downloads are cached in `build/cache`.
+Needs Go, bash, curl and unzip (on Windows: Git Bash). Downloads are cached in `build/cache`.
 
 ```sh
 scripts/build.sh            # host platform
@@ -26,6 +26,27 @@ extensions/<duckdb version>/<platform>/*.duckdb_extension
 ```
 
 Pinned versions live in [versions.env](versions.env).
+
+## Releases
+
+[.github/workflows/release.yml](.github/workflows/release.yml) builds
+linux_amd64, linux_arm64, osx_arm64 and windows_amd64, each on its own
+runner. Every job runs `metis doctor`, `metis run` on examples/shop, the
+tests against the real DuckDB and the offline UI check, then zips the
+folder. A tag `v*` publishes the zips and `SHA256SUMS` as a draft
+[GitHub release](https://github.com/monyskow/metis/releases); pull
+requests keep them as workflow artifacts.
+
+Download `metis-<version>-<platform>.zip` and `SHA256SUMS`, then check
+and unzip:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS    # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+unzip metis-<version>-<platform>.zip
+```
+
+On Windows, compare `Get-FileHash metis-<version>-windows_amd64.zip` with
+the line in `SHA256SUMS`. The binaries are not signed.
 
 ## Use
 
@@ -102,7 +123,7 @@ expects exit code 0 (on Windows it kills the process tree instead and
 does not check the exit). It fails on any request or resource hint to a
 host other than 127.0.0.1, localhost or [::1], and on any CSP violation.
 Needs Node 22+ and Chrome or Chromium; no npm packages. CI runs it on
-linux_amd64. Exit codes: 0 ok, 1 check failed, 2 setup error.
+linux_amd64, and the release workflow on all four platforms. Exit codes: 0 ok, 1 check failed, 2 setup error.
 
 ```sh
 scripts/build.sh
