@@ -86,7 +86,8 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             find "$ws" -name '*.sql' -exec sed -i 's/\r*$/\r/' {} +
             for f in "$ws"/*.sql "$ws"/scripts/*.sql; do
-              if grep -q $'\r\r' "$f" || grep -qv $'\r$' "$f"; then
+              # -U: Git Bash's grep strips a CR before LF without it.
+              if grep -qU $'\r\r' "$f" || grep -qvU $'\r$' "$f"; then
                 echo "::error::$f is not exactly CRLF"; exit 1
               fi
             done
