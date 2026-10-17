@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/lineout"
 	"github.com/monyskow/metis/internal/workspace"
 )
@@ -323,7 +322,7 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	cmd := r.eng.Command(ctx, r.ws.Root)
 	cmd.Stdin = strings.NewReader(r.input(s))
 	cmd.Stdout, cmd.Stderr = out, out
-	err := engine.Run(cmd)
+	err := cmd.Run()
 	out.Flush()
 
 	res.End = time.Now()

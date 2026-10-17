@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -342,8 +341,11 @@ func browserCommand(goos, url string) []string {
 // exits.
 func openBrowser(url string) error {
 	c := browserCommand(runtime.GOOS, url)
-	cmd := exec.Command(c[0], c[1:]...)
-	// Whatever the opener prints would land in the middle of the banner.
-	cmd.Stdout, cmd.Stderr = nil, nil
-	return cmd.Run()
+	// Stdout and Stderr stay nil: whatever the opener prints would land in
+	// the middle of the banner.
+	cmd, err := startOutsideJob(c[0], c[1:]...)
+	if err != nil {
+		return err
+	}
+	return cmd.Wait()
 }

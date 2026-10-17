@@ -94,35 +94,24 @@ SET temp_directory = %s;
 // the null device so ~/.duckdbrc is never read.
 func (e *Engine) Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	base := []string{"-bail", "-batch", "-init", os.DevNull}
-	cmd := exec.CommandContext(ctx, e.Bin, append(base, args...)...)
+	cmd := e.command(ctx, append(base, args...)...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
+// command is the one place an engine process is made, so every duckdb
+// metis starts gets the same process setup (on Windows a hidden console of
+// its own).
+func (e *Engine) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, e.Bin, args...)
 	prepare(cmd)
 	return cmd
 }
 
-// Start starts cmd, a command from Command, and ties it to metis: on
-// Windows a process metis started does not end when metis does, so it goes
-// into a job object that dies with metis. Elsewhere it is cmd.Start.
-func Start(cmd *exec.Cmd) error {
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	tie(cmd.Process)
-	return nil
-}
-
-// Run is Start followed by Wait.
-func Run(cmd *exec.Cmd) error {
-	if err := Start(cmd); err != nil {
-		return err
-	}
-	return cmd.Wait()
-}
-
 // Version returns the DuckDB version tag, for example "v1.5.6".
 func (e *Engine) Version(ctx context.Context) (string, error) {
-	out, err := exec.CommandContext(ctx, e.Bin, "-version").Output()
+	out, err := e.command(ctx, "-version").Output()
 	if err != nil {
 		return "", fmt.Errorf("duckdb -version: %w", err)
 	}

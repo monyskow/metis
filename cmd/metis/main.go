@@ -45,6 +45,9 @@ Run "metis <command> -h" for flags.
 `
 
 func main() {
+	if err := killChildrenOnExit(); err != nil {
+		fmt.Fprintf(os.Stderr, "metis: warning: duckdb may keep running if metis is killed: %v\n", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// After the first signal, restore the default so a second CTRL+C exits
 	// at once even while children shut down.

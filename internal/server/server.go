@@ -317,7 +317,7 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 		return nil, err
 	}
 	p.stdin = stdin
-	if err := engine.Start(cmd); err != nil {
+	if err := cmd.Start(); err != nil {
 		pcancel()
 		return nil, fmt.Errorf("start duckdb: %w", err)
 	}
