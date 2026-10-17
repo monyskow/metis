@@ -1,7 +1,11 @@
--- The next stage starts after both workers finish. A glob reads the parts
--- as one table.
+-- The next stage starts after both workers finish. The parts are listed by
+-- name, not with a glob: a glob would also pick up a stale part file left
+-- from an older split.
 COPY (
-    SELECT * FROM 'data/raw/events_part*.parquet' ORDER BY event_id
+    SELECT *
+    FROM read_parquet(['data/raw/events_part1.parquet',
+                       'data/raw/events_part2.parquet'])
+    ORDER BY event_id
 ) TO 'data/stage/events.parquet' (FORMAT parquet, COMPRESSION zstd);
 
 -- Fail the run if the WHERE clauses overlap or miss rows.

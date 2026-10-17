@@ -5,7 +5,8 @@ COPY (
     ORDER BY order_id
 ) TO 'data/stage/orders.parquet' (FORMAT parquet, COMPRESSION zstd);
 
--- Fail the run if the load lost or doubled a row.
+-- Fail the run if the load lost or doubled a row. The count reads the whole
+-- source table: fine here, too slow for a big real one.
 SELECT CASE
            WHEN count(*) <> count(DISTINCT order_id)
                THEN error('duplicate order_id in data/raw/orders')

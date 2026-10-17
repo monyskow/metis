@@ -1,4 +1,5 @@
 data/
 logs/
 tmp/
-erp.sqlite
+erp.duckdb
+erp.duckdb.wal
