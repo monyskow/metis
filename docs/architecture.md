@@ -270,13 +270,20 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
 4. Open the browser unless `-no-open` (`open`, `xdg-open`, or
    `rundll32 url.dll,FileProtocolHandler`). A failure is a warning that
    prints the URL.
-5. On CTRL+C or SIGTERM: stop the UI server (requests still running after
-   3 s are cut), then stop the duckdb process (stdin closed, killed after
-   5 s). Exit code 0. A second CTRL+C exits at once; the engine then sees
-   its stdin close and exits on its own, after a running query at worst.
+5. On CTRL+C or SIGTERM, at the same time: stop the duckdb process (stdin
+   closed, killed after 2 s) and the UI server (requests still running
+   after 3 s are cut). A running query ends with the engine, so its request
+   does too: exit within about 2 s. Exit code 0. A second CTRL+C exits at
+   once; the engine then sees its stdin close and exits on its own, after
+   a running query at worst.
 6. When stdin is a terminal, typing `r` and Enter restarts the engine:
    the only way to cancel a stuck query (issue #8). sources.sql runs again,
    temp tables and `SET` settings are lost. The UI has no restart button.
+   The restart runs in the background; another `r` meanwhile is refused.
+   As a background job (`metis serve &`) metis ignores SIGTTIN, so reading
+   the terminal fails instead of stopping the process, and the key is
+   disabled. Catching SIGTTIN instead makes the kernel signal and restart
+   the read in a loop (270% CPU measured on macOS).
 7. If the engine exits on its own, metis says so. With a terminal it keeps
    the UI up (queries get 502) and waits for `r`; without one (a service,
    `nohup`) it stops with exit code 1 so a supervisor can start it again.

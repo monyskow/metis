@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -162,10 +163,10 @@ func TestBrowserCommand(t *testing.T) {
 }
 
 func TestReadRestartKey(t *testing.T) {
-	if readRestartKey(nil) != nil {
+	if readRestartKey(nil, io.Discard) != nil {
 		t.Error("nil reader gives a channel")
 	}
-	ch := readRestartKey(strings.NewReader("x\n  r  \n"))
+	ch := readRestartKey(strings.NewReader("x\n  r  \n"), io.Discard)
 	select {
 	case <-ch:
 	case <-time.After(5 * time.Second):
@@ -175,19 +176,6 @@ func TestReadRestartKey(t *testing.T) {
 	case <-ch:
 		t.Error("second restart without a second r")
 	case <-time.After(50 * time.Millisecond):
-	}
-}
-
-func TestPrefixWriter(t *testing.T) {
-	var buf bytes.Buffer
-	w := &prefixWriter{w: &buf, prefix: "> "}
-	for _, s := range []string{"one\ntw", "o\n", "", "\nthree"} {
-		if n, err := w.Write([]byte(s)); n != len(s) || err != nil {
-			t.Fatalf("Write(%q) = %d, %v", s, n, err)
-		}
-	}
-	if want := "> one\n> two\n> \n> three"; buf.String() != want {
-		t.Errorf("got %q, want %q", &buf, want)
 	}
 }
 
