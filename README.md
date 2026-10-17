@@ -291,6 +291,27 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   Without a terminal (a service, `nohup`), `metis serve` exits with 1.
 - `-port` picks the UI port; without it metis takes a free one. DuckDB's own
   port is internal.
+- The UI loads the whole catalog before you can type: one request per table
+  and view. How long that takes depends on the source: 1.4 s for 1000
+  tables in a DuckDB file, 3.5 to 26 s for 1000 tables on SQL Server (warm
+  or cold), 18 s to 2 minutes for 5000
+  ([numbers](docs/architecture.md#catalog-load-time)). For a big SQL Server
+  database, give the UI its own sources file that attaches only the
+  schemas you browse, with the mssql `schema_filter` option (a regex;
+  `table_filter` does the same for table names):
+
+  ```sql
+  -- sources.ui.sql, used by: metis serve -env ui
+  LOAD mssql;
+  CREATE SECRET erp_secret (TYPE mssql, HOST 'host', PORT 1433,
+      DATABASE 'erp', USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS'));
+  ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY,
+      schema_filter '^(dbo|sales)$');
+  ```
+
+  The filter hides the other schemas from queries too, not only from the
+  explorer, so keep it out of `sources.sql`: `metis run` scripts read that
+  file and may need every schema.
 
 ### On a server: SSH tunnel
 
@@ -347,3 +368,15 @@ from `extensions.duckdb.org` (CSP blocks it), one CSP eval report from `assets/s
 Google hosts (see `CHROME_BACKGROUND` in the script), which the proxy
 refuses. `fonts.googleapis.com` and the like are not on the list, and a
 page request to any Google host still fails the check.
+
+### Catalog benchmark
+
+`scripts/bench-catalog.mjs` times how long the UI takes to load the
+catalog (issue #11): engine ready, UI usable, every `/api/` request by
+kind, the reload after a `CREATE`. Same needs as the offline check.
+
+```sh
+node scripts/bench-catalog.mjs -generate duckdb:1000      # or sqlite:N
+node scripts/bench-catalog.mjs -print-tsql 5000 > gen.sql # same tables for SQL Server
+node scripts/bench-catalog.mjs -sources my-sources.sql -db erp
+```

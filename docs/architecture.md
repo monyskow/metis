@@ -622,6 +622,107 @@ what Go and Windows document, not a measurement.
 - The UI's file features operate on its in-browser WASM engine, not on the
   server's `data/`. Server files are reached through SQL
   (`FROM 'data/raw/x.parquet'`, `glob('data/**')`).
+- The UI waits for the whole catalog before it can be used, and the
+  catalog costs one request per table. See below.
+
+### Catalog load time
+
+Measured for issue #11 with `scripts/bench-catalog.mjs` (headless Chrome
+against a real `metis serve`). Duck-UI v2.4.0 loads the catalog of the
+metis connection like this (`fetchExternalDatabases` in upstream
+`src/services/duckdb/externalConnection.ts`, unchanged on `main` on
+2026-10-17):
+
+1. `SHOW DATABASES`;
+2. per database, `SELECT table_schema, table_name FROM
+   information_schema.tables WHERE table_catalog = ...`;
+3. per table and view, `DESCRIBE "db"."schema"."table"`.
+
+Each step awaits the one before, so requests never overlap (httpserver
+would serialize them anyway). On connect, Duck-UI keeps `isLoading` on
+until all of it is done: the workspace shows a spinner and nothing can be
+typed until the last `DESCRIBE` returns. After that, queries are as fast
+as without the catalog. Duck-UI loads the whole catalog again after any
+query that starts with `CREATE`, `ALTER`, `DROP`, `ATTACH`, `DETACH`,
+`INSTALL` or `LOAD`; that reload runs in the background and queries
+interleave with it (about 110-150 ms per query in all runs, the same as
+idle). There is no setting to limit or defer it: the only catalog-related
+`window.env` key, `DUCK_UI_EXTERNAL_DATABASE_NAME`, sets the default
+database name and nothing else.
+
+Setup: 2026-10-17, Apple M5 Pro (18 cores, 48 GB), macOS, Chrome headless,
+DuckDB v1.5.6, mssql `d35b617`, httpserver `ff40b66`. SQL Server 2022 in
+Docker under x86 emulation (amd64 image on arm64), so its per-query cost is
+higher than on a real server. Every database has N tables in five schemas
+(`dbo`, `sales`, `hr`, `ops`, `fin`), 5 to 30 columns each (18 on
+average), primary keys, plus 10 views. The DuckDB and SQLite files hold the
+same tables (SQLite with the schema as a name prefix). One run per cell;
+two full runs a few hours apart differed by less than 5 %.
+
+Time from `metis serve` start until the UI is usable: the explorer entry
+of the database counts all its tables and lists a row for each, and a
+query can be typed (Duck-UI shows the connection as current at the same
+moment). A `MutationObserver` in the page notes it, so the measurement
+does not scan the page while it loads. The engine itself is ready in
+0.1-0.6 s in every case.
+
+| Tables + 10 views | DuckDB file | SQLite file | SQL Server, warm | SQL Server, cold |
+|---|---|---|---|---|
+| 100 | 0.8 s | 0.8 s | 1.0 s | 3.2 s |
+| 1000 | 1.4 s | 4.8 s | 3.5 s | 26.3 s |
+| 5000 | 4.4 s | 103 s | 17.8 s | 124 s |
+| 5000, `schema_filter` keeps 2 of 5 schemas | | | | 49 s (2010 tables) |
+
+Cold means SQL Server's plan cache is empty (a fresh server, or `DBCC
+FREEPROCCACHE`); warm is a second start against the same server. The
+difference is one query per `DESCRIBE`: the mssql extension looks up the
+table's primary key with a query that has the table name as a literal, so
+SQL Server compiles a new plan for every table (about 20 ms each here, 0.4
+ms to run). `mssql_preload_catalog()` in `sources.sql` does not avoid it
+(measured: 123 s cold at 5000). Within one engine process the answers are
+cached, so the reload after a `CREATE` takes 3 s at 5000 tables on SQL
+Server, the same as on a DuckDB file. SQLite has no such cache: every
+`DESCRIBE` rereads the schema, so its cost grows with the table count (20
+ms per table at 5000, 1.2 ms at 100) and the reload takes as long as the
+first load (100 s at 5000).
+
+Where the time goes at 5000 tables, the same work in one `duckdb` CLI
+process, without the UI:
+
+| Source | `information_schema.tables` + 5010 `DESCRIBE` | one `duckdb_columns()` query |
+|---|---|---|
+| DuckDB file | 0.64 s | 0.06 s |
+| SQLite file | 94.9 s | 1.5 s |
+| SQL Server, cold | 107.8 s | 3.4 s |
+
+So the UI and HTTP path adds about 0.65 ms per request: on a DuckDB file
+the last of 5010 `DESCRIBE`s answers 3.9 s after `metis serve` starts,
+against 0.64 s for the same work in the CLI, and the requests spend 2.5 s
+in total between the browser sending them and the answer arriving. That is
+small next to the source's own cost per `DESCRIBE`, and one query for all
+columns would cut the worst case from two minutes to a few seconds.
+
+Recommendation:
+
+- Up to about 1000 tables in a local file nothing needs doing (1.4 s on
+  DuckDB, 4.8 s on SQLite). On SQL Server, 1000 tables take 3.5 s warm but
+  26 s cold under emulation; a real server compiles faster, but expect
+  seconds to tens of seconds after a server restart.
+- For larger SQL Server databases, give `metis serve` its own sources file
+  (`sources.ui.sql`, `metis serve -env ui`) that attaches only the schemas
+  the UI needs: `schema_filter` and `table_filter` are regex ATTACH (or
+  secret) options of the mssql extension. They hide the rest from queries
+  too, not only from the explorer (checked: `FROM bench.hr.t00002` fails
+  with "schema hr does not exist"), which is why they do not belong in the
+  `sources.sql` that `metis run` uses. Start time scales with the tables
+  that stay visible. Documented in the README.
+- Big SQLite catalogs are slow in the UI whatever metis does; copy what is
+  needed to Parquet with `metis run`.
+- The real fix is upstream in Duck-UI: one `duckdb_columns()` query per
+  connection instead of one `DESCRIBE` per table, and not blocking the
+  workspace while the catalog loads. No metis code change: answering
+  Duck-UI's catalog queries in the `/api/` proxy, or patching the bundle,
+  would tie metis to Duck-UI's exact SQL text.
 
 ## Offline extension loading
 
@@ -774,7 +875,8 @@ strict CSP and the response cap described under `metis serve`.
 4. **Catalog.** Duck-UI shows attached mssql schemas and tables. It runs
    `SHOW DATABASES`, then `information_schema.tables` per database, then
    one `DESCRIBE` per table. On a database with thousands of tables this
-   is thousands of serialized requests at UI start. Not measured.
+   is thousands of serialized requests at UI start. Measured in #11, see
+   [Catalog load time](#catalog-load-time).
 5. **mssql types**, all read correctly:
 
    | SQL Server | DuckDB | Note |
