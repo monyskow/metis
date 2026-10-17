@@ -48,10 +48,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # git describe needs the tags for the version
+      # Release binaries carry the Go runtime and standard library, so they
+      # are built with the newest patch of the current Go release, not the
+      # minimum in go.mod (which would miss security fixes). Bump the minor
+      # here when a new Go release is out and supported.
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
-          cache: false
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -74,9 +80,16 @@ jobs:
         run: |
           ws="$RUNNER_TEMP/shop"
           cp -R examples/shop "$ws"
-          # Editors on Windows save CRLF; the run must cope with it.
+          # Editors on Windows save CRLF; the run must cope with it. The
+          # checkout may already be CRLF (autocrlf), so normalise, then check
+          # every line ends in exactly one CR.
           if [ "$RUNNER_OS" = Windows ]; then
-            find "$ws" -name '*.sql' -exec sed -i 's/$/\r/' {} +
+            find "$ws" -name '*.sql' -exec sed -i 's/\r*$/\r/' {} +
+            for f in "$ws"/*.sql "$ws"/scripts/*.sql; do
+              if grep -q $'\r\r' "$f" || grep -qv $'\r$' "$f"; then
+                echo "::error::$f is not exactly CRLF"; exit 1
+              fi
+            done
           fi
           "$DIST/metis" doctor -w "$ws" | tee "$RUNNER_TEMP/doctor.txt"
           for want in '^ui +Duck-UI v' '^platform +'"$PLATFORM"'$' \
@@ -103,9 +116,15 @@ jobs:
           ws="$RUNNER_TEMP/shop-offline"
           cp -R examples/shop "$ws"
           sudo unshare --net -- sudo -u "$(id -un)" -- sh -euc '
-            if curl -sS --max-time 5 -o /dev/null https://extensions.duckdb.org/; then
-              echo "::error::network still reachable"; exit 1
+            links="$(ip -o link | cut -d: -f2 | tr -d " " | tr "\n" " ")"
+            if [ "$links" != "lo " ]; then
+              echo "::error::namespace has links other than lo: $links"; exit 1
             fi
+            # 6: cannot resolve, 7: cannot connect. Anything else (a timeout,
+            # a TLS error) could mean a path out.
+            rc=0
+            curl -sS --max-time 5 -o /dev/null https://extensions.duckdb.org/ || rc=$?
+            case "$rc" in 6 | 7) ;; *) echo "::error::curl exit $rc, want 6 or 7"; exit 1 ;; esac
             cd "$1"
             "$2/metis" doctor
             "$2/metis" run
@@ -186,7 +205,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: metis-*
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: SHA256SUMS
       - run: sha256sum -c SHA256SUMS
       - name: Draft release
         env:
