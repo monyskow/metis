@@ -182,23 +182,86 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
      open stalls every other client until it times out, so metis's own
      clients of the API (readiness probe, `/api/` proxy) do not keep idle
      connections.
-3. Serve the embedded Duck-UI `dist/` on `127.0.0.1:<ui-port>`, with:
-   - `/env.js` generated per session: `window.env = {...}` with
-     `DUCK_UI_EXTERNAL_CONNECTION_NAME`, `DUCK_UI_EXTERNAL_HOST =
-     http://127.0.0.1:<ui-port>/api`, `DUCK_UI_EXTERNAL_PORT`,
-     `DUCK_UI_EXTERNAL_API_KEY = <token>`, `DUCK_UI_STUN_URLS = ""`. This is
-     the file the Docker entrypoint (`inject-env.js`) writes.
-   - `/api/` reverse-proxied to the httpserver port. The UI talks to one
-     origin, the API port is never used by the browser directly, and metis
-     can enforce a response size cap (see limits).
-   - The COOP and COEP headers, hardcoded in metis
+3. Serve the embedded Duck-UI `dist/` on `127.0.0.1:<ui-port>` (package
+   `internal/uiserver`), with:
+   - `/env.js` generated per session, replacing the empty one in the
+     tarball: `window.env = {...}` with `DUCK_UI_EXTERNAL_CONNECTION_NAME =
+     metis`, `DUCK_UI_EXTERNAL_HOST = http://<host>/api`,
+     `DUCK_UI_EXTERNAL_PORT = <port>`, `DUCK_UI_EXTERNAL_API_KEY = <ui key>`,
+     `DUCK_UI_DUCKDB_WASM_USE_CDN = false`, `DUCK_UI_STUN_URLS = ""`. This is
+     the file the Docker entrypoint (`inject-env.js`) writes. `<host>` is the
+     Host header the browser sent, normally `127.0.0.1:<ui-port>`; through an
+     SSH tunnel on another local port it is that port, so the tunnel works
+     without flags. `Cache-Control: no-store`.
+   - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
+     origin and never learns the engine port or token (see the security
+     model). The engine address is read per request, because a restart can
+     move the engine to another port. While the engine is not running
+     (stopped, crashed, restarting) the proxy answers 502 without dialing:
+     another program may have bound the old port, and the token must not
+     go there. The proxy keeps no idle connection to the engine (see
+     above), gives up connecting after 5 s, and has no response timeout:
+     long queries are legitimate, and a stuck engine is a restart. Only
+     `GET` and `POST` pass. Security headers from the engine are dropped,
+     metis sets its own.
+   - A response size cap on `/api/`, 256 MB by default. httpserver builds the
+     whole result first and sends `Content-Length`, so the proxy normally
+     refuses before sending any byte: status 500, `text/plain`, "metis: the
+     result is larger than 256 MB, the limit for the UI. Add LIMIT to the
+     query, or write the result to a file with COPY TO." That is the format
+     of DuckDB errors from httpserver (500, plain text), and Duck-UI shows
+     it as the query error: `HTTP error! Status: 500, Message: ...`
+     (checked in headless Chrome). A response without `Content-Length` is
+     counted while it streams and the connection is cut at the cap, so the
+     browser sees a failed request, never a silently truncated result.
+   - Engine down or restarting: 502 with "metis: the DuckDB engine does not
+     answer (it may be restarting or stopped). Try again in a moment."
+   - Static files with SPA fallback: a path without a file extension that
+     matches no file gets `index.html`; a missing path with an extension is
+     a 404 (a script answered with HTML fails in confusing ways); no
+     directory listings. `assets/` names carry a content hash (this
+     includes the DuckDB-WASM `.wasm` files) and are cached as immutable;
+     everything else is `no-cache`. Embedded files have no modification
+     time, so every file gets an ETag (a content hash, computed on first
+     use) and a matching `If-None-Match` gets 304 instead of the full file.
+   - On every response: COOP and COEP, hardcoded in metis
      (`Cross-Origin-Opener-Policy: same-origin`,
      `Cross-Origin-Embedder-Policy: credentialless`, as in upstream
      `serve.json`, which is a separate release asset and not in the `dist`
-     tarball), SPA fallback to
-     `index.html`, and a stricter CSP than upstream: no `https:` anywhere,
-     no CDN in `script-src`, `connect-src 'self' data: blob:`. The browser
-     itself then refuses any outbound request.
+     tarball), `Cross-Origin-Resource-Policy: same-origin`,
+     `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+     the CSP below. The browser itself then refuses any outbound request.
+
+   CSP, checked with the real UI in headless Chrome (page load, profile,
+   catalog, a query through `/api/`):
+
+   | Directive | Why |
+   |---|---|
+   | `default-src 'self'` | Everything else (manifest, service worker scope) from the bundle only |
+   | `script-src 'self' 'wasm-unsafe-eval'` | Bundle scripts. `wasm-unsafe-eval` lets the in-browser DuckDB-WASM compile; without it the UI hangs at "Initializing DuckDB..." and never runs a query, even against httpserver. It does not allow JS `eval` |
+   | `worker-src 'self'` | DuckDB-WASM workers and the service worker `sw.js` are bundle files. Duck-UI makes `blob:` workers only for CDN worker URLs, which metis disables |
+   | `style-src 'self' 'unsafe-inline'` | Svelte and CodeMirror set inline styles |
+   | `img-src 'self' data: blob:` | Icons, chart exports |
+   | `font-src 'self' data:` | Inter and JetBrains Mono ship in `fonts/` |
+   | `connect-src 'self' data: blob:` | `/api/` and bundle files only; no `https:` |
+   | `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, `frame-ancestors 'none'` | Hardening; nothing in the UI needs more |
+
+   Expected console noise with this CSP: the in-browser engine's fetch of
+   the `excel` and `ducklake` WASM extensions from `extensions.duckdb.org` is
+   blocked (connect-src); Duck-UI logs it and continues. One `script-src`
+   eval report comes from a library probing `Function("")` inside
+   try/catch (zod's JIT check); it falls back without eval.
+   `/databases/manifest.json` (sample datasets) is not in the tarball and
+   answers 404.
+
+   What the UI loads at start in httpserver mode: all bundle chunks, the
+   fonts, `sw.js` and `workbox-*.js` (Duck-UI registers a service worker,
+   which precaches the small top-level files and caches `env.js`
+   network-first), and the DuckDB-WASM `eh` build: `duckdb-eh-*.wasm`
+   (about 35 MB) and its workers. The `mvp` `.wasm` is not fetched by a
+   browser with WASM exceptions. The WASM engine always boots, because the
+   in-browser connection is always in Duck-UI's list (input for dropping
+   it, issue #28).
 4. Open the browser unless `--no-open`.
 5. On exit (CTRL+C or SIGTERM) stop the duckdb process. The UI dies with it.
 
@@ -272,7 +335,37 @@ Threat: a web page open in the same browser posts to the local API and
 runs SQL with filesystem access.
 
 - Bind loopback only.
-- Random per-session token; the UI gets it injected, the API requires it.
+- Random per-session engine token; the engine requires it. It stays in
+  metis: the `/api/` proxy drops any `X-API-Key`, `Authorization`,
+  `Cookie`, `Origin` and `Referer` from the browser and sets `X-API-Key` to
+  the engine token itself.
+- A second random UI key, which the browser gets in `env.js` and must
+  send as `X-API-Key` to `/api/` (401 without a key). Duck-UI sends
+  no key when `DUCK_UI_EXTERNAL_API_KEY` is empty, and then nothing would
+  stop another site from making a form-style cross-origin `POST` to
+  `/api/`: the browser blocks reading the answer, not sending the query. A
+  custom header also forces a CORS preflight, which metis never answers.
+  The UI key is separate from the engine token so the browser (and
+  Duck-UI's IndexedDB, where it stores connections) never holds a key that
+  works on the engine port directly.
+- The UI key is stable per workspace: `uiserver.LoadOrCreateKey` keeps it
+  in `tmp/ui.key` (git-ignored, mode 0600; whoever can read it can read
+  `sources.sql` too). A tab stays open across a restart of `metis serve`
+  and keeps the key from the `env.js` it loaded, so with a new key every
+  run its next query fails until reloaded (checked in headless Chrome).
+  With the stored key it just works. A wrong key (another workspace on the
+  same port, a deleted key file) gets 403 with "this page belongs to an
+  earlier metis session. Reload the page.", which Duck-UI shows as is; it
+  replaces the text of a 401 with "Authentication failed - check your
+  credentials".
+- `env.js` holds the UI key, so no other site may read it:
+  `Cross-Origin-Resource-Policy: same-origin` stops `<script src>` from
+  another origin, and requests marked `Sec-Fetch-Site: cross-site` or
+  `same-site` are refused on `env.js` and `/api/`.
+- DNS rebinding: every request must carry a Host of `127.0.0.1`,
+  `localhost` or `[::1]` (any port), else 403.
+- httpserver answers CORS with `*`; the proxy strips `Access-Control-*`
+  headers, so the UI origin allows no cross-origin reads.
 - Attached databases `READ_ONLY` by default in generated examples; users
   opt in to writes.
 - httpserver authors recommend `-readonly`; metis cannot use it because
