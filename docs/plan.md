@@ -92,7 +92,8 @@ runs a query over a 10M-row mssql table. Open: linux and windows runs.
   `node scripts/check-offline-ui.mjs -dist <folder>` on the assembled
   folder. On Windows it kills serve's process tree and does not check a
   clean shutdown.
-- Decide on osx_amd64: ship without mssql with a clear note, or skip.
+- osx_amd64 is not shipped: no upstream mssql build, and SQL Server is the
+  core use case (#18, decided 2026-10-17).
 - Smoke test on a clean VM per OS with the network disabled.
 - Document macOS quarantine (`xattr -d com.apple.quarantine`) and
   Windows SmartScreen. Code signing is a separate, later decision.
@@ -111,8 +112,7 @@ release with the zips and `SHA256SUMS`). Each job builds natively and checks:
 | offline UI check | yes | yes (Playwright Chromium) | yes | yes, serve killed, shutdown not checked |
 | zip, exec bits checked | yes | yes | yes | n/a |
 
-Open: clean shutdown of serve and run on Windows (#37), osx_amd64 (#18),
-clean VMs (#19), quarantine and SmartScreen notes (#20).
+Open: clean shutdown of serve and run on Windows (#37), clean VMs (#19).
 
 ## Backlog, not scheduled
 
@@ -128,7 +128,7 @@ clean VMs (#19), quarantine and SmartScreen notes (#20).
 | Risk | Impact | Mitigation |
 |---|---|---|
 | mssql extension is community, v0.2.x, may break between versions | Core use case | Pin DuckDB and extension versions together; M0 type tests; upgrade only after the spike checklist passes again |
-| No mssql build for osx_amd64 and windows_arm64 | Some users excluded | State it upfront; ship those platforms without mssql or not at all |
+| No mssql build for osx_amd64 and windows_arm64 | Some users excluded | Neither platform is shipped (#18); stated in the platform matrix |
 | httpserver concurrency or multi-statement limits | UI feels slow or breaks on scripts | Measured in M0; UI is for queries, scripts go through `metis run` |
 | Duck-UI config injection outside Docker is awkward | serve is clunky | M0 finds the mechanism; worst case a generated `config.js` or patch kept in the vendored build |
 | Windows/Kerberos auth to SQL Server | Blocks corporate use on Linux servers | Test early in M0 with a domain account; document SQL login as the fallback |
@@ -139,7 +139,8 @@ clean VMs (#19), quarantine and SmartScreen notes (#20).
 
 1. SQL Server authentication in the target environments: SQL login,
    Windows domain, or both.
-2. Whether macOS Intel must be supported.
+2. Whether macOS Intel must be supported. Decided 2026-10-17: no,
+   osx_amd64 is not shipped (#18).
 3. Whether servers enforce binary signing (AppLocker, Gatekeeper
    notarization).
 4. Typical data sizes, to pick sensible defaults for `--parallel` and

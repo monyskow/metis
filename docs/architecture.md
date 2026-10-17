@@ -563,7 +563,7 @@ Community extensions are signed, so `allow_unsigned_extensions` stays off.
 | linux_amd64 | yes | yes | yes | yes |
 | linux_arm64 | yes | yes | yes | yes |
 | osx_arm64 | yes | yes | yes | yes |
-| osx_amd64 | yes | yes | **no** (excluded upstream) | no, or without mssql |
+| osx_amd64 | yes | yes | **no** (excluded upstream) | no (#18) |
 | windows_amd64 | yes | yes | yes | yes |
 | windows_arm64 | yes | yes | **no** | no |
 
