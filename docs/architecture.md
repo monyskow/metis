@@ -143,19 +143,45 @@ metis serve [--env <name>] [--port <ui-port>] [--no-open]
 ```
 
 1. Generate a random token.
-2. Start the engine:
+2. Start the engine (package `internal/server`):
    ```
-   DUCKDB_HTTPSERVER_FOREGROUND=1 duckdb -batch -init <null device> metis.duckdb
+   duckdb -bail -batch -init <null device> metis.duckdb   # cwd = workspace
    ```
    with stdin (offline settings first, as in `metis run`):
    ```sql
    SET extension_directory = ...;
+   .print metis: preamble done
    .read 'sources.sql'
+   .print metis: sources done
    LOAD httpserver;
    SELECT httpserve_start('127.0.0.1', <api-port>, '<token>');
    ```
-   `<api-port>` is chosen free on loopback. Auth is the `X-API-Key` header,
-   which is what Duck-UI sends when an API key is configured.
+   `<api-port>` is chosen free on loopback; if another program takes it
+   before DuckDB binds, metis retries with a new port. Auth is the
+   `X-API-Key` header, which is what Duck-UI sends when an API key is
+   configured. The token travels on stdin, never on the command line.
+   - `DUCKDB_HTTPSERVER_FOREGROUND` is removed from the environment: the
+     server then runs on a background thread and the CLI keeps reading
+     stdin. metis holds stdin open for the life of the engine. Closing it
+     ends DuckDB, so a clean stop is "close stdin, kill after 5 s", and if
+     metis dies the pipe closes and the engine exits too (once a running
+     query ends). With the foreground setting the CLI blocks in
+     `httpserve_start` and ignores the end of stdin.
+   - Ready means a query with the token returns 200 and a random value it
+     selected (`/ping` answers without a token, and a foreign service on the
+     port could answer 200, so neither proves anything). If DuckDB exits first,
+     the `.print` markers tell which step broke: opening `metis.duckdb`
+     (for example locked by another process), `sources.sql` (reported with
+     the file name and DuckDB's message), or `LOAD httpserver`.
+   - Restart (the only cancel, see limits) kills the process and starts it
+     again with the same token and port; `sources.sql` runs again. If the
+     port was picked automatically and is taken meanwhile, the engine moves
+     to a new free port, so the `/api/` proxy reads the address per request.
+   - httpserver handles one connection at a time and keeps idle
+     connections for 5 s. A client that leaves a keep-alive connection
+     open stalls every other client until it times out, so metis's own
+     clients of the API (readiness probe, `/api/` proxy) do not keep idle
+     connections.
 3. Serve the embedded Duck-UI `dist/` on `127.0.0.1:<ui-port>`, with:
    - `/env.js` generated per session: `window.env = {...}` with
      `DUCK_UI_EXTERNAL_CONNECTION_NAME`, `DUCK_UI_EXTERNAL_HOST =
