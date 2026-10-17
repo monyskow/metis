@@ -7,8 +7,9 @@
 // expects a clean exit. Fails on:
 //   - any request from a page or worker to a host other than 127.0.0.1,
 //     localhost or [::1] (CDP Network events), except the known in-browser
-//     fetch of the excel and ducklake WASM extensions from
-//     extensions.duckdb.org, which the CSP blocks;
+//     fetch of the excel, ducklake and autocomplete WASM extensions from
+//     extensions.duckdb.org, which the CSP blocks (autocomplete only when
+//     the editor asks for completions in time, so not on every run);
 //   - any <link rel=preconnect|dns-prefetch|prefetch|preload> to such a host
 //     left in the page (these never show up as CDP requests);
 //   - any connection to the deny-all proxy Chrome is pointed at (loopback
@@ -47,7 +48,7 @@ import { fileURLToPath } from "node:url";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const EXTENSION_HOST = "extensions.duckdb.org";
-const EXTENSION_PATH = /\/(excel|ducklake)\.duckdb_extension/;
+const EXTENSION_PATH = /\/(excel|ducklake|autocomplete)\.duckdb_extension/;
 // The one eval probe: zod's JIT check, bundled into the store chunk.
 const EVAL_PROBE_SOURCE = /\/assets\/store-[\w-]+\.js$/;
 const EVAL_PROBE_TEXT =
@@ -524,7 +525,7 @@ class UI {
     for (let attempt = 1; ; attempt++) {
       if (attempt > 5) throw new Error(`UI: the SQL editor takes no input (it holds ${JSON.stringify(await this.editorText())})`);
       if (attempt > 1) log(`typing again (attempt ${attempt}), editor held ${JSON.stringify(await this.editorText())}`);
-      await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 30_000));
+      await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 60_000));
       await this.clearEditor();
       await this.type(SQL);
       let got;

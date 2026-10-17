@@ -136,8 +136,8 @@ node scripts/check-offline-ui.mjs -inject fetch:https://example.com/   # must fa
 `preconnect:URL`, `script:URL`, `inline` or `eval`.
 
 Allowed, and listed in the output: the in-browser engine's fetch of the
-`excel` and `ducklake` WASM extensions from `extensions.duckdb.org` (CSP
-blocks it), one CSP eval report from `assets/store-*.js` (zod probing
+`excel`, `ducklake` and (not every run) `autocomplete` WASM extensions
+from `extensions.duckdb.org` (CSP blocks it), one CSP eval report from `assets/store-*.js` (zod probing
 `Function("")`), and Chrome's own background traffic to a fixed list of
 Google hosts (see `CHROME_BACKGROUND` in the script), which the proxy
 refuses. `fonts.googleapis.com` and the like are not on the list, and a
