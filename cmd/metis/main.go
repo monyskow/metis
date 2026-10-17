@@ -157,15 +157,22 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		if rep == nil {
-			return exitUsage
-		}
-		return exitFailed
 	}
-	switch rep.Status {
-	case runner.StatusOK:
+	return runExit(rep, err)
+}
+
+// runExit maps the result of runner.Run to an exit code. Only argument
+// errors are usage errors; I/O errors (logs/ not writable, data/ folders not
+// creatable) are failures.
+func runExit(rep *runner.Report, err error) int {
+	switch {
+	case errors.Is(err, runner.ErrUsage):
+		return exitUsage
+	case err != nil:
+		return exitFailed
+	case rep.Status == runner.StatusOK:
 		return exitOK
-	case runner.StatusCancelled:
+	case rep.Status == runner.StatusCancelled:
 		return exitCancelled
 	default:
 		return exitFailed

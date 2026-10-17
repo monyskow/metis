@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/monyskow/metis/internal/runner"
 )
 
 func newRunFlags() (*flag.FlagSet, *string, *bool) {
@@ -141,5 +145,28 @@ func TestRunInit(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "nothing to create") {
 		t.Errorf("stdout = %q", &stdout)
+	}
+}
+
+func TestRunExit(t *testing.T) {
+	tests := []struct {
+		name string
+		rep  *runner.Report
+		err  error
+		want int
+	}{
+		{"usage error", nil, fmt.Errorf("wrapped: %w", runner.ErrUsage), exitUsage},
+		{"io error before start", nil, errors.New("mkdir logs: not a directory"), exitFailed},
+		{"report not written", &runner.Report{Status: runner.StatusOK}, errors.New("write report"), exitFailed},
+		{"ok", &runner.Report{Status: runner.StatusOK}, nil, exitOK},
+		{"failed", &runner.Report{Status: runner.StatusFailed}, nil, exitFailed},
+		{"cancelled", &runner.Report{Status: runner.StatusCancelled}, nil, exitCancelled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := runExit(tt.rep, tt.err); got != tt.want {
+				t.Errorf("runExit = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }
