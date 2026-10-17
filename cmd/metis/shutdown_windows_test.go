@@ -218,6 +218,7 @@ func TestWindowsShutdown(t *testing.T) {
 		if err != nil || !strings.Contains(string(out), "posted WM_CLOSE") {
 			t.Fatalf("close console helper: %v\n%s", err, out)
 		}
+		t.Logf("helper: %s", out)
 		start := time.Now()
 		code := m.exitCode(t)
 		t.Logf("metis exited %d after %s; stderr:\n%s", code, time.Since(start).Round(time.Millisecond), m.stderr())
@@ -244,6 +245,7 @@ var (
 	attachConsole    = kernel32.NewProc("AttachConsole")
 	getConsoleWindow = kernel32.NewProc("GetConsoleWindow")
 	postMessage      = windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
+	getClassName     = windows.NewLazySystemDLL("user32.dll").NewProc("GetClassNameW")
 )
 
 // TestCloseConsoleHelper posts WM_CLOSE to the console window of the
@@ -263,13 +265,16 @@ func TestCloseConsoleHelper(t *testing.T) {
 		_, _, _ = freeConsole.Call()
 		t.Fatal("console has no window")
 	}
-	const wmClose = 0x0010
-	r, _, err := postMessage.Call(hwnd, wmClose, 0, 0)
+	var class [256]uint16
+	_, _, _ = getClassName.Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+	const wmClose, wmSysCommand, scClose = 0x0010, 0x0112, 0xF060
+	r, _, err := postMessage.Call(hwnd, wmSysCommand, scClose, 0)
 	_, _, _ = freeConsole.Call()
 	if r == 0 {
 		t.Fatalf("PostMessage: %v", err)
 	}
-	fmt.Printf("posted WM_CLOSE to %#x\n", hwnd)
+	_ = wmClose
+	fmt.Printf("posted WM_CLOSE to %#x, class %q\n", hwnd, windows.UTF16ToString(class[:]))
 }
 
 // startSlowRun starts metis run on a workspace whose stage 20 runs for a
