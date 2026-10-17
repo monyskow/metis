@@ -1,0 +1,160 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The fake DuckDB is this test binary re-executed with fakeEnv set. It reads
+// stdin line by line like the CLI, keeps running until stdin closes, and
+// interprets directives in the files it .reads:
+//
+//	-- fake: fail 3                (stderr "Catalog Error: boom", exit 3)
+//	-- fake: sleep 200ms           (while reading the file)
+//	-- fake: noload                (LOAD httpserver fails)
+//	-- fake: bindfail <file>       (first start only: httpserve_start fails)
+//	-- fake: exitafter 100ms       (exit 3 that long after the API is up)
+//	-- fake: hang                  (ignore end of stdin; only a kill ends it)
+//	-- fake: pids <file>           (append the pid)
+//	-- fake: dumpstdin <file>      (append every stdin line)
+//
+// The API answers POST with 200 when X-API-Key matches, 401 otherwise.
+const fakeEnv = "METIS_FAKE_DUCKDB"
+
+type fakeEngine struct{}
+
+func (fakeEngine) Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestHelperProcess$"}, args...)...)
+	cmd.Env = append(os.Environ(), fakeEnv+"=1")
+	cmd.Dir = dir
+	cmd.WaitDelay = 2 * time.Second
+	return cmd
+}
+
+func (fakeEngine) Preamble(tempDir string) string {
+	return "SET temp_directory = '" + filepath.ToSlash(tempDir) + "';\n"
+}
+
+var serveCall = regexp.MustCompile(`httpserve_start\('([^']*)', (\d+), '([^']*)'\)`)
+
+func runFake() int {
+	if _, ok := os.LookupEnv(foregroundEnv); ok {
+		fmt.Fprintln(os.Stderr, "fake:", foregroundEnv, "must not reach the engine")
+		return 95
+	}
+	if len(os.Args) == 0 || os.Args[len(os.Args)-1] != Database {
+		fmt.Fprintln(os.Stderr, "fake: expected", Database, "as last argument, got", os.Args)
+		return 94
+	}
+	var (
+		dump, bindfail string
+		noload, hang   bool
+		exitAfter      time.Duration
+	)
+	in := bufio.NewScanner(os.Stdin)
+	for in.Scan() {
+		line := in.Text()
+		if dump != "" {
+			appendFile(dump, line+"\n")
+		}
+		switch {
+		case strings.HasPrefix(line, ".print "):
+			fmt.Println(strings.TrimPrefix(line, ".print "))
+		case strings.HasPrefix(line, ".read '"):
+			path := strings.TrimSuffix(strings.TrimPrefix(line, ".read '"), "'")
+			body, err := os.ReadFile(path)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "fake:", err)
+				return 1
+			}
+			for _, l := range strings.Split(string(body), "\n") {
+				d, ok := strings.CutPrefix(strings.TrimSpace(l), "-- fake: ")
+				if !ok {
+					continue
+				}
+				verb, arg, _ := strings.Cut(d, " ")
+				switch verb {
+				case "fail":
+					fmt.Fprintln(os.Stderr, "Catalog Error: boom")
+					code, _ := strconv.Atoi(arg)
+					return code
+				case "sleep":
+					dur, _ := time.ParseDuration(arg)
+					time.Sleep(dur)
+				case "noload":
+					noload = true
+				case "bindfail":
+					bindfail = arg
+				case "exitafter":
+					exitAfter, _ = time.ParseDuration(arg)
+				case "hang":
+					hang = true
+				case "pids":
+					appendFile(arg, strconv.Itoa(os.Getpid())+"\n")
+				case "dumpstdin":
+					dump = arg
+					appendFile(dump, "-- start\n")
+				}
+			}
+		case line == "LOAD httpserver;":
+			if noload {
+				fmt.Fprintln(os.Stderr, "IO Error: Extension httpserver not found")
+				return 1
+			}
+		case serveCall.MatchString(line):
+			m := serveCall.FindStringSubmatch(line)
+			if bindfail != "" {
+				if _, err := os.Stat(bindfail); err != nil {
+					appendFile(bindfail, "x")
+					fmt.Fprintln(os.Stderr, `{"exception_message":"Failed to start HTTP server on `+m[1]+":"+m[2]+`"}`)
+					return 134
+				}
+			}
+			l, err := net.Listen("tcp", net.JoinHostPort(m[1], m[2]))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "Failed to start HTTP server on", m[1]+":"+m[2])
+				return 134
+			}
+			token := m[3]
+			go func() {
+				_ = http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get(APIKeyHeader) != token {
+						http.Error(w, "Unauthorized", http.StatusUnauthorized)
+						return
+					}
+					fmt.Fprintln(w, `{"1":1}`)
+				}))
+			}()
+			if exitAfter > 0 {
+				go func() {
+					time.Sleep(exitAfter)
+					fmt.Fprintln(os.Stderr, "fake: crashed")
+					os.Exit(3)
+				}()
+			}
+		}
+	}
+	if hang {
+		select {}
+	}
+	return 0
+}
+
+func appendFile(path, s string) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(s)
+	_ = f.Close()
+}
