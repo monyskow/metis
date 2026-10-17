@@ -19,8 +19,9 @@ import (
 // metis binary does not sit next to bin/duckdb.
 const HomeEnv = "METIS_HOME"
 
-// Extensions is the set every distribution ships. A platform without an
-// upstream build of one of them (mssql on osx_amd64) reports it as missing.
+// Extensions is the set every distribution ships. A folder that lacks one
+// (hand-built, or for an unsupported platform such as osx_amd64, #18) reports
+// it as missing.
 var Extensions = []string{
 	"mssql",
 	"httpserver",

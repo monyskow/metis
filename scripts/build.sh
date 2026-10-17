@@ -27,6 +27,13 @@ host_platform() {
 }
 
 PLATFORM="${1:-$(host_platform)}"
+case "$PLATFORM" in
+  linux_amd64 | linux_arm64 | osx_arm64 | windows_amd64) ;;
+  osx_amd64 | windows_arm64)
+    echo "$PLATFORM is not supported: no upstream mssql build (#18)" >&2
+    exit 1 ;;
+  *) echo "unknown platform $PLATFORM" >&2; exit 1 ;;
+esac
 OS="${PLATFORM%_*}"
 ARCH="${PLATFORM#*_}"
 case "$OS" in
