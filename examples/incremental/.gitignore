@@ -1,0 +1,5 @@
+data/
+logs/
+tmp/
+erp.duckdb
+erp.duckdb.wal
