@@ -1,3 +1,4 @@
+# failed run
 <hh:mm:ss> metis: run run-<ts> in <ws>, sources sources.sql, 3 stage(s), parallel 1
 <hh:mm:ss> metis: stage 10: 1 script(s)
 <hh:mm:ss> metis: start scripts/10_a.sql
@@ -12,3 +13,14 @@
 <hh:mm:ss> metis: failed scripts/20_b.sql (exit 3) in <dur>
 <hh:mm:ss> metis: stage 20 failed in <dur>, 0 data file(s) changed
 <hh:mm:ss> metis: run run-<ts> failed in <dur>, report logs/run-<ts>.json
+# snapshot of data/ fails
+<hh:mm:ss> metis: run run-<ts> in <ws>, sources sources.sql, 1 stage(s), parallel 1
+<hh:mm:ss> metis: stage 10: 1 script(s)
+<hh:mm:ss> metis: stage 10: snapshot of data/ failed: disk on fire
+<hh:mm:ss> metis: start scripts/10_a.sql
+[10_a] -- fake: echo hi
+[10_a] hi
+<hh:mm:ss> metis: ok scripts/10_a.sql (exit 0) in <dur>
+<hh:mm:ss> metis: stage 10: snapshot of data/ failed: disk on fire
+<hh:mm:ss> metis: stage 10 ok in <dur>, data changes not measured
+<hh:mm:ss> metis: run run-<ts> ok in <dur>, report logs/run-<ts>.json

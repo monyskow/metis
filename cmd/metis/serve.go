@@ -32,6 +32,9 @@ import (
 // uiFS returns the Duck-UI bundle; tests replace it.
 var uiFS = ui.FS
 
+// listen opens the UI port; tests replace it to fake listen errors.
+var listen = net.Listen
+
 // Shutdown bounds. Both run at the same time. A query still running when
 // the engine is killed ends, and so does its request to the UI server.
 // Killing DuckDB loses no committed data: the WAL is replayed on next open.
@@ -78,7 +81,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	ws, err := workspace.Open(*dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return workspaceExit(err)
 	}
 	sources, err := ws.SourcesFile(*env)
 	if err != nil {
@@ -99,11 +102,13 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	// Listen before the engine starts, which can take long: a busy port
 	// fails at once and the port is ours while sources.sql runs.
-	ln, err := net.Listen("tcp", net.JoinHostPort(server.Host, strconv.Itoa(*port)))
+	ln, err := listen("tcp", net.JoinHostPort(server.Host, strconv.Itoa(*port)))
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: UI port: %v\n", err)
-		if *port == 0 {
-			return exitFailed // no free port: no argument can fix that
+		// Only a -port someone else holds is fixed by another argument.
+		// No free port, too many open files and the like are not.
+		if *port == 0 || !addrInUse(err) {
+			return exitFailed
 		}
 		fmt.Fprintln(stderr, "metis: pick another -port, or leave it out for a free one")
 		return exitUsage

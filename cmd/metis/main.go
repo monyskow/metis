@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/signal"
 	"slices"
@@ -133,7 +132,19 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	ws, err := workspace.Open(*dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
-		return exitUsage
+		return workspaceExit(err)
+	}
+	opt := runner.Options{
+		Env:      *env,
+		Parallel: *par,
+		Stages:   only,
+		Paths:    paths,
+		Out:      stdout,
+	}
+	// Arguments first: a bad one exits 2 even on a machine without DuckDB.
+	if err := runner.Validate(ws, opt); err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return runExit(nil, err)
 	}
 	// A missing or broken engine is an install problem, not a bad argument:
 	// no flag of metis run points at it.
@@ -148,17 +159,9 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	plat, _ := eng.Platform(ctx)
+	opt.ToolVersion, opt.DuckDBVersion, opt.Platform = version, ver, plat
 
-	rep, err := runner.Run(ctx, eng, ws, runner.Options{
-		Env:           *env,
-		Parallel:      *par,
-		Stages:        only,
-		Paths:         paths,
-		Out:           stdout,
-		ToolVersion:   version,
-		DuckDBVersion: ver,
-		Platform:      plat,
-	})
+	rep, err := runner.Run(ctx, eng, ws, opt)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 	}
@@ -218,11 +221,10 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	return append(pos, rest...), nil
 }
 
-// workspaceExit maps an error about a workspace file to an exit code: a
-// missing file is a bad argument, a permission or I/O error is not.
+// workspaceExit maps an error from the workspace package to an exit code:
+// a permission or I/O error is a failure, anything else a bad argument.
 func workspaceExit(err error) int {
-	var pe *fs.PathError
-	if errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist) {
+	if workspace.IsIOError(err) {
 		return exitFailed
 	}
 	return exitUsage

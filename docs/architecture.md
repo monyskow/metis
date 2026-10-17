@@ -151,9 +151,10 @@ pin them, so an accidental change fails CI:
 | Test | Pins |
 |---|---|
 | `TestExitCodeContract` (`cmd/metis`) | the four exit code values |
-| `TestRun`, `TestServeArgs`, `TestRunExit`, ... (`cmd/metis`) | which situation gives which code |
+| `TestRun`, `TestServeArgs`, `TestRunExit`, `cmd/metis/exit_test.go`, ... | which situation gives which code |
 | `TestLogFormatContract` (`internal/runner`) | every metis log line, golden file `internal/runner/testdata/log-format.golden` |
 | `TestReportSchemaContract` (`internal/runner`) | every report key and its JSON type, golden file `internal/runner/testdata/report-schema.golden` |
+| `TestReportKeysContract` (`internal/runner`) | which keys each object has per status (for example no `start` for a skipped script), golden file `internal/runner/testdata/report-keys.golden` |
 | `TestStatusContract` (`internal/runner`) | the status words |
 
 An intended change updates the golden files (`go test ./internal/runner
@@ -167,12 +168,14 @@ The same for every command.
 | Code | Meaning | When |
 |---|---|---|
 | 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `-h`. `serve`: stopped with CTRL+C or SIGTERM after the UI was up |
-| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; a workspace file cannot be read (permission, I/O). `serve`: the same engine and file problems, the UI not embedded in the binary, the engine failed to start, the engine died with no terminal to restart it, the UI server failed, no free port. `doctor`: problems found. `init`: files cannot be created |
-| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter` or `-port`, not a workspace (no `sources*.sql`), `sources.<env>.sql` missing, unknown script, no script matches the stage filter, a script path with a quote. `serve`: the `-port` given is taken |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/` or the sources file cannot be read (permission, I/O). `serve`: the same engine and file problems, the UI not embedded in the binary, the engine failed to start, the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created |
+| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter` or `-port`, not a workspace (folder missing, not a folder, or no `sources*.sql`), `sources.<env>.sql` missing, unknown script, no script matches the stage filter, a script path with a quote. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows) |
 | 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
 Rule of thumb: 2 means changing the command line (or the workspace files
-it names) fixes it; anything else that goes wrong is 1. Codes outside
+it names) fixes it; anything else that goes wrong is 1. Arguments are
+checked before metis looks for DuckDB, so a bad argument gives 2 even on
+a machine where the engine is missing. Codes outside
 this table come from the OS, not from metis: a second CTRL+C or a
 SIGKILL ends the process at once, and a Unix shell reports 128 plus the
 signal number (130 for SIGINT, 137 for SIGKILL). On Windows, ending a
@@ -210,6 +213,7 @@ start <script>
 <status> <script> (exit <code>) in <duration>
 stage <n>: snapshot of data/ failed: <error>
 stage <n> <status> in <duration>, <n> data file(s) changed
+stage <n> <status> in <duration>, data changes not measured     a snapshot failed
 run <run id> <status> in <duration>, report logs/<run id>.json
 ```
 
