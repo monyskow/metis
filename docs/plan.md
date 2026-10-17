@@ -61,7 +61,8 @@ Status 2026-10-16: done on osx_arm64 (`examples/shop`, network denied with
 - Static server on loopback, browser open, clean shutdown of both
   processes on CTRL+C and SIGTERM.
 - Verify no outbound network request from the UI (STUN off, no CDN,
-  Pyodide not loaded unless used).
+  Pyodide not loaded unless used). Automated in
+  `scripts/check-offline-ui.mjs`, run in CI.
 - README section: how to reach the UI on a server through an SSH tunnel.
 
 Done when: `metis serve` on a fresh machine with no network gives a
@@ -87,7 +88,10 @@ runs a query over a 10M-row mssql table. Open: linux and windows runs.
 - GitHub Actions matrix: linux_amd64, linux_arm64, osx_arm64,
   windows_amd64. Each job assembles the folder, runs `metis doctor` and a
   smoke `metis run` against SQLite and Parquet, zips, publishes with
-  checksums.
+  checksums. Where the runner has Chrome, it also runs
+  `node scripts/check-offline-ui.mjs -dist <folder>` on the assembled
+  folder. On Windows it kills serve's process tree and does not check a
+  clean shutdown.
 - Decide on osx_amd64: ship without mssql with a clear note, or skip.
 - Smoke test on a clean VM per OS with the network disabled.
 - Document macOS quarantine (`xattr -d com.apple.quarantine`) and
