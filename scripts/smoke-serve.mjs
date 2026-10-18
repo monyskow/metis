@@ -15,6 +15,7 @@
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SetupError } from "./lib/proc.mjs";
 import { findDist, startServe, stopServe } from "./lib/serve.mjs";
@@ -41,10 +42,13 @@ async function answers(url) {
 // children lists the program names of the processes whose parent is pid.
 function children(pid) {
   if (process.platform === "win32") {
+    // PowerShell caches startup data under the user profile; keep it out
+    // of the home folder smoke.sh checks.
+    const tmp = tmpdir();
     const out = execFileSync(
       "powershell",
       ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}").Name`],
-      { encoding: "utf8" },
+      { encoding: "utf8", env: { ...process.env, USERPROFILE: tmp, APPDATA: tmp, LOCALAPPDATA: tmp } },
     );
     return out.split(/\r?\n/).filter(Boolean);
   }
