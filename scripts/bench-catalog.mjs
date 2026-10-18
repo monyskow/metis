@@ -62,7 +62,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { CDP, Page, newPage, norm } from "./lib/cdp.mjs";
-import { devtoolsURL, findChrome, startChrome, stopChrome } from "./lib/chrome.mjs";
+import { devtoolsURL, findChrome, removeTemp, startChrome, stopChrome } from "./lib/chrome.mjs";
 import { SetupError, sleep } from "./lib/proc.mjs";
 import { findDist, hostPlatform, startServe, stopServe } from "./lib/serve.mjs";
 
@@ -595,7 +595,10 @@ async function main() {
     if (env.serve) await stopServe(env.serve);
     if (env.tmp) {
       if (opts?.keep) console.error(`bench-catalog: kept ${env.tmp}`);
-      else rmSync(env.tmp, { recursive: true, force: true });
+      else {
+        const err = removeTemp(env.tmp);
+        if (err) console.error(`bench-catalog: warning: could not remove ${env.tmp}: ${err.message}`);
+      }
     }
   }
   return code;

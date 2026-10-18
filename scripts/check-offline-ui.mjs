@@ -44,12 +44,12 @@
 // clean shutdown (CTRL+BREAK) is checked by TestWindowsShutdown in cmd/metis.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CDP, Page, newPage, norm } from "./lib/cdp.mjs";
-import { devtoolsURL, findChrome, startChrome, stopChrome } from "./lib/chrome.mjs";
+import { devtoolsURL, findChrome, removeTemp, startChrome, stopChrome } from "./lib/chrome.mjs";
 import { SetupError, sleep } from "./lib/proc.mjs";
 import { findDist, startServe, stopServe } from "./lib/serve.mjs";
 
@@ -582,7 +582,10 @@ async function main() {
   }
   if (env.tmp) {
     if (opts.keep) log(`kept ${env.tmp}`);
-    else rmSync(env.tmp, { recursive: true, force: true });
+    else {
+      const err = removeTemp(env.tmp);
+      if (err) log(`warning: could not remove ${env.tmp}: ${err.message}`);
+    }
   }
   if (failures.length) {
     console.log(`\nFAIL: ${failures.length} problem(s)`);
