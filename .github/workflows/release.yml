@@ -110,28 +110,6 @@ jobs:
           done
           ls logs/run-*.json >/dev/null
 
-      # Linux makes a network-free run cheap: a new, empty network namespace.
-      - name: Doctor and run without network
-        if: runner.os == 'Linux'
-        run: |
-          ws="$RUNNER_TEMP/shop-offline"
-          cp -R examples/shop "$ws"
-          sudo unshare --net -- sudo -u "$(id -un)" -- sh -euc '
-            links="$(ip -o link | cut -d: -f2 | tr -d " " | tr "\n" " ")"
-            if [ "$links" != "lo " ]; then
-              echo "::error::namespace has links other than lo: $links"; exit 1
-            fi
-            # 6: cannot resolve, 7: cannot connect. Anything else (a timeout,
-            # a TLS error) could mean a path out.
-            rc=0
-            curl -sS --max-time 5 -o /dev/null https://extensions.duckdb.org/ || rc=$?
-            case "$rc" in 6 | 7) ;; *) echo "::error::curl exit $rc, want 6 or 7"; exit 1 ;; esac
-            cd "$1"
-            "$2/metis" doctor
-            "$2/metis" run
-            test -s data/mart/sales_by_segment_month.parquet
-          ' sh "$ws" "$DIST"
-
       # The real-DuckDB tests are gated on METIS_HOME. Skips are listed so a
       # platform that silently skips a test shows up in the log.
       - name: Tests against the real DuckDB
@@ -189,6 +167,104 @@ jobs:
           compression-level: 0 # already a zip
           if-no-files-found: error
 
+  # Checks what users download: the zip from build, unzipped on a runner
+  # with no Go and no repo build, a fresh empty home and the network cut
+  # for metis. scripts/smoke.sh proves the cut (the bundled DuckDB must fail
+  # to connect), then runs doctor, examples/shop and serve.
+  smoke:
+    name: smoke ${{ matrix.platform }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux_amd64, runner: ubuntu-latest }
+          - { platform: linux_arm64, runner: ubuntu-24.04-arm }
+          - { platform: osx_arm64, runner: macos-latest }
+          - { platform: windows_amd64, runner: windows-latest }
+    defaults:
+      run:
+        shell: bash # Git Bash on Windows
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      # The zip ships no examples; only the smoke script and examples/shop
+      # come from the repo.
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            scripts/smoke.sh
+            examples/shop
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: metis-*-${{ matrix.platform }}
+          path: ${{ runner.temp }}/zip
+          merge-multiple: true
+      - name: Unzip
+        run: |
+          cd "$RUNNER_TEMP"
+          zip="$(ls zip/metis-*-"$PLATFORM".zip)"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x -bso0 -ounzipped "$zip"
+          else
+            unzip -q "$zip" -d unzipped
+          fi
+          dist="$(ls -d "$PWD"/unzipped/metis-*-"$PLATFORM")"
+          if command -v cygpath >/dev/null; then dist="$(cygpath -m "$dist")"; fi
+          echo "DIST=$dist" >>"$GITHUB_ENV"
+
+      # A new, empty network namespace. lo is brought up so serve can listen
+      # on 127.0.0.1, and it must be the only link.
+      - name: Smoke test without network (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          sudo unshare --net -- sh -euc '
+            ip link set lo up
+            links="$(ip -o link | cut -d: -f2 | tr -d " " | tr "\n" " ")"
+            if [ "$links" != "lo " ]; then
+              echo "::error::namespace has links other than lo: $links"; exit 1
+            fi
+            exec sudo -u "$1" -- bash "$2" "$3" "$4" "$5"
+          ' sh "$(id -un)" scripts/smoke.sh "$DIST" examples/shop "$RUNNER_TEMP/smoke"
+
+      # sandbox-exec denies every outbound connection except to loopback,
+      # for the whole process tree (metis, duckdb, curl).
+      - name: Smoke test without network (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: |
+          sandbox-exec -p '
+            (version 1)
+            (allow default)
+            (deny network-outbound)
+            (allow network-outbound (remote ip "localhost:*"))
+          ' bash scripts/smoke.sh "$DIST" examples/shop "$RUNNER_TEMP/smoke"
+
+      # Cutting the runner off would cut the runner agent off GitHub too, so
+      # the firewall blocks outbound traffic of the unzipped metis.exe and
+      # duckdb.exe (the only programs metis starts with -no-open) by path.
+      # Loopback is not filtered. The profiles are switched on in case the
+      # image has them off; outbound stays allowed for everything else.
+      - name: Block the network for metis (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-NetFirewallProfile | Format-Table Name, Enabled, DefaultOutboundAction
+          Set-NetFirewallProfile -All -Enabled True -DefaultOutboundAction Allow
+          $dist = $env:DIST -replace '/', '\'
+          foreach ($exe in "$dist\metis.exe", "$dist\bin\duckdb.exe") {
+            New-NetFirewallRule -DisplayName "metis smoke $exe" -Direction Outbound `
+              -Action Block -Program $exe | Out-Null
+          }
+      - name: Smoke test without network (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: bash scripts/smoke.sh "$DIST" examples/shop "$RUNNER_TEMP/smoke"
+
   checksums:
     needs: build
     runs-on: ubuntu-latest
@@ -206,7 +282,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: checksums
+    needs: [checksums, smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write

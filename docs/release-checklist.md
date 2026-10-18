@@ -1,0 +1,41 @@
+# Release checklist: clean VMs
+
+The `smoke` job in `.github/workflows/release.yml` checks each zip on a CI
+runner with an empty home and the network cut (see
+[plan.md](plan.md#m4-release-pipeline-2-to-3-days)). A runner is not a
+user's machine: it has developer tools, the network cut on Windows is a
+firewall rule for two programs, and nothing is downloaded by a browser.
+So before publishing a draft release, run this by hand once per OS on a
+clean VM: a fresh install with no DuckDB, Go, Node or developer tools, and
+a user that never ran metis.
+
+## Per OS
+
+| OS | VM | Network off |
+|---|---|---|
+| Linux | Ubuntu LTS, desktop or server, amd64 (arm64 if at hand) | disconnect the VM's network adapter |
+| macOS | current macOS on Apple silicon | turn Wi-Fi off, unplug Ethernet |
+| Windows | Windows 11 amd64, Defender and SmartScreen on (the default) | disconnect the VM's network adapter |
+
+## Steps
+
+1. With the network on, download the platform's zip and `SHA256SUMS` from
+   the draft release in a browser (so macOS and Windows mark the files as
+   downloaded, like for a user). Copy `examples/shop` from the repo too.
+2. Check the checksum and unzip as the README says. On macOS and Windows,
+   follow "macOS and Windows block the download" in the README and note
+   anything it does not cover.
+3. Turn the network off. Check it is off: a browser cannot open
+   `https://extensions.duckdb.org/`.
+4. `metis doctor -w <shop>`: every line ok, all six extensions found.
+5. `cd <shop>` and `metis run`: exit 0, and
+   `data/mart/sales_by_segment_month.parquet` exists.
+6. `metis serve` in `<shop>`: the browser opens the UI on `127.0.0.1`.
+   Run `SELECT count(*) FROM shop.orders` in it and see the result.
+7. Stop serve with CTRL+C: it exits, and no `duckdb` process is left
+   (Activity Monitor, Task Manager, `ps`).
+8. Check that nothing was written outside the unzipped folder and the
+   workspace, for example no `~/.duckdb` folder.
+
+Note the VM image, the release version and any deviation in the release
+notes or an issue.

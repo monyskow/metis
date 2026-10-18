@@ -33,7 +33,11 @@ Pinned versions live in [versions.env](versions.env).
 linux_amd64, linux_arm64, osx_arm64 and windows_amd64, each on its own
 runner. Every job runs `metis doctor`, `metis run` on examples/shop, the
 tests against the real DuckDB and the offline UI check, then zips the
-folder. There is no build for Intel Macs (osx_amd64) or Windows on Arm:
+folder. A second job per platform unzips that zip with a fresh, empty
+home and the network cut off, and runs `metis doctor`, examples/shop and
+`metis serve` from it ([scripts/smoke.sh](scripts/smoke.sh)). Before a
+release, the same is done by hand on clean VMs:
+[docs/release-checklist.md](docs/release-checklist.md). There is no build for Intel Macs (osx_amd64) or Windows on Arm:
 the SQL Server extension has no upstream build for them. A tag `v*`
 publishes the zips and `SHA256SUMS` as a draft
 [GitHub release](https://github.com/monyskow/metis/releases); pull
