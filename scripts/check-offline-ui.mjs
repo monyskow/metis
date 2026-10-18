@@ -43,12 +43,15 @@
 // On Windows there is no SIGTERM: serve is stopped with taskkill /T /F. A
 // clean shutdown (CTRL+BREAK) is checked by TestWindowsShutdown in cmd/metis.
 
-import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { arch, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CDP, Page, newPage, norm } from "./lib/cdp.mjs";
+import { devtoolsURL, findChrome, startChrome, stopChrome } from "./lib/chrome.mjs";
+import { SetupError, sleep } from "./lib/proc.mjs";
+import { findDist, startServe, stopServe } from "./lib/serve.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const EXTENSION_HOST = "extensions.duckdb.org";
@@ -57,8 +60,21 @@ const EXTENSION_PATH = /\/(excel|ducklake|autocomplete)\.duckdb_extension/;
 const EVAL_PROBE_SOURCE = /\/assets\/store-[\w-]+\.js$/;
 const EVAL_PROBE_TEXT =
   /^(Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script|Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script)/;
+// Chrome flags on top of startChrome's, so Chrome itself makes as little
+// background traffic as it can. The deny-all proxy is added in check.
+const QUIET_CHROME = [
+  "--disable-domain-reliability",
+  "--disable-client-side-phishing-detection",
+  "--disable-component-extensions-with-background-pages",
+  "--disable-field-trial-config",
+  "--disable-search-engine-choice-screen",
+  "--metrics-recording-only",
+  "--no-pings",
+  "--no-service-autorun",
+  "--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,PrivacySandboxSettings4,NetworkTimeServiceQuerying",
+];
 // Hosts Chrome itself talked to on about:blank with every background
-// networking flag below (time, update, sign-in, autofill, Android checkin),
+// networking flag (time, update, sign-in, autofill, Android checkin),
 // seen on osx_arm64 and ubuntu-latest. The proxy refuses them and the check
 // only counts them. Exact names: anything else, fonts.googleapis.com and
 // fonts.gstatic.com included, fails.
@@ -74,9 +90,6 @@ const CHROME_BACKGROUND = new Set([
 const MARKER = "metis-offline-42";
 const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
 
-const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim();
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // trace is a timeline of the run (our steps, clicks, console messages,
 // exceptions, failed requests) for the diagnostics written when the UI flow
 // fails. It keeps the last TRACE_MAX entries, each cut to TRACE_LEN chars.
@@ -100,8 +113,6 @@ const log = (...a) => {
   console.log("check-offline-ui:", ...a);
   note("step", a.join(" "));
 };
-
-class SetupError extends Error {}
 
 function parseArgs(argv) {
   const o = { dist: process.env.METIS_HOME, chrome: process.env.CHROME, inject: [], keep: false };
@@ -128,57 +139,6 @@ function parseInject(v) {
   if (withURL.includes(kind) && url) return { kind, url };
   if (["inline", "eval"].includes(kind) && !url) return { kind };
   throw new SetupError(`bad -inject ${v}: want ${withURL.join("|")}:URL, inline or eval`);
-}
-
-function hostPlatform() {
-  const os = { darwin: "osx", linux: "linux", win32: "windows" }[process.platform];
-  const a = { arm64: "arm64", x64: "amd64" }[arch()];
-  return `${os}_${a}`;
-}
-
-function findDist(dist) {
-  if (!dist) {
-    const root = join(repo, "dist");
-    const suffix = `-${hostPlatform()}`;
-    const dirs = existsSync(root)
-      ? readdirSync(root)
-          .filter((d) => d.startsWith("metis-") && d.endsWith(suffix))
-          .map((d) => join(root, d))
-      : [];
-    dirs.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-    dist = dirs[0];
-    if (!dist) throw new SetupError(`no dist/metis-*${suffix}: run scripts/build.sh or pass -dist / METIS_HOME`);
-  }
-  const bin = join(dist, process.platform === "win32" ? "metis.exe" : "metis");
-  if (!existsSync(bin)) throw new SetupError(`no metis binary in ${dist}`);
-  return bin;
-}
-
-function findChrome(chrome) {
-  if (chrome) {
-    if (!existsSync(chrome) || statSync(chrome).isDirectory()) throw new SetupError(`no Chrome at ${chrome}`);
-    return chrome;
-  }
-  const paths = {
-    darwin: [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    ],
-    win32: [
-      `${process.env.PROGRAMFILES}\\Google\\Chrome\\Application\\chrome.exe`,
-      `${process.env["PROGRAMFILES(X86)"]}\\Google\\Chrome\\Application\\chrome.exe`,
-      `${process.env.LOCALAPPDATA}\\Google\\Chrome\\Application\\chrome.exe`,
-    ],
-  }[process.platform];
-  for (const p of paths || []) if (existsSync(p)) return p;
-  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
-    try {
-      return execFileSync("which", [name], { encoding: "utf8" }).trim();
-    } catch {
-      // try the next one
-    }
-  }
-  throw new SetupError("no Chrome found: pass -chrome or set CHROME");
 }
 
 // isLoopback reports whether a request URL stays on this machine. Schemes
@@ -226,131 +186,6 @@ function proxyHost(line) {
     return new URL(target.includes("://") ? target : `http://${target}`).hostname;
   } catch {
     return "";
-  }
-}
-
-// start spawns a process; exited resolves with {code, signal, error}, also
-// when the spawn itself fails.
-function start(cmd, args, stdio) {
-  const p = spawn(cmd, args, { stdio });
-  const exited = new Promise((r) => {
-    p.on("error", (error) => r({ code: null, signal: null, error }));
-    p.on("exit", (code, signal) => r({ code, signal }));
-  });
-  return { p, exited };
-}
-
-function startServe(bin, ws) {
-  const { p, exited } = start(bin, ["serve", "-w", ws, "-no-open"], ["ignore", "pipe", "pipe"]);
-  let out = "";
-  p.stdout.on("data", (b) => (out += b));
-  p.stderr.on("data", (b) => (out += b));
-  let gone = null;
-  exited.then((r) => (gone = r));
-  const url = (async () => {
-    for (const deadline = Date.now() + 120_000; Date.now() < deadline && !gone; await sleep(200)) {
-      const m = out.match(/^ui\s+(http:\/\/127\.0\.0\.1:\d+\/)/m);
-      if (m) return m[1];
-    }
-    const why = gone?.error ? `: ${gone.error.message}` : "";
-    throw new SetupError(`metis serve did not print its URL${why}\n${out}`);
-  })();
-  return { p, url, exited, output: () => out };
-}
-
-function startChrome(chrome, profile, proxyPort) {
-  const args = [
-    "--headless=new",
-    `--user-data-dir=${profile}`,
-    "--remote-debugging-port=0",
-    `--proxy-server=http://127.0.0.1:${proxyPort}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-default-apps",
-    "--disable-domain-reliability",
-    "--disable-sync",
-    "--disable-client-side-phishing-detection",
-    "--disable-component-extensions-with-background-pages",
-    "--disable-extensions",
-    "--disable-field-trial-config",
-    "--disable-search-engine-choice-screen",
-    "--metrics-recording-only",
-    "--no-pings",
-    "--no-service-autorun",
-    "--password-store=basic",
-    "--use-mock-keychain",
-    "--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,PrivacySandboxSettings4,NetworkTimeServiceQuerying",
-    "--window-size=1500,950",
-    "about:blank",
-  ];
-  // GitHub's Ubuntu runners block the user namespaces Chrome's sandbox needs.
-  if (process.platform === "linux" && process.env.CI) args.unshift("--no-sandbox");
-  return start(chrome, args, "ignore");
-}
-
-async function devtoolsURL(profile, exited) {
-  const file = join(profile, "DevToolsActivePort");
-  let gone = null;
-  exited.then((r) => (gone = r));
-  for (const deadline = Date.now() + 30_000; Date.now() < deadline && !gone; await sleep(100)) {
-    if (!existsSync(file)) continue;
-    const [port, path] = readFileSync(file, "utf8").split("\n");
-    if (port && path) return `ws://127.0.0.1:${port}${path}`;
-  }
-  const why = gone?.error ? gone.error.message : gone ? `exited with code ${gone.code}` : "no DevToolsActivePort";
-  throw new SetupError(`Chrome did not start: ${why}`);
-}
-
-// CDP is a minimal Chrome DevTools Protocol client over one browser
-// connection with flattened sessions.
-class CDP {
-  constructor(ws) {
-    this.ws = ws;
-    this.id = 0;
-    this.pending = new Map();
-    this.handlers = [];
-    ws.onmessage = (m) => {
-      const d = JSON.parse(m.data);
-      if (d.id !== undefined) {
-        const p = this.pending.get(d.id);
-        if (!p) return;
-        this.pending.delete(d.id);
-        if (d.error) p.reject(new Error(`${p.method}: ${d.error.message}`));
-        else p.resolve(d.result);
-        return;
-      }
-      for (const h of this.handlers) h(d.method, d.params, d.sessionId);
-    };
-  }
-
-  static async connect(url) {
-    const ws = new WebSocket(url);
-    await new Promise((ok, fail) => {
-      ws.onopen = ok;
-      ws.onerror = () => fail(new SetupError(`cannot connect to ${url}`));
-    });
-    return new CDP(ws);
-  }
-
-  on(h) {
-    this.handlers.push(h);
-  }
-
-  send(method, params = {}, sessionId, timeout = 30_000) {
-    const id = ++this.id;
-    this.ws.send(JSON.stringify({ id, method, params, sessionId }));
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      setTimeout(() => {
-        if (this.pending.delete(id)) reject(new Error(`${method}: no answer in ${timeout} ms`));
-      }, timeout);
-    });
-  }
-
-  close() {
-    this.ws.close();
   }
 }
 
@@ -507,87 +342,17 @@ async function attachAll(cdp, rec) {
   return pages;
 }
 
-async function newPage(cdp, pages, url) {
-  const { targetId } = await cdp.send("Target.createTarget", { url });
-  for (const deadline = Date.now() + 10_000; Date.now() < deadline; await sleep(50)) {
-    if (pages.has(targetId)) return pages.get(targetId);
-  }
-  throw new SetupError("new tab did not attach");
-}
-
-// UI drives Duck-UI through one page session.
-class UI {
+// UI drives Duck-UI through one page session and notes each click in the
+// trace.
+class UI extends Page {
   constructor(cdp, sid, rec) {
-    this.cdp = cdp;
-    this.sid = sid;
+    super(cdp, sid, { trace: true });
     this.rec = rec;
   }
 
-  // eval returns the value of expr in the page; undefined when it throws.
-  async eval(expr, timeout = 30_000) {
-    const r = await this.cdp.send(
-      "Runtime.evaluate",
-      { expression: expr, awaitPromise: true, returnByValue: true },
-      this.sid,
-      timeout,
-    );
-    return r?.result?.value;
-  }
-
-  // center returns [x, y, what] for the middle of the last element matching
-  // pred, or null. what describes the element at that point, for the trace;
-  // it is read in the same evaluate, so the click follows right after.
-  center(pred, sel = "button, a, [role=button], .cm-content, input") {
-    return this.eval(`(() => {
-      const el = [...document.querySelectorAll(${JSON.stringify(sel)})].findLast((e) => ${pred});
-      if (!el) return null;
-      el.scrollIntoView({ block: "center" });
-      const b = el.getBoundingClientRect();
-      const x = b.x + b.width / 2, y = b.y + b.height / 2;
-      const at = document.elementFromPoint(x, y);
-      const what = at ? at.tagName.toLowerCase() + " " + (at.textContent || "").trim().slice(0, 60) : "nothing";
-      return [x, y, what];
-    })()`);
-  }
-
-  async waitFor(what, pred, timeout) {
-    for (const deadline = Date.now() + timeout; Date.now() < deadline; await sleep(250)) {
-      const r = await this.center(pred);
-      if (r) return r;
-    }
-    throw new Error(`UI: no ${what} after ${timeout / 1000} s`);
-  }
-
-  async click(at) {
+  click(at) {
     note("click", `(${Math.round(at[0])}, ${Math.round(at[1])}) on ${at[2] ?? "?"}`);
-    for (const type of ["mousePressed", "mouseReleased"]) {
-      await this.cdp.send(
-        "Input.dispatchMouseEvent",
-        { type, x: at[0], y: at[1], button: "left", clickCount: 1 },
-        this.sid,
-      );
-    }
-  }
-
-  type(text) {
-    return this.cdp.send("Input.insertText", { text }, this.sid);
-  }
-
-  // editorText is the text of the last CodeMirror editor on the page.
-  editorText() {
-    return this.eval(`[...document.querySelectorAll(".cm-content")].at(-1)?.innerText ?? ""`);
-  }
-
-  // clearEditor selects everything in the focused editor and deletes it.
-  async clearEditor() {
-    const keys = [
-      { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, commands: ["selectAll"] },
-      { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, commands: ["deleteBackward"] },
-    ];
-    for (const k of keys) {
-      await this.cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...k }, this.sid);
-      await this.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode }, this.sid);
-    }
+    return super.click(at);
   }
 
   async run(url) {
@@ -711,28 +476,14 @@ async function bestEffort(what, fn) {
   }
 }
 
-function withTimeout(promise, ms) {
-  return Promise.race([promise, sleep(ms).then(() => "timeout")]);
-}
-
-// stopServe ends metis serve. On unix it sends SIGTERM and expects exit code
-// 0; Windows has no SIGTERM, so the whole process tree (metis and duckdb) is
-// killed; TestWindowsShutdown in cmd/metis checks the clean shutdown there.
-async function stopServe(serve, failures) {
-  if (process.platform === "win32") {
-    try {
-      execFileSync("taskkill", ["/T", "/F", "/PID", String(serve.p.pid)], { stdio: "ignore" });
-    } catch {
-      // already gone
-    }
-    await withTimeout(serve.exited, 15_000);
+// checkStop ends metis serve. On unix it expects exit code 0 after SIGTERM;
+// on Windows the whole process tree is killed and TestWindowsShutdown in
+// cmd/metis checks the clean shutdown instead.
+async function checkStop(serve, failures) {
+  const r = await stopServe(serve);
+  if (r === "taskkill") {
     log("windows: serve killed with taskkill; clean shutdown is checked by TestWindowsShutdown");
-    return;
-  }
-  serve.p.kill("SIGTERM");
-  const r = await withTimeout(serve.exited, 15_000);
-  if (r === "timeout") {
-    serve.p.kill("SIGKILL");
+  } else if (r === "timeout") {
     failures.push("metis serve did not stop within 15 s of SIGTERM");
   } else if (r.code !== 0 || r.signal) {
     failures.push(`metis serve exited with code ${r.code} signal ${r.signal} after SIGTERM, want 0`);
@@ -751,10 +502,13 @@ async function check(opts, env, rec, proxyHits, failures) {
   }
   env.proxy = await denyAllProxy(proxyHits);
   env.serve = startServe(env.bin, env.ws);
-  const url = await env.serve.url;
+  const url = await env.serve.waitURL(120_000);
   log(`serve ${url}`);
 
-  env.browser = startChrome(env.chrome, env.profile, env.proxy.address().port);
+  env.browser = startChrome(env.chrome, env.profile, [
+    `--proxy-server=http://127.0.0.1:${env.proxy.address().port}`,
+    ...QUIET_CHROME,
+  ]);
   env.cdp = await CDP.connect(await devtoolsURL(env.profile, env.browser.exited));
   const pages = await attachAll(env.cdp, rec);
   const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank"), rec);
@@ -791,7 +545,7 @@ async function main() {
   try {
     opts = parseArgs(process.argv.slice(2));
     if (typeof WebSocket === "undefined") throw new SetupError("needs Node 22 or newer (global WebSocket)");
-    env.bin = findDist(opts.dist);
+    env.bin = findDist(opts.dist).bin;
     env.chrome = findChrome(opts.chrome);
     env.tmp = mkdtempSync(join(tmpdir(), "metis-offline-"));
     env.ws = join(env.tmp, "ws");
@@ -802,11 +556,9 @@ async function main() {
     setupError = e;
   } finally {
     // Cleanup always runs, whatever check got to.
-    if (env.cdp) await env.cdp.send("Browser.close").catch(() => {});
-    env.cdp?.close();
-    if (env.browser && (await withTimeout(env.browser.exited, 10_000)) === "timeout") env.browser.p.kill("SIGKILL");
+    await stopChrome(env.cdp, env.browser);
     if (env.serve) {
-      await stopServe(env.serve, failures);
+      await checkStop(env.serve, failures);
       if (failures.length || setupError) console.log(`--- metis serve output\n${env.serve.output()}---`);
       if (env.diag && existsSync(env.diag)) await bestEffort("serve.log", () => writeFileSync(join(env.diag, "serve.log"), env.serve.output()));
     }
