@@ -94,7 +94,10 @@ runs a query over a 10M-row mssql table. Open: linux and windows runs.
   clean shutdown.
 - osx_amd64 is not shipped: no upstream mssql build, and SQL Server is the
   core use case (#18, decided 2026-10-17).
-- Smoke test on a clean VM per OS with the network disabled (#19).
+- Done (#19): smoke test of each zip with the network disabled. CI
+  unzips it with an empty home and the network cut (`smoke` job); before
+  a release the same is done by hand on clean VMs
+  ([release-checklist.md](release-checklist.md)).
 - Done (#20): document macOS quarantine (`xattr -d com.apple.quarantine`)
   and Windows SmartScreen. Code signing is a separate, later decision.
 
@@ -107,12 +110,17 @@ release with the zips and `SHA256SUMS`). Each job builds natively and checks:
 | `scripts/build.sh` | yes | yes | yes | yes (Git Bash) |
 | `metis doctor`, all six extensions and the UI | yes | yes | yes | yes |
 | `metis run` on examples/shop | yes | yes | yes | yes, CRLF scripts |
-| doctor and run with no network (`unshare --net`) | yes | yes | no | no |
+| `smoke` job: the zip, empty home, no network: doctor, run, serve | yes (`unshare --net`) | yes (`unshare --net`) | yes (`sandbox-exec`) | yes (firewall rule for metis.exe and duckdb.exe) |
 | `go test ./...` with `METIS_HOME` | yes | yes | yes | yes, without the unix-only serve e2e test |
 | offline UI check | yes | yes (Playwright Chromium) | yes | yes, serve killed, shutdown not checked |
 | zip, exec bits checked | yes | yes | yes | n/a |
 
-Open: clean shutdown of serve and run on Windows (#37), clean VMs (#19).
+The `smoke` job proves the cut first: the bundled DuckDB must fail to
+connect when it tries to install an extension, and on Linux and macOS curl
+must fail to resolve or connect too. Clean VMs are a manual step before
+each release ([release-checklist.md](release-checklist.md)).
+
+Open: clean shutdown of serve and run on Windows (#37).
 
 ## Backlog, not scheduled
 
