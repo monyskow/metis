@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { SetupError, sleep, start, withTimeout } from "./proc.mjs";
+import { SetupError, killTree, sleep, start, withTimeout } from "./proc.mjs";
 
 export function findChrome(chrome) {
   if (chrome) {
@@ -57,26 +57,52 @@ export function startChrome(chrome, profile, extra = []) {
   return start(chrome, args, { stdio: "ignore" });
 }
 
+// Read errors that mean Chrome is still writing DevToolsActivePort: on
+// Windows the file is locked (EBUSY, EPERM) while Chrome replaces it.
+const NOT_READY = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES"]);
+
 // devtoolsURL waits for Chrome to write its DevTools endpoint into the
-// profile. It gives up as soon as Chrome exits.
+// profile. A missing, locked or half written file counts as not written
+// yet. It gives up as soon as Chrome exits.
 export async function devtoolsURL(profile, exited) {
   const file = join(profile, "DevToolsActivePort");
   let gone = null;
+  let lastError = null;
   exited.then((r) => (gone = r));
   for (const deadline = Date.now() + 30_000; Date.now() < deadline && !gone; await sleep(100)) {
-    if (!existsSync(file)) continue;
-    const [port, path] = readFileSync(file, "utf8").split("\n");
-    if (port && path) return `ws://127.0.0.1:${port}${path}`;
+    let text;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch (e) {
+      if (!NOT_READY.has(e.code)) throw e;
+      lastError = e.code;
+      continue;
+    }
+    const [port, path] = text.split("\n").map((l) => l.trim());
+    if (/^\d+$/.test(port) && path?.startsWith("/")) return `ws://127.0.0.1:${port}${path}`;
   }
-  const why = gone?.error ? gone.error.message : gone ? `exited with code ${gone.code}` : "no DevToolsActivePort";
+  const last = lastError && lastError !== "ENOENT" ? ` (last read error: ${lastError})` : "";
+  const why = gone?.error ? gone.error.message : gone ? `exited with code ${gone.code}` : `no DevToolsActivePort${last}`;
   throw new SetupError(`Chrome did not start: ${why}`);
 }
 
-// stopChrome asks Chrome to close over cdp (when connected), closes the
-// connection and kills Chrome if it is still running 10 s later. Either
-// argument may be missing.
+// stopChrome asks Chrome to close over cdp (when connected) and closes the
+// connection. On Windows it then ends the whole process tree right away:
+// killing only chrome.exe, or letting it exit on its own, can leave
+// renderer, GPU and utility processes running that keep the profile files
+// locked. Elsewhere Chrome gets 10 s to exit before SIGKILL. Either way it
+// waits for the exit, so the profile is free to remove, and warns when
+// Chrome is still running. Either argument may be missing.
 export async function stopChrome(cdp, browser) {
   if (cdp) await cdp.send("Browser.close").catch(() => {});
   cdp?.close();
-  if (browser && (await withTimeout(browser.exited, 10_000)) === "timeout") browser.p.kill("SIGKILL");
+  if (!browser) return;
+  if (process.platform === "win32") killTree(browser.p);
+  else {
+    if ((await withTimeout(browser.exited, 10_000)) !== "timeout") return;
+    browser.p.kill("SIGKILL");
+  }
+  if ((await withTimeout(browser.exited, 10_000)) === "timeout") {
+    console.error(`warning: Chrome (pid ${browser.p.pid}) did not exit after it was killed`);
+  }
 }

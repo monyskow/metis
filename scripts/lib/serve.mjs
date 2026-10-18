@@ -1,11 +1,10 @@
 // Find a metis distribution and run `metis serve` from it.
 
-import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { arch } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SetupError, start, withTimeout } from "./proc.mjs";
+import { SetupError, killTree, start, withTimeout } from "./proc.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -89,11 +88,7 @@ export function startServe(bin, ws) {
 // did not stop within 15 s and got SIGKILL.
 export async function stopServe(serve) {
   if (process.platform === "win32") {
-    try {
-      execFileSync("taskkill", ["/T", "/F", "/PID", String(serve.p.pid)], { stdio: "ignore" });
-    } catch {
-      // already gone
-    }
+    killTree(serve.p);
     if ((await withTimeout(serve.exited, 15_000)) === "timeout") serve.p.kill("SIGKILL");
     return "taskkill";
   }
