@@ -49,8 +49,8 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CDP, Page, newPage, norm } from "./lib/cdp.mjs";
-import { devtoolsURL, findChrome, removeTemp, startChrome, stopChrome } from "./lib/chrome.mjs";
-import { SetupError, sleep } from "./lib/proc.mjs";
+import { devtoolsURL, findChrome, startChrome, stopChrome } from "./lib/chrome.mjs";
+import { SetupError, removeTemp, sleep } from "./lib/proc.mjs";
 import { findDist, startServe, stopServe } from "./lib/serve.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -584,7 +584,7 @@ async function main() {
     if (opts.keep) log(`kept ${env.tmp}`);
     else {
       const err = removeTemp(env.tmp);
-      if (err) log(`warning: could not remove ${env.tmp}: ${err.message}`);
+      if (err) log(`warning: could not remove temp folder ${env.tmp} (${err.code}): ${err.message}`);
     }
   }
   if (failures.length) {
