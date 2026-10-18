@@ -57,21 +57,20 @@
 // its plan cache is cold: run `DBCC FREEPROCCACHE` first for the cold case.
 // Results of issue #11 are in docs/architecture.md, "Catalog load time".
 
-import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { arch, cpus, release, tmpdir, totalmem } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpus, release, tmpdir, totalmem } from "node:os";
+import { join } from "node:path";
+import { CDP, Page, newPage } from "./lib/cdp.mjs";
+import { devtoolsURL, findChrome, startChrome } from "./lib/chrome.mjs";
+import { SetupError, sleep } from "./lib/proc.mjs";
+import { findDist, hostPlatform, startServe } from "./lib/serve.mjs";
 
-const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // The query of run n shows the marker metis-bench-<n>, which is not in
 // its text, so a hit is a result cell and never the editor.
 const marker = (n) => `metis-bench-${n}`;
 const querySQL = (n) => `SELECT 'metis-bench-' || (${n} + 0) AS answer`;
 const SCHEMAS = ["dbo", "sales", "hr", "ops", "fin"];
-
-class SetupError extends Error {}
 
 let t0 = Date.now();
 const since = (t) => (t == null ? null : (t - t0) / 1000);
@@ -165,66 +164,6 @@ function localSQL(kind, n) {
   return `${out.join("\n")}\n`;
 }
 
-function hostPlatform() {
-  const os = { darwin: "osx", linux: "linux", win32: "windows" }[process.platform];
-  const a = { arm64: "arm64", x64: "amd64" }[arch()];
-  return `${os}_${a}`;
-}
-
-function findDist(dist) {
-  if (!dist) {
-    const root = join(repo, "dist");
-    const suffix = `-${hostPlatform()}`;
-    const dirs = existsSync(root)
-      ? readdirSync(root)
-          .filter((d) => d.startsWith("metis-") && d.endsWith(suffix))
-          .map((d) => join(root, d))
-      : [];
-    dirs.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-    dist = dirs[0];
-    if (!dist) throw new SetupError(`no dist/metis-*${suffix}: run scripts/build.sh or pass -dist / METIS_HOME`);
-  }
-  const exe = process.platform === "win32" ? ".exe" : "";
-  const bin = join(dist, `metis${exe}`);
-  if (!existsSync(bin)) throw new SetupError(`no metis binary in ${dist}`);
-  return { dist: resolve(dist), bin, duckdb: join(dist, "bin", `duckdb${exe}`) };
-}
-
-function findChrome(chrome) {
-  if (chrome) {
-    if (!existsSync(chrome)) throw new SetupError(`no Chrome at ${chrome}`);
-    return chrome;
-  }
-  const paths = {
-    darwin: [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    ],
-    win32: [
-      `${process.env.PROGRAMFILES}\\Google\\Chrome\\Application\\chrome.exe`,
-      `${process.env.LOCALAPPDATA}\\Google\\Chrome\\Application\\chrome.exe`,
-    ],
-  }[process.platform];
-  for (const p of paths || []) if (existsSync(p)) return p;
-  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
-    try {
-      return execFileSync("which", [name], { encoding: "utf8" }).trim();
-    } catch {
-      // try the next one
-    }
-  }
-  throw new SetupError("no Chrome found: pass -chrome or set CHROME");
-}
-
-function start(cmd, args, opts) {
-  const p = spawn(cmd, args, opts);
-  const exited = new Promise((r) => {
-    p.on("error", (error) => r({ code: null, error }));
-    p.on("exit", (code, signal) => r({ code, signal }));
-  });
-  return { p, exited };
-}
-
 // generate builds bench.duckdb or bench.sqlite in the workspace with the
 // distribution's own DuckDB and returns the sources.sql that attaches it.
 function generate(env, { kind, n }) {
@@ -244,105 +183,6 @@ function generate(env, { kind, n }) {
   });
   rmSync(gen);
   return attach([...type, "READ_ONLY"]);
-}
-
-// startServe runs metis serve. stdout and stderr are kept apart, so a
-// chunk of one never splits the "ui http://..." line of the other.
-function startServe(bin, ws) {
-  const { p, exited } = start(bin, ["serve", "-w", ws, "-no-open"], { stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "";
-  let stderr = "";
-  const s = { p, exited, output: () => `${stdout}${stderr ? `--- stderr\n${stderr}` : ""}`, url: null, readyAt: null };
-  p.stdout.on("data", (b) => {
-    stdout += b;
-    const m = !s.url && stdout.match(/^ui\s+(http:\/\/127\.0\.0\.1:\d+\/)$/m);
-    if (m) {
-      s.url = m[1];
-      s.readyAt = Date.now();
-    }
-  });
-  p.stderr.on("data", (b) => (stderr += b));
-  return s;
-}
-
-function startChrome(chrome, profile) {
-  const args = [
-    "--headless=new",
-    `--user-data-dir=${profile}`,
-    "--remote-debugging-port=0",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-default-apps",
-    "--disable-sync",
-    "--disable-extensions",
-    "--password-store=basic",
-    "--use-mock-keychain",
-    "--window-size=1500,950",
-    "about:blank",
-  ];
-  if (process.platform === "linux" && process.env.CI) args.unshift("--no-sandbox");
-  return start(chrome, args, { stdio: "ignore" });
-}
-
-async function devtoolsURL(profile, exited) {
-  const file = join(profile, "DevToolsActivePort");
-  let gone = null;
-  exited.then((r) => (gone = r));
-  for (const deadline = Date.now() + 30_000; Date.now() < deadline && !gone; await sleep(100)) {
-    if (!existsSync(file)) continue;
-    const [port, path] = readFileSync(file, "utf8").split("\n");
-    if (port && path) return `ws://127.0.0.1:${port}${path}`;
-  }
-  const why = gone?.error ? gone.error.message : gone ? `exited with code ${gone.code}` : "no DevToolsActivePort";
-  throw new SetupError(`Chrome did not start: ${why}`);
-}
-
-// CDP is a minimal DevTools Protocol client with flattened sessions.
-class CDP {
-  constructor(ws) {
-    this.ws = ws;
-    this.id = 0;
-    this.pending = new Map();
-    this.handlers = [];
-    ws.onmessage = (m) => {
-      const d = JSON.parse(m.data);
-      if (d.id !== undefined) {
-        const p = this.pending.get(d.id);
-        if (!p) return;
-        this.pending.delete(d.id);
-        if (d.error) p.reject(new Error(`${p.method}: ${d.error.message}`));
-        else p.resolve(d.result);
-        return;
-      }
-      for (const h of this.handlers) h(d.method, d.params, d.sessionId);
-    };
-  }
-
-  static async connect(url) {
-    const ws = new WebSocket(url);
-    await new Promise((ok, fail) => {
-      ws.onopen = ok;
-      ws.onerror = () => fail(new SetupError(`cannot connect to ${url}`));
-    });
-    return new CDP(ws);
-  }
-
-  on(h) {
-    this.handlers.push(h);
-  }
-
-  send(method, params = {}, sessionId, timeout = 30_000) {
-    const id = ++this.id;
-    this.ws.send(JSON.stringify({ id, method, params, sessionId }));
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      setTimeout(() => {
-        if (this.pending.delete(id)) reject(new Error(`${method}: no answer in ${timeout} ms`));
-      }, timeout);
-    });
-  }
 }
 
 function kindOf(sql) {
@@ -477,57 +317,11 @@ class ApiLog {
   }
 }
 
-class UI {
-  constructor(cdp, sid) {
-    this.cdp = cdp;
-    this.sid = sid;
-  }
-
-  async eval(expr, timeout = 30_000) {
-    const r = await this.cdp.send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, this.sid, timeout);
-    return r?.result?.value;
-  }
-
-  center(pred, sel = "button, a, [role=button], .cm-content, input") {
-    return this.eval(`(() => {
-      const el = [...document.querySelectorAll(${JSON.stringify(sel)})].findLast((e) => ${pred});
-      if (!el) return null;
-      el.scrollIntoView({ block: "center" });
-      const b = el.getBoundingClientRect();
-      return [b.x + b.width / 2, b.y + b.height / 2];
-    })()`);
-  }
-
-  async waitFor(what, pred, timeout, every = 100) {
-    for (const deadline = Date.now() + timeout; Date.now() < deadline; await sleep(every)) {
-      const r = await this.center(pred);
-      if (r) return r;
-    }
-    throw new Error(`UI: no ${what} after ${timeout / 1000} s`);
-  }
-
-  async click(at) {
-    for (const type of ["mousePressed", "mouseReleased"]) {
-      await this.cdp.send("Input.dispatchMouseEvent", { type, x: at[0], y: at[1], button: "left", clickCount: 1 }, this.sid);
-    }
-  }
-
-  type(text) {
-    return this.cdp.send("Input.insertText", { text }, this.sid);
-  }
-
-  editorText() {
-    return this.eval(`[...document.querySelectorAll(".cm-content")].at(-1)?.innerText ?? ""`);
-  }
-
-  async clearEditor() {
-    for (const k of [
-      { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, commands: ["selectAll"] },
-      { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, commands: ["deleteBackward"] },
-    ]) {
-      await this.cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...k }, this.sid);
-      await this.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: k.key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode }, this.sid);
-    }
+// UI drives Duck-UI through one page session. It polls for elements every
+// 100 ms, so the times it notes are close to when the UI shows them.
+class UI extends Page {
+  waitFor(what, pred, timeout, every = 100) {
+    return super.waitFor(what, pred, timeout, every);
   }
 
   // shows reports whether a leaf element shows text.
@@ -641,20 +435,13 @@ async function measure(opts, env) {
     }
   });
   await cdp.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
-  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
-  for (const deadline = Date.now() + 10_000; !pages.has(targetId); await sleep(50)) {
-    if (Date.now() > deadline) throw new SetupError("new tab did not attach");
-  }
-  const ui = new UI(cdp, pages.get(targetId));
+  const ui = new UI(cdp, await newPage(cdp, pages, "about:blank"));
   env.ui = ui;
 
   t0 = Date.now();
   const res = { serveStart: 0 };
   env.serve = startServe(env.bin, env.ws);
-  for (const deadline = Date.now() + 600_000; !env.serve.url; await sleep(20)) {
-    const gone = await Promise.race([env.serve.exited, sleep(0).then(() => null)]);
-    if (gone || Date.now() > deadline) throw new SetupError(`metis serve did not print its URL\n${env.serve.output()}`);
-  }
+  await env.serve.waitURL(600_000);
   res.engine = since(env.serve.readyAt);
   log(`engine ready, ${env.serve.url}`);
 
@@ -810,7 +597,7 @@ async function main() {
     }
   } finally {
     if (env.cdp) await env.cdp.send("Browser.close").catch(() => {});
-    env.cdp?.ws.close();
+    env.cdp?.close();
     if (env.browser) await Promise.race([env.browser.exited, sleep(10_000).then(() => env.browser.p.kill("SIGKILL"))]);
     if (env.serve) {
       if (process.platform === "win32") {
