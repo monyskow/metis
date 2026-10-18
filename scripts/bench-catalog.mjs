@@ -61,10 +61,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
-import { CDP, Page, newPage } from "./lib/cdp.mjs";
-import { devtoolsURL, findChrome, startChrome } from "./lib/chrome.mjs";
+import { CDP, Page, newPage, norm } from "./lib/cdp.mjs";
+import { devtoolsURL, findChrome, startChrome, stopChrome } from "./lib/chrome.mjs";
 import { SetupError, sleep } from "./lib/proc.mjs";
-import { findDist, hostPlatform, startServe } from "./lib/serve.mjs";
+import { findDist, hostPlatform, startServe, stopServe } from "./lib/serve.mjs";
 
 // The query of run n shows the marker metis-bench-<n>, which is not in
 // its text, so a hit is a result cell and never the editor.
@@ -317,13 +317,9 @@ class ApiLog {
   }
 }
 
-// UI drives Duck-UI through one page session. It polls for elements every
-// 100 ms, so the times it notes are close to when the UI shows them.
+// UI drives Duck-UI through one page session. It is made with every: 100,
+// so the times it notes are close to when the UI shows them.
 class UI extends Page {
-  waitFor(what, pred, timeout, every = 100) {
-    return super.waitFor(what, pred, timeout, every);
-  }
-
   // shows reports whether a leaf element shows text.
   shows(text) {
     return this.eval(`[...document.querySelectorAll("body *")].some((e) => e.childElementCount === 0 && e.textContent.trim() === ${JSON.stringify(text)})`);
@@ -332,7 +328,6 @@ class UI extends Page {
   // run types sql into the editor and clicks Run. Duck-UI runs the
   // statement at the cursor, so sql is one statement.
   async run(sql) {
-    const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim();
     for (let attempt = 1; ; attempt++) {
       if (attempt > 5) throw new Error("UI: the SQL editor takes no input");
       await this.click(await this.waitFor("SQL editor", `e.classList.contains("cm-content")`, 60_000));
@@ -435,7 +430,7 @@ async function measure(opts, env) {
     }
   });
   await cdp.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
-  const ui = new UI(cdp, await newPage(cdp, pages, "about:blank"));
+  const ui = new UI(cdp, await newPage(cdp, pages, "about:blank"), { every: 100 });
   env.ui = ui;
 
   t0 = Date.now();
@@ -596,19 +591,8 @@ async function main() {
       writeFileSync(join(env.tmp, "page.txt"), `${page ?? "(the page could not be read)"}\n`);
     }
   } finally {
-    if (env.cdp) await env.cdp.send("Browser.close").catch(() => {});
-    env.cdp?.close();
-    if (env.browser) await Promise.race([env.browser.exited, sleep(10_000).then(() => env.browser.p.kill("SIGKILL"))]);
-    if (env.serve) {
-      if (process.platform === "win32") {
-        try {
-          execFileSync("taskkill", ["/T", "/F", "/PID", String(env.serve.p.pid)], { stdio: "ignore" });
-        } catch {
-          // already gone
-        }
-      } else env.serve.p.kill("SIGTERM");
-      await Promise.race([env.serve.exited, sleep(15_000).then(() => env.serve.p.kill("SIGKILL"))]);
-    }
+    await stopChrome(env.cdp, env.browser);
+    if (env.serve) await stopServe(env.serve);
     if (env.tmp) {
       if (opts?.keep) console.error(`bench-catalog: kept ${env.tmp}`);
       else rmSync(env.tmp, { recursive: true, force: true });

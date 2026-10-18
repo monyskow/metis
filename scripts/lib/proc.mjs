@@ -8,6 +8,14 @@ export class SetupError extends Error {}
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// withTimeout resolves with what promise resolves with, or "timeout" after
+// ms. The timer does not outlive the promise.
+export function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((r) => (timer = setTimeout(() => r("timeout"), ms)));
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 // start spawns a process; exited resolves with {code, signal, error}, also
 // when the spawn itself fails.
 export function start(cmd, args, opts) {

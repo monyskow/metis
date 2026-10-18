@@ -3,14 +3,27 @@
 
 import { SetupError, sleep } from "./proc.mjs";
 
+// norm folds white space, to compare editor text with what was typed.
+export const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim();
+
 // CDP is a minimal Chrome DevTools Protocol client over one browser
-// connection with flattened sessions.
+// connection with flattened sessions. When the connection closes, every
+// open and later send fails at once.
 export class CDP {
   constructor(ws) {
     this.ws = ws;
     this.id = 0;
     this.pending = new Map();
     this.handlers = [];
+    this.closed = null;
+    const lost = () => {
+      if (this.closed) return;
+      this.closed = new Error("Chrome connection closed");
+      for (const p of this.pending.values()) p.reject(new Error(`${p.method}: ${this.closed.message}`));
+      this.pending.clear();
+    };
+    ws.onclose = lost;
+    ws.onerror = lost;
     ws.onmessage = (m) => {
       const d = JSON.parse(m.data);
       if (d.id !== undefined) {
@@ -39,6 +52,7 @@ export class CDP {
   }
 
   send(method, params = {}, sessionId, timeout = 30_000) {
+    if (this.closed) return Promise.reject(new Error(`${method}: ${this.closed.message}`));
     const id = ++this.id;
     this.ws.send(JSON.stringify({ id, method, params, sessionId }));
     return new Promise((resolve, reject) => {
@@ -65,11 +79,15 @@ export async function newPage(cdp, pages, url) {
   throw new SetupError("new tab did not attach");
 }
 
-// Page drives Duck-UI through one page session.
+// Page drives Duck-UI through one page session. waitFor looks for an
+// element every `every` ms; with trace, center also tells what is at the
+// point it found.
 export class Page {
-  constructor(cdp, sid) {
+  constructor(cdp, sid, { every = 250, trace = false } = {}) {
     this.cdp = cdp;
     this.sid = sid;
+    this.every = every;
+    this.trace = trace;
   }
 
   // eval returns the value of expr in the page; undefined when it throws.
@@ -83,24 +101,26 @@ export class Page {
     return r?.result?.value;
   }
 
-  // center returns [x, y, what] for the middle of the last element matching
-  // pred, or null. what describes the element at that point, for a trace;
-  // it is read in the same evaluate, so the click follows right after.
+  // center returns [x, y] for the middle of the last element matching pred,
+  // or null. With trace it returns [x, y, what], what describing the element
+  // at that point; it is read in the same evaluate, so the click follows
+  // right after.
   center(pred, sel = "button, a, [role=button], .cm-content, input") {
+    const what = this.trace
+      ? `const at = document.elementFromPoint(x, y);
+      return [x, y, at ? at.tagName.toLowerCase() + " " + (at.textContent || "").trim().slice(0, 60) : "nothing"];`
+      : "return [x, y];";
     return this.eval(`(() => {
       const el = [...document.querySelectorAll(${JSON.stringify(sel)})].findLast((e) => ${pred});
       if (!el) return null;
       el.scrollIntoView({ block: "center" });
       const b = el.getBoundingClientRect();
       const x = b.x + b.width / 2, y = b.y + b.height / 2;
-      const at = document.elementFromPoint(x, y);
-      const what = at ? at.tagName.toLowerCase() + " " + (at.textContent || "").trim().slice(0, 60) : "nothing";
-      return [x, y, what];
+      ${what}
     })()`);
   }
 
-  // waitFor looks for an element matching pred every `every` ms.
-  async waitFor(what, pred, timeout, every = 250) {
+  async waitFor(what, pred, timeout, every = this.every) {
     for (const deadline = Date.now() + timeout; Date.now() < deadline; await sleep(every)) {
       const r = await this.center(pred);
       if (r) return r;

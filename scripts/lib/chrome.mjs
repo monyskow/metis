@@ -1,9 +1,9 @@
-// Find and start headless Chrome with a DevTools endpoint.
+// Find, start and stop headless Chrome with a DevTools endpoint.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { SetupError, sleep, start } from "./proc.mjs";
+import { SetupError, sleep, start, withTimeout } from "./proc.mjs";
 
 export function findChrome(chrome) {
   if (chrome) {
@@ -32,35 +32,24 @@ export function findChrome(chrome) {
   throw new SetupError("no Chrome found: pass -chrome or set CHROME");
 }
 
-// startChrome starts headless Chrome on the profile folder with its
-// background networking turned off. With proxyPort, every request that
-// leaves the machine goes to the proxy on 127.0.0.1:proxyPort (loopback
-// bypasses a proxy by default).
-export function startChrome(chrome, profile, { proxyPort } = {}) {
+// startChrome starts headless Chrome on the profile folder. extra are more
+// command line flags, added before the start page.
+export function startChrome(chrome, profile, extra = []) {
   const args = [
     "--headless=new",
     `--user-data-dir=${profile}`,
     "--remote-debugging-port=0",
-    ...(proxyPort ? [`--proxy-server=http://127.0.0.1:${proxyPort}`] : []),
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-networking",
     "--disable-component-update",
     "--disable-default-apps",
-    "--disable-domain-reliability",
     "--disable-sync",
-    "--disable-client-side-phishing-detection",
-    "--disable-component-extensions-with-background-pages",
     "--disable-extensions",
-    "--disable-field-trial-config",
-    "--disable-search-engine-choice-screen",
-    "--metrics-recording-only",
-    "--no-pings",
-    "--no-service-autorun",
     "--password-store=basic",
     "--use-mock-keychain",
-    "--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,PrivacySandboxSettings4,NetworkTimeServiceQuerying",
     "--window-size=1500,950",
+    ...extra,
     "about:blank",
   ];
   // GitHub's Ubuntu runners block the user namespaces Chrome's sandbox needs.
@@ -81,4 +70,13 @@ export async function devtoolsURL(profile, exited) {
   }
   const why = gone?.error ? gone.error.message : gone ? `exited with code ${gone.code}` : "no DevToolsActivePort";
   throw new SetupError(`Chrome did not start: ${why}`);
+}
+
+// stopChrome asks Chrome to close over cdp (when connected), closes the
+// connection and kills Chrome if it is still running 10 s later. Either
+// argument may be missing.
+export async function stopChrome(cdp, browser) {
+  if (cdp) await cdp.send("Browser.close").catch(() => {});
+  cdp?.close();
+  if (browser && (await withTimeout(browser.exited, 10_000)) === "timeout") browser.p.kill("SIGKILL");
 }

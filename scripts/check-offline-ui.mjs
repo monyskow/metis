@@ -48,10 +48,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CDP, Page, newPage } from "./lib/cdp.mjs";
-import { devtoolsURL, findChrome, startChrome } from "./lib/chrome.mjs";
+import { CDP, Page, newPage, norm } from "./lib/cdp.mjs";
+import { devtoolsURL, findChrome, startChrome, stopChrome } from "./lib/chrome.mjs";
 import { SetupError, sleep } from "./lib/proc.mjs";
-import { findDist, startServe } from "./lib/serve.mjs";
+import { findDist, startServe, stopServe } from "./lib/serve.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const EXTENSION_HOST = "extensions.duckdb.org";
@@ -60,8 +60,21 @@ const EXTENSION_PATH = /\/(excel|ducklake|autocomplete)\.duckdb_extension/;
 const EVAL_PROBE_SOURCE = /\/assets\/store-[\w-]+\.js$/;
 const EVAL_PROBE_TEXT =
   /^(Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script|Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script)/;
+// Chrome flags on top of startChrome's, so Chrome itself makes as little
+// background traffic as it can. The deny-all proxy is added in check.
+const QUIET_CHROME = [
+  "--disable-domain-reliability",
+  "--disable-client-side-phishing-detection",
+  "--disable-component-extensions-with-background-pages",
+  "--disable-field-trial-config",
+  "--disable-search-engine-choice-screen",
+  "--metrics-recording-only",
+  "--no-pings",
+  "--no-service-autorun",
+  "--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,PrivacySandboxSettings4,NetworkTimeServiceQuerying",
+];
 // Hosts Chrome itself talked to on about:blank with every background
-// networking flag of startChrome in scripts/lib/chrome.mjs (time, update, sign-in, autofill, Android checkin),
+// networking flag (time, update, sign-in, autofill, Android checkin),
 // seen on osx_arm64 and ubuntu-latest. The proxy refuses them and the check
 // only counts them. Exact names: anything else, fonts.googleapis.com and
 // fonts.gstatic.com included, fails.
@@ -77,7 +90,6 @@ const CHROME_BACKGROUND = new Set([
 const MARKER = "metis-offline-42";
 const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
 
-const norm = (s) => (s ?? "").replace(/\s+/g, " ").trim();
 // trace is a timeline of the run (our steps, clicks, console messages,
 // exceptions, failed requests) for the diagnostics written when the UI flow
 // fails. It keeps the last TRACE_MAX entries, each cut to TRACE_LEN chars.
@@ -334,7 +346,7 @@ async function attachAll(cdp, rec) {
 // trace.
 class UI extends Page {
   constructor(cdp, sid, rec) {
-    super(cdp, sid);
+    super(cdp, sid, { trace: true });
     this.rec = rec;
   }
 
@@ -464,28 +476,14 @@ async function bestEffort(what, fn) {
   }
 }
 
-function withTimeout(promise, ms) {
-  return Promise.race([promise, sleep(ms).then(() => "timeout")]);
-}
-
-// stopServe ends metis serve. On unix it sends SIGTERM and expects exit code
-// 0; Windows has no SIGTERM, so the whole process tree (metis and duckdb) is
-// killed; TestWindowsShutdown in cmd/metis checks the clean shutdown there.
-async function stopServe(serve, failures) {
-  if (process.platform === "win32") {
-    try {
-      execFileSync("taskkill", ["/T", "/F", "/PID", String(serve.p.pid)], { stdio: "ignore" });
-    } catch {
-      // already gone
-    }
-    await withTimeout(serve.exited, 15_000);
+// checkStop ends metis serve. On unix it expects exit code 0 after SIGTERM;
+// on Windows the whole process tree is killed and TestWindowsShutdown in
+// cmd/metis checks the clean shutdown instead.
+async function checkStop(serve, failures) {
+  const r = await stopServe(serve);
+  if (r === "taskkill") {
     log("windows: serve killed with taskkill; clean shutdown is checked by TestWindowsShutdown");
-    return;
-  }
-  serve.p.kill("SIGTERM");
-  const r = await withTimeout(serve.exited, 15_000);
-  if (r === "timeout") {
-    serve.p.kill("SIGKILL");
+  } else if (r === "timeout") {
     failures.push("metis serve did not stop within 15 s of SIGTERM");
   } else if (r.code !== 0 || r.signal) {
     failures.push(`metis serve exited with code ${r.code} signal ${r.signal} after SIGTERM, want 0`);
@@ -507,7 +505,10 @@ async function check(opts, env, rec, proxyHits, failures) {
   const url = await env.serve.waitURL(120_000);
   log(`serve ${url}`);
 
-  env.browser = startChrome(env.chrome, env.profile, { proxyPort: env.proxy.address().port });
+  env.browser = startChrome(env.chrome, env.profile, [
+    `--proxy-server=http://127.0.0.1:${env.proxy.address().port}`,
+    ...QUIET_CHROME,
+  ]);
   env.cdp = await CDP.connect(await devtoolsURL(env.profile, env.browser.exited));
   const pages = await attachAll(env.cdp, rec);
   const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank"), rec);
@@ -555,11 +556,9 @@ async function main() {
     setupError = e;
   } finally {
     // Cleanup always runs, whatever check got to.
-    if (env.cdp) await env.cdp.send("Browser.close").catch(() => {});
-    env.cdp?.close();
-    if (env.browser && (await withTimeout(env.browser.exited, 10_000)) === "timeout") env.browser.p.kill("SIGKILL");
+    await stopChrome(env.cdp, env.browser);
     if (env.serve) {
-      await stopServe(env.serve, failures);
+      await checkStop(env.serve, failures);
       if (failures.length || setupError) console.log(`--- metis serve output\n${env.serve.output()}---`);
       if (env.diag && existsSync(env.diag)) await bestEffort("serve.log", () => writeFileSync(join(env.diag, "serve.log"), env.serve.output()));
     }
