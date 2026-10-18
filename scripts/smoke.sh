@@ -11,9 +11,11 @@
 #
 # HOME (and USERPROFILE, APPDATA, LOCALAPPDATA on Windows) and the temp
 # folder point into WORKDIR, so no ~/.duckdb cache or other user state can
-# hide a file the distribution lacks.
+# hide a file the distribution lacks. Needs bash, curl and Node 18+ (for
+# scripts/smoke-serve.mjs), no Go and no build.
 set -euo pipefail
 
+here="$(cd "$(dirname "$0")" && pwd)"
 dist="$(cd "$1" && pwd)"
 example="$2"
 work="$3"
@@ -67,7 +69,9 @@ fi
 echo "== metis doctor"
 ws="$work/shop"
 cp -R "$example" "$ws"
-"$metis" doctor -w "$(native "$ws")"
+"$metis" doctor -w "$(native "$ws")" | tee "$work/doctor.txt"
+# The zip is named after the platform it holds.
+"$here/check-doctor.sh" "$work/doctor.txt" "${dist##*-}"
 
 echo "== metis run"
 (cd "$ws" && "$metis" run)
@@ -77,51 +81,10 @@ for f in data/raw/customers.parquet data/raw/orders.parquet \
 done
 
 echo "== metis serve"
-log="$work/serve.log"
-"$metis" serve -w "$(native "$ws")" -no-open >"$log" 2>&1 &
-pid=$!
-url=""
-for _ in $(seq 120); do # 60 s
-  url="$(tr -d '\r' <"$log" | sed -nE 's|^ui +(http://127\.0\.0\.1:[0-9]+/)$|\1|p')"
-  [ -n "$url" ] && break
-  kill -0 "$pid" 2>/dev/null || { cat "$log"; fail "metis serve exited before it printed its URL"; }
-  sleep 0.5
-done
-[ -n "$url" ] || { cat "$log"; fail "metis serve printed no URL within 60 s"; }
-echo "serve is at $url"
+# The same serve helpers as the offline UI check. It always stops serve and
+# prints its output.
+node "$here/smoke-serve.mjs" "$(native "$dist")" "$(native "$ws")"
 
-stopped=""
-stop() { # ends serve and waits for it; sets stopped to its exit code
-  if [ -n "$windows" ]; then
-    # No SIGTERM on Windows: kill the tree, metis and duckdb (see #37).
-    taskkill //T //F //PID "$(cat "/proc/$pid/winpid")" >/dev/null
-  else
-    kill -TERM "$pid"
-  fi
-  stopped=0
-  wait "$pid" || stopped=$?
-}
-
-page="$(curl -fsS --max-time 10 "$url")" || { stop; cat "$log"; fail "GET / failed"; }
-grep -qi '<html' <<<"$page" || { stop; fail "GET / is not the UI page"; }
-# A query through the HTTP API the UI uses, on the source sources.sql
-# attaches, so the engine and the workspace are both in the answer.
-key="$(tr -d '\r\n' <"$ws/tmp/ui.key")"
-answer="$(curl -fsS --max-time 30 -H "X-API-Key: $key" -H 'format: JSONCompact' \
-  --data-binary 'SELECT count(*) AS n FROM shop.orders' "${url}api/")" ||
-  { stop; cat "$log"; fail "query through the HTTP API failed"; }
-echo "query: $answer"
-grep -q '"data":\[\[[1-9][0-9]*\]\]' <<<"$answer" ||
-  { stop; fail "query answer is not a row count: $answer"; }
-
-stop
-cat "$log"
-if [ -z "$windows" ] && [ "$stopped" != 0 ]; then
-  fail "metis serve exited with $stopped after SIGTERM, want 0"
-fi
-if curl -s --max-time 5 -o /dev/null "$url"; then
-  fail "metis serve still answers after it was stopped"
-fi
 # Everything metis needs is in the distribution and the workspace.
 left="$(find "$work/home" -type f)"
 [ -z "$left" ] || fail "files written to the home folder: $left"

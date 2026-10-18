@@ -37,8 +37,9 @@ folder. A second job per platform unzips that zip with a fresh, empty
 home and the network cut off, and runs `metis doctor`, examples/shop and
 `metis serve` from it ([scripts/smoke.sh](scripts/smoke.sh)). Before a
 release, the same is done by hand on clean VMs:
-[docs/release-checklist.md](docs/release-checklist.md). There is no build for Intel Macs (osx_amd64) or Windows on Arm:
-the SQL Server extension has no upstream build for them. A tag `v*`
+[docs/release-checklist.md](docs/release-checklist.md). There is no
+build for Intel Macs (osx_amd64) or Windows on Arm: the SQL Server
+extension has no upstream build for them. A tag `v*`
 publishes the zips and `SHA256SUMS` as a draft
 [GitHub release](https://github.com/monyskow/metis/releases); pull
 requests keep them as workflow artifacts.

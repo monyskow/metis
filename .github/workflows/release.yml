@@ -93,12 +93,7 @@ jobs:
             done
           fi
           "$DIST/metis" doctor -w "$ws" | tee "$RUNNER_TEMP/doctor.txt"
-          for want in '^ui +Duck-UI v' '^platform +'"$PLATFORM"'$' \
-            ' mssql +ok$' ' httpserver +ok$' ' sqlite_scanner +ok$' \
-            ' postgres_scanner +ok$' ' mysql_scanner +ok$' ' excel +ok$'; do
-            grep -Eq -- "$want" <(tr -d '\r' <"$RUNNER_TEMP/doctor.txt") ||
-              { echo "::error::doctor output has no line matching '$want'"; exit 1; }
-          done
+          scripts/check-doctor.sh "$RUNNER_TEMP/doctor.txt" "$PLATFORM"
 
       - name: Run examples/shop
         run: |
@@ -190,14 +185,13 @@ jobs:
     env:
       PLATFORM: ${{ matrix.platform }}
     steps:
-      # The zip ships no examples; only the smoke script and examples/shop
-      # come from the repo.
+      # The zip ships no examples; only scripts/ and examples/shop come
+      # from the repo. Node is the runner's own, for scripts/smoke-serve.mjs.
       - uses: actions/checkout@v5
         with:
           sparse-checkout: |
-            scripts/smoke.sh
+            scripts
             examples/shop
-          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
           pattern: metis-*-${{ matrix.platform }}
@@ -217,7 +211,8 @@ jobs:
           echo "DIST=$dist" >>"$GITHUB_ENV"
 
       # A new, empty network namespace. lo is brought up so serve can listen
-      # on 127.0.0.1, and it must be the only link.
+      # on 127.0.0.1, and it must be the only link. sudo resets PATH, which
+      # has node in it, so it is passed on.
       - name: Smoke test without network (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -228,11 +223,13 @@ jobs:
             if [ "$links" != "lo " ]; then
               echo "::error::namespace has links other than lo: $links"; exit 1
             fi
-            exec sudo -u "$1" -- bash "$2" "$3" "$4" "$5"
-          ' sh "$(id -un)" scripts/smoke.sh "$DIST" examples/shop "$RUNNER_TEMP/smoke"
+            user="$1" path="$2"
+            shift 2
+            exec sudo -u "$user" -- env PATH="$path" bash "$@"
+          ' sh "$(id -un)" "$PATH" scripts/smoke.sh "$DIST" examples/shop "$RUNNER_TEMP/smoke"
 
       # sandbox-exec denies every outbound connection except to loopback,
-      # for the whole process tree (metis, duckdb, curl).
+      # for the whole process tree (metis, duckdb, curl, node).
       - name: Smoke test without network (macOS)
         if: runner.os == 'macOS'
         timeout-minutes: 10
@@ -245,10 +242,14 @@ jobs:
           ' bash scripts/smoke.sh "$DIST" examples/shop "$RUNNER_TEMP/smoke"
 
       # Cutting the runner off would cut the runner agent off GitHub too, so
-      # the firewall blocks outbound traffic of the unzipped metis.exe and
-      # duckdb.exe (the only programs metis starts with -no-open) by path.
-      # Loopback is not filtered. The profiles are switched on in case the
-      # image has them off; outbound stays allowed for everything else.
+      # the firewall blocks outbound traffic of every program in the zip
+      # (metis.exe and bin\duckdb.exe) by path; rules take one path each, no
+      # folder. Loopback is not filtered. The profiles are switched on in
+      # case the image has them off; outbound stays allowed for the rest.
+      # Unlike on Linux and macOS, a program metis started from outside the
+      # zip would not be blocked. smoke-serve.mjs checks that serve's only
+      # child is duckdb; doctor and run start nothing else either, but that
+      # is not checked (docs/release-checklist.md covers it on a real VM).
       - name: Block the network for metis (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -256,9 +257,12 @@ jobs:
           Get-NetFirewallProfile | Format-Table Name, Enabled, DefaultOutboundAction
           Set-NetFirewallProfile -All -Enabled True -DefaultOutboundAction Allow
           $dist = $env:DIST -replace '/', '\'
-          foreach ($exe in "$dist\metis.exe", "$dist\bin\duckdb.exe") {
-            New-NetFirewallRule -DisplayName "metis smoke $exe" -Direction Outbound `
-              -Action Block -Program $exe | Out-Null
+          $exes = Get-ChildItem -Recurse -File -Filter *.exe $dist
+          if ($exes.Count -lt 2) { throw "want metis.exe and duckdb.exe in $dist" }
+          foreach ($exe in $exes) {
+            New-NetFirewallRule -DisplayName "metis smoke $($exe.Name)" -Direction Outbound `
+              -Action Block -Program $exe.FullName | Out-Null
+            "blocked $($exe.FullName)"
           }
       - name: Smoke test without network (Windows)
         if: runner.os == 'Windows'
