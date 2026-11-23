@@ -4,11 +4,15 @@
 # The pinned Duck-UI bundle is extracted into internal/ui/dist and embedded.
 # Usage: scripts/build.sh [platform]   (default: the host, e.g. osx_arm64)
 # Needs network for the downloads; they are cached in build/cache.
+# DUCKDB_VERSION from the environment overrides the pin in versions.env,
+# e.g. DUCKDB_VERSION=v2.0.1 scripts/build.sh
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+DUCKDB_VERSION_ENV="${DUCKDB_VERSION:-}"
 # shellcheck source=versions.env
 source versions.env
+[ -n "$DUCKDB_VERSION_ENV" ] && DUCKDB_VERSION="$DUCKDB_VERSION_ENV"
 
 host_platform() {
   local os arch
@@ -37,11 +41,24 @@ esac
 OS="${PLATFORM%_*}"
 ARCH="${PLATFORM#*_}"
 case "$OS" in
-  osx) GOOS=darwin; CLI_ZIP=duckdb_cli-osx-universal.zip ;;
-  linux) GOOS=linux; CLI_ZIP=duckdb_cli-linux-$ARCH.zip ;;
-  windows) GOOS=windows; CLI_ZIP=duckdb_cli-windows-$ARCH.zip ;;
+  osx) GOOS=darwin; CLI_TARGET=osx-universal ;;
+  linux) GOOS=linux; CLI_TARGET=linux-$ARCH ;;
+  windows) GOOS=windows; CLI_TARGET=windows-$ARCH ;;
   *) echo "unknown platform $PLATFORM" >&2; exit 1 ;;
 esac
+# The CLI asset was renamed in DuckDB 2: duckdb_cli-<target>.zip up to 1.x,
+# duckdb-cli-<target>.tar.gz from 2.0. The .tar.gz is used on Windows too,
+# as v2.0.0 has no Windows .zip.
+DUCKDB_MAJOR="${DUCKDB_VERSION#v}"
+DUCKDB_MAJOR="${DUCKDB_MAJOR%%.*}"
+case "$DUCKDB_MAJOR" in
+  '' | *[!0-9]*) echo "cannot read the major version from DUCKDB_VERSION=$DUCKDB_VERSION" >&2; exit 1 ;;
+esac
+if [ "$DUCKDB_MAJOR" -le 1 ]; then
+  CLI_ARCHIVE=duckdb_cli-$CLI_TARGET.zip
+else
+  CLI_ARCHIVE=duckdb-cli-$CLI_TARGET.tar.gz
+fi
 EXE=""
 [ "$OS" = windows ] && EXE=.exe
 
@@ -139,7 +156,7 @@ done <<<"$mvp_out"
 rm -f -- "${mvp_assets[@]}"
 
 mkdir -p "$CACHE"
-fetch "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/$CLI_ZIP" "$CACHE/$CLI_ZIP"
+fetch "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/$CLI_ARCHIVE" "$CACHE/$CLI_ARCHIVE"
 for e in $CORE_EXTENSIONS; do
   fetch "https://extensions.duckdb.org/$DUCKDB_VERSION/$PLATFORM/$e.duckdb_extension.gz" "$CACHE/$e.duckdb_extension.gz"
 done
@@ -149,7 +166,14 @@ done
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM"
-unzip -q -o "$CACHE/$CLI_ZIP" -d "$OUT/bin"
+case "$CLI_ARCHIVE" in
+  *.zip) unzip -q -o "$CACHE/$CLI_ARCHIVE" -d "$OUT/bin" ;;
+  *.tar.gz) tar -xzf "$CACHE/$CLI_ARCHIVE" -C "$OUT/bin" ;;
+esac
+if [ ! -f "$OUT/bin/duckdb$EXE" ]; then
+  echo "no duckdb$EXE at the top level of $CACHE/$CLI_ARCHIVE" >&2
+  exit 1
+fi
 chmod +x "$OUT/bin/duckdb$EXE"
 for e in $CORE_EXTENSIONS $COMMUNITY_EXTENSIONS; do
   gunzip -c "$CACHE/$e.duckdb_extension.gz" > "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM/$e.duckdb_extension"

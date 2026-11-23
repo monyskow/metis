@@ -10,7 +10,7 @@ work.
 
 ## Build
 
-Needs Go, bash, curl and unzip (on Windows: Git Bash). Downloads are cached in `build/cache`.
+Needs Go, bash, curl, tar and unzip (on Windows: Git Bash). Downloads are cached in `build/cache`.
 
 ```sh
 scripts/build.sh            # host platform
@@ -25,7 +25,9 @@ bin/duckdb
 extensions/<duckdb version>/<platform>/*.duckdb_extension
 ```
 
-Pinned versions live in [versions.env](versions.env).
+Pinned versions live in [versions.env](versions.env). To try another DuckDB
+release without changing the pin, set `DUCKDB_VERSION`, e.g.
+`DUCKDB_VERSION=v2.0.1 scripts/build.sh`. The extensions follow the same version.
 
 ## Releases
 
