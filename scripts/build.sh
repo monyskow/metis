@@ -5,14 +5,24 @@
 # Usage: scripts/build.sh [platform]   (default: the host, e.g. osx_arm64)
 # Needs network for the downloads; they are cached in build/cache.
 # DUCKDB_VERSION from the environment overrides the pin in versions.env,
-# e.g. DUCKDB_VERSION=v2.0.1 scripts/build.sh
+# e.g. DUCKDB_VERSION=v2.0.1 scripts/build.sh. Such a build goes to
+# dist/metis-<version>-<platform>-duckdb<duckdb version>, so it does not
+# replace the pinned build and the dist/metis-*-<platform> globs skip it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 DUCKDB_VERSION_ENV="${DUCKDB_VERSION:-}"
 # shellcheck source=versions.env
 source versions.env
-[ -n "$DUCKDB_VERSION_ENV" ] && DUCKDB_VERSION="$DUCKDB_VERSION_ENV"
+DUCKDB_PIN="$DUCKDB_VERSION"
+if [ -n "$DUCKDB_VERSION_ENV" ] && [ "$DUCKDB_VERSION_ENV" != "$DUCKDB_PIN" ]; then
+  DUCKDB_VERSION="$DUCKDB_VERSION_ENV"
+  echo "DUCKDB_VERSION override: $DUCKDB_VERSION (pin is $DUCKDB_PIN)"
+fi
+if [[ ! "$DUCKDB_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "DUCKDB_VERSION must look like v<major>.<minor>.<patch>, e.g. v2.0.1, got '$DUCKDB_VERSION'" >&2
+  exit 1
+fi
 
 host_platform() {
   local os arch
@@ -51,9 +61,6 @@ esac
 # as v2.0.0 has no Windows .zip.
 DUCKDB_MAJOR="${DUCKDB_VERSION#v}"
 DUCKDB_MAJOR="${DUCKDB_MAJOR%%.*}"
-case "$DUCKDB_MAJOR" in
-  '' | *[!0-9]*) echo "cannot read the major version from DUCKDB_VERSION=$DUCKDB_VERSION" >&2; exit 1 ;;
-esac
 if [ "$DUCKDB_MAJOR" -le 1 ]; then
   CLI_ARCHIVE=duckdb_cli-$CLI_TARGET.zip
 else
@@ -65,6 +72,7 @@ EXE=""
 VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
 CACHE="build/cache/$DUCKDB_VERSION/$PLATFORM"
 OUT="dist/metis-$VERSION-$PLATFORM"
+[ "$DUCKDB_VERSION" = "$DUCKDB_PIN" ] || OUT="$OUT-duckdb$DUCKDB_VERSION"
 
 sha256() { # file
   if command -v sha256sum >/dev/null 2>&1; then
@@ -168,7 +176,8 @@ rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM"
 case "$CLI_ARCHIVE" in
   *.zip) unzip -q -o "$CACHE/$CLI_ARCHIVE" -d "$OUT/bin" ;;
-  *.tar.gz) tar -xzf "$CACHE/$CLI_ARCHIVE" -C "$OUT/bin" ;;
+  # Only the binary; tar's own error is shown, then the check below fails.
+  *.tar.gz) tar -xzf "$CACHE/$CLI_ARCHIVE" -C "$OUT/bin" "duckdb$EXE" || true ;;
 esac
 if [ ! -f "$OUT/bin/duckdb$EXE" ]; then
   echo "no duckdb$EXE at the top level of $CACHE/$CLI_ARCHIVE" >&2

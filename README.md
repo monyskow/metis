@@ -28,6 +28,8 @@ extensions/<duckdb version>/<platform>/*.duckdb_extension
 Pinned versions live in [versions.env](versions.env). To try another DuckDB
 release without changing the pin, set `DUCKDB_VERSION`, e.g.
 `DUCKDB_VERSION=v2.0.1 scripts/build.sh`. The extensions follow the same version.
+Such a build goes to `dist/metis-<version>-<platform>-duckdb<duckdb version>/`,
+next to the pinned one; scripts that look for `dist/metis-*-<platform>` ignore it.
 
 ## Releases
 
