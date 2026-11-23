@@ -113,8 +113,96 @@ func TestDoctorDatabaseNotDuckDB(t *testing.T) {
 	if ok {
 		t.Fatalf("broken file not reported:\n%s", out)
 	}
+	wantLine(t, out, server.Database+" CANNOT OPEN: IO Error: ")
+	if strings.Contains(out, upgradeHint) {
+		t.Errorf("upgrade hint for a file that is not a database:\n%s", out)
+	}
+}
+
+func TestDoctorDatabaseStatError(t *testing.T) {
+	skipUnlessUnixUser(t)
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+	// No engine: a file that cannot be looked at is never opened.
+	ok, out := doctorDB(t, nil, root)
+	if ok {
+		t.Fatalf("stat error not reported:\n%s", out)
+	}
 	wantLine(t, out, server.Database+" CANNOT OPEN: ")
-	wantLine(t, out, "see "+upgradeHint)
+	wantLine(t, out, "permission denied")
+}
+
+func TestOpenFailure(t *testing.T) {
+	const warn = "\x1b[90mWARNING:\n\x1b[00m\x1b[90mThe 'extension_directory' setting is deprecated.\n\x1b[00m"
+	for _, c := range []struct {
+		name, msg, status string
+		ok, hint          bool
+	}{
+		{
+			name:   "newer storage",
+			msg:    "IO Error: Trying to read a database file with version number 69, but we can only read versions between 64 and 68.\nThe database file was created with a newer version of DuckDB.\n",
+			status: "CANNOT OPEN: written by a newer DuckDB",
+			hint:   true,
+		},
+		{
+			name:   "unix lock",
+			msg:    `IO Error: Could not set lock on file "/w/metis.duckdb": Conflicting lock is held in /m/bin/duckdb (PID 12376) by user me. See also https://duckdb.org/docs/stable/connect/concurrency`,
+			status: "in use by another process, not checked",
+			ok:     true,
+		},
+		{
+			name:   "windows lock",
+			msg:    "IO Error: Cannot open file \"C:\\w\\metis.duckdb\": The process cannot access the file because it is being used by another process.\r\n\nFile is already open in \nC:\\m\\bin\\duckdb.exe (PID 4242)",
+			status: "in use by another process, not checked",
+			ok:     true,
+		},
+		{
+			name:   "windows lock, localized, no process found",
+			msg:    "IO Error: Cannot open file \"C:\\w\\metis.duckdb\": Der Prozess kann nicht auf die Datei zugreifen.\r\nFile is already open in \nduckdb.exe (PID 1)",
+			status: "in use by another process, not checked",
+			ok:     true,
+		},
+		{
+			name:   "error after a colored warning",
+			msg:    warn + "IO Error: The file \"metis.duckdb\" exists, but it is not a valid DuckDB database file!\n",
+			status: `CANNOT OPEN: IO Error: The file "metis.duckdb" exists, but it is not a valid DuckDB database file!`,
+		},
+		{
+			name:   "lock error without a holder",
+			msg:    `IO Error: Could not set lock on file "/w/metis.duckdb": No locks available. See also https://duckdb.org/docs/stable/connect/concurrency`,
+			status: `CANNOT OPEN: IO Error: Could not set lock on file "/w/metis.duckdb": No locks available. See also https://duckdb.org/docs/stable/connect/concurrency`,
+		},
+		{
+			name:   "no error tag",
+			msg:    "\n  exit status 1\n",
+			status: "CANNOT OPEN: exit status 1",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			status, ok, hint := openFailure(c.msg)
+			if status != c.status || ok != c.ok || hint != c.hint {
+				t.Errorf("openFailure = %q, %v, %v; want %q, %v, %v", status, ok, hint, c.status, c.ok, c.hint)
+			}
+		})
+	}
+}
+
+func TestContentSummary(t *testing.T) {
+	for _, c := range []struct{ out, want string }{
+		{"0\n", "ok, empty"},
+		{"1\n", "ok, 1 object (table, view, macro, ...)"},
+		{"7\n", "ok, 7 objects (tables, views, macros, ...)"},
+		{"\x1b[90mWARNING:\n\x1b[00m\x1b[90mdeprecated.\n\n\x1b[00m0\n", "ok, empty"},
+		{"", "ok, contents unknown"},
+		{"something else\n", "ok, contents unknown"},
+	} {
+		if got := contentSummary(c.out); got != c.want {
+			t.Errorf("contentSummary(%q) = %q, want %q", c.out, got, c.want)
+		}
+	}
 }
 
 // testdata/duckdb-2.0.1-empty.db is an empty database file written by

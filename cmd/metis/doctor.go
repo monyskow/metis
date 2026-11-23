@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -148,11 +149,14 @@ const upgradeHint = "https://github.com/monyskow/metis/blob/main/docs/upgrading.
 // creates or changes it, and a missing file is fine: serve creates it.
 func doctorDatabase(ctx context.Context, eng *engine.Engine, root string, sub func(k, v string)) bool {
 	fi, err := os.Stat(filepath.Join(root, server.Database))
-	if errors.Is(err, fs.ErrNotExist) {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		sub("database", server.Database+" none yet (metis serve creates it)")
 		return true
-	}
-	if err == nil && fi.IsDir() {
+	case err != nil:
+		sub("database", server.Database+" CANNOT OPEN: "+err.Error())
+		return false
+	case fi.IsDir():
 		sub("database", server.Database+" CANNOT OPEN: it is a folder")
 		return false
 	}
@@ -168,39 +172,91 @@ func doctorDatabase(ctx context.Context, eng *engine.Engine, root string, sub fu
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String() + "\n" + stdout.String())
-		if msg == "" {
+		msg := stderr.String() + "\n" + stdout.String()
+		if strings.TrimSpace(msg) == "" {
 			msg = err.Error()
 		}
-		switch {
-		case strings.Contains(msg, "Conflicting lock"):
-			// metis serve (or another duckdb) has it open: not a problem,
-			// but its format could not be checked.
-			sub("database", server.Database+" in use by another process, not checked")
-			return true
-		case strings.Contains(msg, "created with a newer version"):
-			sub("database", server.Database+" CANNOT OPEN: written by a newer DuckDB")
-		default:
-			sub("database", server.Database+" CANNOT OPEN: "+firstLine(msg))
+		status, ok, hint := openFailure(msg)
+		sub("database", server.Database+" "+status)
+		if hint {
+			sub("", "see "+upgradeHint)
 		}
-		sub("", "see "+upgradeHint)
-		return false
+		return ok
 	}
-	// The count ends the output: DuckDB may print warnings, with color
-	// codes, before it.
-	out := strings.TrimSpace(stdout.String())
+	sub("database", server.Database+" "+contentSummary(stdout.String()))
+	return true
+}
+
+// inUseTexts are the parts of DuckDB's error when another process holds the
+// file open for writing, as metis serve does. Both v1.5.6 and v2.0.1 say, in
+// src/common/local_file_system.cpp:
+//   - Unix: "Could not set lock on file ...: Conflicting lock is held in
+//     <process>" (the lock on the file fails and F_GETLK names the holder).
+//   - Windows: "Cannot open file ...: <system message>", plus a line "File is
+//     already open in" and the process when the Restart Manager finds it.
+//     The system message for a sharing violation is localized, so its
+//     English form is only a fallback.
+var inUseTexts = []string{
+	"Conflicting lock is held in",
+	"File is already open in",
+	"being used by another process",
+}
+
+// openFailure turns DuckDB's output for a failed ATTACH into the status
+// after "metis.duckdb", whether doctor still passes, and whether the hint
+// to docs/upgrading.md applies.
+func openFailure(msg string) (status string, ok, hint bool) {
+	for _, s := range inUseTexts {
+		if strings.Contains(msg, s) {
+			// metis serve (or another duckdb) has it open: not a
+			// problem, but its format could not be checked.
+			return "in use by another process, not checked", true, false
+		}
+	}
+	if strings.Contains(msg, "created with a newer version") {
+		return "CANNOT OPEN: written by a newer DuckDB", false, true
+	}
+	return "CANNOT OPEN: " + errorLine(msg), false, false
+}
+
+var (
+	ansiRE      = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+	errorLineRE = regexp.MustCompile(`^[A-Za-z ]*Error: `)
+)
+
+// errorLine returns the line of DuckDB's output that carries the error, such
+// as "IO Error: ...", without color codes. Warnings may come before it.
+func errorLine(msg string) string {
+	msg = ansiRE.ReplaceAllString(msg, "")
+	first := ""
+	for _, l := range strings.Split(msg, "\n") {
+		l = strings.TrimSpace(l)
+		if errorLineRE.MatchString(l) {
+			return l
+		}
+		if first == "" {
+			first = l
+		}
+	}
+	return first
+}
+
+// contentSummary describes the object count the check query printed. The
+// count ends the output: DuckDB may print warnings, with color codes,
+// before it.
+func contentSummary(out string) string {
+	out = strings.TrimSpace(ansiRE.ReplaceAllString(out, ""))
 	n, err := strconv.Atoi(out[strings.LastIndexFunc(out, func(r rune) bool { return r < '0' || r > '9' })+1:])
 	switch {
 	case err != nil:
-		sub("database", server.Database+" ok")
+		return "ok, contents unknown"
 	case n == 0:
-		sub("database", server.Database+" ok, empty")
+		return "ok, empty"
 	case n == 1:
-		sub("database", server.Database+" ok, 1 object (table, view, macro, ...)")
+		return "ok, 1 object (table, view, macro, ...)"
 	default:
-		sub("database", fmt.Sprintf("%s ok, %d objects (tables, views, macros, ...)", server.Database, n))
+		return fmt.Sprintf("ok, %d objects (tables, views, macros, ...)", n)
 	}
-	return true
 }
 
 func uiStatus() string {
