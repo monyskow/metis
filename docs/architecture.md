@@ -886,7 +886,7 @@ strict CSP and the response cap described under `metis serve`.
    | `uniqueidentifier` | `UUID` | |
    | `varbinary(max)` | `BLOB` | |
    | `nvarchar(max)` | `VARCHAR` | 100k chars and Polish/CJK text OK |
-   | `datetime2(7)` | `TIMESTAMP_NS` | full precision |
+   | `datetime2(7)` | `TIMESTAMP_NS` | full precision; values before 1677-09-21 (e.g. `0001-01-01`) are out of range and come back as NULL (checked on v1.5.6 in #56) |
    | `datetime` | `TIMESTAMP` | |
    | `time(7)` | `TIME` | truncated to microseconds |
    | `decimal(38,10)` | `DECIMAL(38,10)` | |
@@ -924,11 +924,12 @@ community repository, and the build that works comes from the Query.Farm
 repository, whose trust can only be found through `$HOME` (details in 2
 below). metis cannot ship that today without either changing `HOME` for
 the engine or writing into the user's home folder. If the owner accepts
-one of the options under "Trust for query_farm", the verdict becomes go
+option a or b under "Trust for query_farm", the verdict becomes go
 with the changes listed at the end. Deadline: DuckDB 1.5 is supported
 until March 2027.
 
-Watch: a DuckDB 2.0.x release that lets the CLI set
+Watch (the alternative to options a and b is to wait for one of these):
+a DuckDB 2.0.x release that lets the CLI set
 `extension_repository_directory` at startup (flag or environment
 variable), an `httpserver` build back in the community repository, and
 Quack as the UI transport (#23), which would drop `httpserver`.
@@ -982,9 +983,9 @@ and windows_arm64).
 
 The type list, value by value (row with max values, row with min values,
 row with NULLs) through the CLI and through `/api/` (JSONCompact): no
-difference. Same as before: `datetime2(7)` `0001-01-01` comes back as
-NULL in `TIMESTAMP_NS` (out of range), and `/api/` turns `DECIMAL` values
-into JSON doubles (`922337203685477.6`) on both versions.
+difference. On both versions `datetime2(7)` `0001-01-01` comes back as
+NULL in `TIMESTAMP_NS` (out of range, see the M0 type table), and `/api/`
+turns `DECIMAL` values into JSON doubles (`922337203685477.6`).
 
 ### Numbers
 
@@ -1001,7 +1002,8 @@ and memory from `/usr/bin/time -l`:
 | Peak memory footprint | 38 to 46 MB | 55 to 59 MB |
 | Parquet file | 61.38 MB | 61.38 MB |
 
-About 13% slower and 20 MB more memory, far from a problem. The M0 row
+About 15% more time (13% fewer rows/s) and 20 MB more memory, far from
+a problem. The M0 row
 (2.4 s, 99 MB) used a different table, so compare the two columns here,
 not with M0. The SQL Server under emulation is the bottleneck: DuckDB's
 own CPU time is about 1.1 s on both.
@@ -1193,8 +1195,9 @@ None of these is committed. Scratch files are in `spike/`.
   environment, `LOAD httpserver FROM query_farm` in serve and doctor, and
   the doctor path for `httpserver` under `repositories/query_farm/`.
   With it, the only failing tests were the three unit tests that compare
-  the exact preamble and serve stdin text (`TestPreamble`,
-  `TestStartServesAPI`, `TestStartErrors/load`).
+  the exact preamble and serve stdin text: `TestPreamble` (preamble
+  change), `TestStartServesAPI` and `TestStartErrors/load` (the `LOAD
+  ... FROM query_farm` change).
 - `smoke.sh`: a copy that puts the trust file into the fresh home and
   ignores that one file in the "nothing written to the home folder"
   check. It passed: doctor, run, serve, and nothing else written to the
@@ -1218,22 +1221,28 @@ None of these is committed. Scratch files are in `spike/`.
 
 1. `internal/engine/engine.go`, `Preamble`: `SET extension_directories =
    ['<tool>/extensions']` instead of `SET extension_directory` (works on
-   v1.5.6 too). Test: `TestPreamble` in `engine_test.go`.
+   v1.5.6 too). Breaks `TestPreamble` in `engine_test.go` (it expects
+   the old text); no other test.
 2. `internal/engine/engine.go`, `command`: add `DUCKDB_AGENT_MODE=0` to
    the engine's environment. `internal/server/server.go`
    (`withoutForeground`) already copies the environment, so it keeps the
-   variable.
+   variable. Breaks no test (the spike patch had it, all tests passed
+   apart from those listed under 1 and 6).
 3. `scripts/build.sh`: write `<name>.duckdb_extension.info` next to each
    community extension (`mssql`), either generated in the format above
    or by running the bundled CLI's `INSTALL ... FROM community` on each
    build runner (the release builds run natively per platform). The
-   version field must match the extension.
+   version field must match the extension. No Go test involved.
 4. `scripts/build.sh` and `versions.env`: fetch `httpserver` from
    `https://duckdb-extensions.query.farm/<ver>/<platform>/` into
    `extensions/<ver>/<platform>/repositories/query_farm/` with its
    `.info`, and pin the repository's public keys (or its trust file).
-   `COMMUNITY_EXTENSIONS` loses `httpserver`.
-5. Trust for query_farm, one of (owner decision, see questions):
+   `COMMUNITY_EXTENSIONS` loses `httpserver`. No Go test involved.
+5. Trust for query_farm, a or b (owner decision, see questions; the
+   alternative is to wait, see Watch). Not part of the spike patch, so
+   which tests it breaks is unknown; a would need new tests for the
+   engine environment, b changes the serve stdin that
+   `TestStartServesAPI` compares:
    - a. `internal/engine/engine.go`: run the engine with `HOME` (and
      `USERPROFILE` on Windows) set to a folder in the distribution that
      holds `.duckdb/extension_repositories/query_farm.duckdb_extension.repo.json`.
@@ -1249,19 +1258,26 @@ None of these is committed. Scratch files are in `spike/`.
      KEY '...'`. Writes into the user's real home and leaves a trusted
      repository behind for every other DuckDB they run; breaks the
      `smoke.sh` home check.
-   - c. Wait for upstream (see Watch).
 6. `internal/server/server.go`, `input`, and `internal/engine/engine.go`,
    `LoadExtension` and `ExtensionPath` (used by `cmd/metis/doctor.go`):
    `LOAD httpserver FROM query_farm` and the `repositories/query_farm/`
    path on 2.x. v1.5.6 cannot parse that `LOAD`, so this only works once
-   the pin is 2.x (no build that supports both). Tests:
-   `TestStartServesAPI`, `TestStartErrors` in `server_test.go`.
+   the pin is 2.x (no build that supports both). Breaks
+   `TestStartServesAPI` (compares the serve stdin) and
+   `TestStartErrors/load` (its fake engine fails only on the exact
+   `LOAD httpserver;` line) in `server_test.go`.
 7. README "Credentials": the self-signed certificate note, and
    `TRUST_SERVER_CERTIFICATE true` for servers without a trusted
    certificate (owned by #57 for now).
 8. `docs/upgrading.md` (#57): the storage error above, the SQL changes in
    5, and that `-storage-version v1.5.6` keeps a file readable by 1.5.
-9. Optional: `QUERY_FARM_TELEMETRY_OPT_OUT=1` in the engine environment,
-   so the telemetry ping stays off even if `httpfs` is ever shipped;
-   `scripts/smoke.sh` network probe to `extension_directories`; pin
-   extension SHA-256 in `versions.env` (side finding above).
+9. `scripts/smoke.sh`: the platform passed to `check-doctor.sh` is
+   `${dist##*-}`, which gives `duckdbv2.0.1` for a trial folder
+   (`metis-<ver>-<platform>-duckdbv2.0.1`). Affects only trial builds made
+   with a `DUCKDB_VERSION` override; once the pin is 2.x the folder name
+   ends in the platform again. Take the platform from the name before the
+   `-duckdb` suffix, or from `doctor` itself.
+10. Optional: `QUERY_FARM_TELEMETRY_OPT_OUT=1` in the engine environment,
+    so the telemetry ping stays off even if `httpfs` is ever shipped;
+    `scripts/smoke.sh` network probe to `extension_directories`; pin
+    extension SHA-256 in `versions.env` (side finding above).
