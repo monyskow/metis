@@ -114,6 +114,10 @@ exit codes, log line format and report schema are frozen and described in
 [examples/shop](examples/shop) is a four-stage workspace over SQLite and
 Parquet that runs without network.
 
+A metis release that bundles a new DuckDB can change how your scripts
+and database files behave. What to check before and after such an
+upgrade: [docs/upgrading.md](docs/upgrading.md).
+
 ### Credentials
 
 `sources.sql` and `sources.<env>.sql` are git-ignored, so a password can
