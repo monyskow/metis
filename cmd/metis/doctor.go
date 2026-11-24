@@ -1,14 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/ui"
 	"github.com/monyskow/metis/internal/workspace"
 )
@@ -40,11 +47,14 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if eng != nil {
 		row("home", eng.Home)
 	}
+	runs := false // the engine starts, even if an extension is broken
 	if err != nil {
 		row("duckdb", "MISSING: "+err.Error())
 		ok = false
 	} else {
-		ok = doctorEngine(ctx, eng, row, sub) && ok
+		var engOK bool
+		engOK, runs = doctorEngine(ctx, eng, row, sub)
+		ok = engOK && ok
 	}
 
 	ws, err := workspace.Open(*dir)
@@ -52,6 +62,9 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		row("workspace", "NONE: "+err.Error())
 	} else {
 		ok = doctorWorkspace(ws, *env, row, sub) && ok
+		if runs {
+			ok = doctorDatabase(ctx, eng, ws.Root, sub) && ok
+		}
 	}
 
 	if !ok {
@@ -62,22 +75,24 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	return exitOK
 }
 
-func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v string)) bool {
+// doctorEngine reports the engine and its extensions. runs is true when the
+// engine starts and runs SQL, even if an extension is missing.
+func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v string)) (ok, runs bool) {
 	ver, err := eng.Version(ctx)
 	if err != nil {
 		row("duckdb", "BROKEN: "+err.Error())
-		return false
+		return false, false
 	}
 	row("duckdb", ver+"  "+eng.Bin)
 	plat, err := eng.Platform(ctx)
 	if err != nil {
 		row("platform", "UNKNOWN: "+firstLine(err.Error()))
-		return false
+		return false, false
 	}
 	row("platform", plat)
 	row("extensions", eng.ExtensionPath(ver, plat, "*"))
 
-	ok := true
+	ok = true
 	for _, name := range engine.Extensions {
 		if _, err := os.Stat(eng.ExtensionPath(ver, plat, name)); err != nil {
 			sub(name, "missing")
@@ -91,7 +106,7 @@ func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v st
 		}
 		sub(name, "ok")
 	}
-	return ok
+	return ok, true
 }
 
 func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v string)) bool {
@@ -121,6 +136,127 @@ func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v str
 		sub(fmt.Sprintf("stage %d", st.Num), strings.Join(names, ", "))
 	}
 	return ok
+}
+
+// upgradeHint is where a user finds what to do with a database file the
+// bundled engine cannot open.
+const upgradeHint = "https://github.com/monyskow/metis/blob/main/docs/upgrading.md"
+
+// doctorDatabase checks that the engine can open metis.duckdb, the file
+// metis serve opens. A file written by a newer DuckDB (2.x storage, opened
+// by 1.5.x) fails here instead of at serve. The file is attached read-only
+// from an in-memory database after the offline settings, so doctor never
+// creates or changes it, and a missing file is fine: serve creates it.
+func doctorDatabase(ctx context.Context, eng *engine.Engine, root string, sub func(k, v string)) bool {
+	fi, err := os.Stat(filepath.Join(root, server.Database))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		sub("database", server.Database+" none yet (metis serve creates it)")
+		return true
+	case err != nil:
+		sub("database", server.Database+" CANNOT OPEN: "+err.Error())
+		return false
+	case fi.IsDir():
+		sub("database", server.Database+" CANNOT OPEN: it is a folder")
+		return false
+	}
+	cmd := eng.Command(ctx, root, "-list", "-noheader")
+	cmd.Stdin = strings.NewReader(eng.Preamble(os.TempDir()) +
+		"ATTACH " + engine.Quote(server.Database) + " AS metis_doctor (READ_ONLY);\n" +
+		"SELECT (SELECT count(*) FROM duckdb_tables() WHERE database_name = 'metis_doctor')" +
+		" + (SELECT count(*) FROM duckdb_views() WHERE database_name = 'metis_doctor' AND NOT internal)" +
+		" + (SELECT count(*) FROM duckdb_sequences() WHERE database_name = 'metis_doctor')" +
+		" + (SELECT count(DISTINCT schema_name || '.' || function_name) FROM duckdb_functions()" +
+		" WHERE database_name = 'metis_doctor' AND NOT internal)" +
+		" + (SELECT count(*) FROM duckdb_types() WHERE database_name = 'metis_doctor' AND NOT internal);\n")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		msg := stderr.String() + "\n" + stdout.String()
+		if strings.TrimSpace(msg) == "" {
+			msg = err.Error()
+		}
+		status, ok, hint := openFailure(msg)
+		sub("database", server.Database+" "+status)
+		if hint {
+			sub("", "see "+upgradeHint)
+		}
+		return ok
+	}
+	sub("database", server.Database+" "+contentSummary(stdout.String()))
+	return true
+}
+
+// inUseTexts are the parts of DuckDB's error when another process holds the
+// file open for writing, as metis serve does. Both v1.5.6 and v2.0.1 say, in
+// src/common/local_file_system.cpp:
+//   - Unix: "Could not set lock on file ...: Conflicting lock is held in
+//     <process>" (the lock on the file fails and F_GETLK names the holder).
+//   - Windows: "Cannot open file ...: <system message>", plus a line "File is
+//     already open in" and the process when the Restart Manager finds it.
+//     The system message for a sharing violation is localized, so its
+//     English form is only a fallback.
+var inUseTexts = []string{
+	"Conflicting lock is held in",
+	"File is already open in",
+	"being used by another process",
+}
+
+// openFailure turns DuckDB's output for a failed ATTACH into the status
+// after "metis.duckdb", whether doctor still passes, and whether the hint
+// to docs/upgrading.md applies.
+func openFailure(msg string) (status string, ok, hint bool) {
+	for _, s := range inUseTexts {
+		if strings.Contains(msg, s) {
+			// metis serve (or another duckdb) has it open: not a
+			// problem, but its format could not be checked.
+			return "in use by another process, not checked", true, false
+		}
+	}
+	if strings.Contains(msg, "created with a newer version") {
+		return "CANNOT OPEN: written by a newer DuckDB", false, true
+	}
+	return "CANNOT OPEN: " + errorLine(msg), false, false
+}
+
+var (
+	ansiRE      = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+	errorLineRE = regexp.MustCompile(`^[A-Za-z ]*Error: `)
+)
+
+// errorLine returns the line of DuckDB's output that carries the error, such
+// as "IO Error: ...", without color codes. Warnings may come before it.
+func errorLine(msg string) string {
+	msg = ansiRE.ReplaceAllString(msg, "")
+	first := ""
+	for _, l := range strings.Split(msg, "\n") {
+		l = strings.TrimSpace(l)
+		if errorLineRE.MatchString(l) {
+			return l
+		}
+		if first == "" {
+			first = l
+		}
+	}
+	return first
+}
+
+// contentSummary describes the object count the check query printed. The
+// count ends the output: DuckDB may print warnings, with color codes,
+// before it.
+func contentSummary(out string) string {
+	out = strings.TrimSpace(ansiRE.ReplaceAllString(out, ""))
+	n, err := strconv.Atoi(out[strings.LastIndexFunc(out, func(r rune) bool { return r < '0' || r > '9' })+1:])
+	switch {
+	case err != nil:
+		return "ok, contents unknown"
+	case n == 0:
+		return "ok, empty"
+	case n == 1:
+		return "ok, 1 object (table, view, macro, ...)"
+	default:
+		return fmt.Sprintf("ok, %d objects (tables, views, macros, ...)", n)
+	}
 }
 
 func uiStatus() string {

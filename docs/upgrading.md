@@ -1,0 +1,146 @@
+# Upgrading metis
+
+Most metis releases change nothing for your workspace. A release that
+bundles a new DuckDB can: your scripts are plain DuckDB SQL, and DuckDB
+writes its own database files. This page has one section per such
+release, newest first.
+
+To see which DuckDB your metis bundles, run `metis doctor` and look at the
+`duckdb` line.
+
+## DuckDB 1.5 to 2.0
+
+Applies to the first metis release that bundles DuckDB 2.0.x (issue #58,
+not released yet). Earlier releases bundle DuckDB 1.5.6.
+
+### Database files
+
+DuckDB 2.0 writes new database files in a new storage format (storage
+version 69). DuckDB 1.5 cannot read them. A file that DuckDB 1.5 created
+keeps its old format, also when DuckDB 2.0 writes to it.
+
+Which files this is about:
+
+| File | Who creates it | After the upgrade |
+|---|---|---|
+| `metis.duckdb` in the workspace root | `metis serve`, on first start | An existing file still works. A new one is in the 2.0 format. |
+| `.duckdb` files your scripts or `sources.sql` attach, e.g. `erp.duckdb` in [examples/incremental](../examples/incremental) | `ATTACH 'erp.duckdb' AS erp` creates it if it is missing | The same: existing files still work, new ones are in the 2.0 format. |
+| Parquet, CSV, SQLite, Excel files | your scripts | Not affected. |
+| SQL Server, PostgreSQL, MySQL | the server | Not affected. |
+
+So upgrading needs no action for files. The format only matters when an
+older metis must read a file again: you downgrade, or you hand the
+workspace to someone with an older metis.
+
+#### A workspace on an older metis
+
+An older metis (DuckDB 1.5) stops at the first file made by DuckDB 2.0.
+`metis serve`, or `metis run` at the `ATTACH` in `sources.sql`, fails
+with:
+
+```
+IO Error: Trying to read a database file with version number 69, but we can only read versions between 64 and 68.
+The database file was created with a newer version of DuckDB.
+```
+
+`metis serve` adds `metis: duckdb failed to open metis.duckdb`.
+Parquet files in `data/` are fine on any version.
+
+To keep an attached file readable by both versions, give it the old
+format when it is created. This works on DuckDB 1.5 and 2.0:
+
+```sql
+ATTACH 'erp.duckdb' AS erp (STORAGE_VERSION 'v1.5.0');
+```
+
+The option only matters when the file is created. An existing file keeps
+its format.
+
+#### Downgrading
+
+To go back to an older metis:
+
+1. `metis.duckdb`: see below. Delete it if it was made by DuckDB 2.0
+   and you do not need what is in it.
+2. Other `.duckdb` files made by DuckDB 2.0: recreate them with the old
+   metis, or convert them first with the new one. Run this in the
+   workspace folder, with the `bin/duckdb` of the new metis; it writes a
+   copy that DuckDB 1.5 reads:
+
+   ```sh
+   <new metis folder>/bin/duckdb erp.duckdb -c "ATTACH 'erp-v1.duckdb' AS old (STORAGE_VERSION 'v1.5.0'); COPY FROM DATABASE erp TO old;"
+   ```
+
+   The name after `COPY FROM DATABASE` is the file name without
+   `.duckdb`.
+
+   Then replace `erp.duckdb` with `erp-v1.duckdb`.
+
+#### `metis.duckdb`: safe to delete
+
+`metis serve` opens `metis.duckdb`, and creates it when it is missing.
+metis itself stores nothing in it. A fresh `metis serve` leaves it empty:
+no tables, no views, no secrets. The connections in `sources.sql` are not
+stored there either: `ATTACH` and `CREATE SECRET` run again at every
+start. `metis run` never opens it.
+
+The file only holds what you created yourself in the browser UI: a
+`CREATE TABLE`, `CREATE VIEW`, `CREATE MACRO` and the like without a
+database name in front, or a file you imported in the UI.
+
+So:
+
+- After an upgrade, keep it. DuckDB 2.0 reads it.
+- After a downgrade, or when `metis doctor` says it cannot open it,
+  delete it (with `metis.duckdb.wal` if there is one). `metis serve`
+  creates a new, empty one.
+- If you made tables or views in it that you want to keep, copy them out
+  first with the metis that can open it, as in step 2 above
+  (`COPY FROM DATABASE metis TO old`), or write them to Parquet.
+
+`metis doctor` shows what is in it, so you know before you delete.
+`empty` means no tables, views, macros, sequences or types:
+
+```
+  database           metis.duckdb ok, empty
+```
+
+#### `metis doctor` checks `metis.duckdb`
+
+`metis doctor` opens `metis.duckdb` read-only and reports a file the
+bundled DuckDB cannot open, instead of letting `metis serve` fail later:
+
+```
+  database           metis.duckdb CANNOT OPEN: written by a newer DuckDB
+                     see https://github.com/monyskow/metis/blob/main/docs/upgrading.md
+```
+
+It never creates or changes the file. A missing file is fine
+(`none yet`). A file another process holds open, for example a running
+`metis serve`, is not checked (`in use by another process, not checked`).
+
+### Script changes
+
+These come from DuckDB 2.0 and reach your scripts and `sources.sql`
+directly. Some change results without an error, so check those first.
+The full list is in DuckDB's
+[migration guide](https://duckdb.org/docs/2.0/operations_manual/migration.html).
+
+Better than a setting: change the SQL so it means the same on both
+versions. Most settings below do not exist in DuckDB 1.5: a `SET` for one
+of them in `sources.sql` makes every script fail on an older metis.
+
+| Change | Before (1.5) | After (2.0) | Old behaviour back |
+|---|---|---|---|
+| Arrow lambdas are off. DuckDB 1.5 already takes the new form. | `list_transform(l, x -> x + 1)` | `list_transform(l, lambda x : x + 1)` | `SET lambda_syntax = 'enable_single_arrow';` until DuckDB 2.1 |
+| `~` and `!~` match part of the string. **Results change, no error.** | `'abc' ~ 'b'` is false | `'abc' ~ 'b'` is true. For a whole-string match: `regexp_full_match('abc', 'b')` | `SET regex_match_operator_semantics = 'full';` (deprecated) |
+| `!` (factorial) binds tighter. **Results change, no error.** | `2 * 3!` is 720 | `2 * 3!` is 12. For 720: `(2 * 3)!` | none |
+| `X'…'` and `B'…'` are binary values. | `X'41'` is the text `x41` (`VARCHAR`) | `X'41'` is a `BLOB`, `B'101'` a `BITSTRING` | none |
+| Any error inside `BEGIN … COMMIT` aborts the transaction. | after `SELECT * FROM missing` the next `INSERT` runs | `Current transaction is aborted (please ROLLBACK)` | `SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE';` |
+| `//` and `%` by zero are an error. `/` by zero is still `inf`. | `1 // 0` is `NULL` | `Division by zero` error. For `NULL`: `TRY(1 // 0)` | `SET error_on_division_by_zero = false;` |
+| `MERGE INTO` fails when one target row matches several source rows. | one source row is picked silently | error. Remove duplicates from the source or make `ON` unique | none |
+| An untyped `NULL` keeps type `NULL`. | `CREATE TABLE t AS SELECT NULL AS x` gives an `INTEGER` column | the column has type `NULL` and rejects other values. Write `NULL::INTEGER AS x` | `SET legacy_disable_null_type = true;` (deprecated) |
+| S3 settings in the URL are off. | `s3://bucket/f.csv?s3_access_key_id=...` | the `?...` part is read as part of the file name. Use a secret (`CREATE SECRET (TYPE s3, ...)`) | `SET s3_enable_deprecated_url_parameters = true;` (after `LOAD httpfs`, which metis does not bundle) |
+
+`metis run` uses `-bail`: a script stops at its first error anyway, so
+the transaction change matters mostly in the browser UI.
