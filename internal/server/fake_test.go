@@ -32,6 +32,11 @@ import (
 //	-- fake: pids <file>           (append the pid)
 //	-- fake: dumpstdin <file>      (append every stdin line)
 //
+// It must be started on the boot file (tmp/engine-*/metis, an existing
+// folder). ATTACH of metis.duckdb fails like a locked file when
+// metis.duckdb holds "fake: locked", and DETACH of the boot file fails when
+// it holds "fake: nodetach".
+//
 // The API answers POST with 200 when X-API-Key matches, 401 otherwise. A
 // "SELECT '<x>' AS metis_ready" query gets <x> back, like DuckDB would.
 const fakeEnv = "METIS_FAKE_DUCKDB"
@@ -61,8 +66,11 @@ func runFake() int {
 		fmt.Fprintln(os.Stderr, "fake:", foregroundEnv, "must not reach the engine")
 		return 95
 	}
-	if len(os.Args) == 0 || os.Args[len(os.Args)-1] != Database {
-		fmt.Fprintln(os.Stderr, "fake: expected", Database, "as last argument, got", os.Args)
+	boot := os.Args[len(os.Args)-1]
+	if fi, err := os.Stat(filepath.Dir(boot)); err != nil || !fi.IsDir() ||
+		filepath.Base(boot) != DatabaseName ||
+		!strings.HasPrefix(filepath.Base(filepath.Dir(boot)), bootDirPrefix) {
+		fmt.Fprintln(os.Stderr, "fake: expected tmp/engine-*/"+DatabaseName, "as last argument, got", os.Args)
 		return 94
 	}
 	var (
@@ -126,6 +134,16 @@ func runFake() int {
 					dump = arg
 					appendFile(dump, "-- start\n")
 				}
+			}
+		case line == "DETACH "+DatabaseName+";":
+			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: nodetach") {
+				fmt.Fprintln(os.Stderr, "Binder Error: cannot detach")
+				return 1
+			}
+		case line == "ATTACH '"+Database+"' AS "+DatabaseName+";":
+			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: locked") {
+				fmt.Fprintln(os.Stderr, "IO Error: Could not set lock on file: Conflicting lock is held in fake")
+				return 1
 			}
 		case line == "LOAD httpserver;":
 			if noload {

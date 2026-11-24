@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,14 @@ type Engine interface {
 
 // Database is the file the engine opens in the workspace root.
 const Database = "metis.duckdb"
+
+// DatabaseName is the name Database is attached under, which
+// current_database() returns and which qualifies its objects (metis.main.x).
+const DatabaseName = "metis"
+
+// bootDBName is the in-memory database the engine stands on while it swaps
+// the boot file for Database. See input.
+const bootDBName = "metis_boot"
 
 // Host is the only address the API binds to.
 const Host = "127.0.0.1"
@@ -118,6 +127,7 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 	if err := os.MkdirAll(filepath.Join(ws.Root, workspace.TempDir), 0o755); err != nil {
 		return nil, err
 	}
+	removeStaleBootDirs(filepath.Join(ws.Root, workspace.TempDir), time.Now())
 
 	s := &Server{
 		eng:     eng,
@@ -257,8 +267,12 @@ func (s *Server) launchLocked(ctx context.Context, port int) error {
 // can be pinned to the step that broke.
 const (
 	markerPreamble = "metis: preamble done"
+	markerBoot     = "metis: boot database detached"
+	markerDatabase = "metis: database attached"
 	markerSources  = "metis: sources done"
 )
+
+var markers = []string{markerPreamble, markerBoot, markerDatabase, markerSources}
 
 var (
 	errBind         = errors.New("API port is taken")
@@ -274,9 +288,30 @@ const tokenVar = "metis_api_key"
 // the httpserve_start statement, and not in the result header, which goes to
 // Options.Log. httpserver keeps its own copy, so the variable is reset at
 // once.
+//
+// Database is attached only after the preamble: opening it is enough to make
+// DuckDB load extensions (a SQLite file loads sqlite_scanner), and before
+// the preamble that would come from ~/.duckdb or the network (#65). It must
+// still be the default database of every connection, not only of the CLI
+// one: httpserver runs each request on a new connection, and USE is per
+// connection. DuckDB 1.5 has no SQL to set the instance's default database;
+// new connections get the startup database's name, even after it is
+// detached. So the engine starts on an empty boot file named "metis" (see
+// startProcess), steps onto an in-memory database, detaches the boot file,
+// and attaches Database under the same name. (DuckDB 2.0.1's source instead
+// moves the default to the oldest database left on DETACH, which is Database
+// here too.)
 func (s *Server) input(port int) string {
 	return s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
 		".print " + markerPreamble + "\n" +
+		"ATTACH ':memory:' AS " + bootDBName + ";\n" +
+		"USE " + bootDBName + ";\n" +
+		"DETACH " + DatabaseName + ";\n" +
+		".print " + markerBoot + "\n" +
+		"ATTACH " + engine.Quote(Database) + " AS " + DatabaseName + ";\n" +
+		"USE " + DatabaseName + ";\n" +
+		"DETACH " + bootDBName + ";\n" +
+		".print " + markerDatabase + "\n" +
 		".read " + engine.Quote(s.sources) + "\n" +
 		".print " + markerSources + "\n" +
 		"LOAD httpserver;\n" +
@@ -290,10 +325,23 @@ func (s *Server) input(port int) string {
 const killWait = 10 * time.Second
 
 func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
+	// The boot file (see input) gets a fresh folder per engine: DuckDB
+	// creates the file, so opening it loads nothing, and a second serve on
+	// the workspace gets its own and fails on Database instead. The engine
+	// detaches it right after the preamble; the folder is removed when the
+	// engine has exited.
+	tmp := filepath.Join(s.root, workspace.TempDir)
+	if err := os.MkdirAll(tmp, 0o755); err != nil { // tmp/ may be gone since Start
+		return nil, err
+	}
+	boot, err := os.MkdirTemp(tmp, bootDirPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("create the engine's boot folder: %w", err)
+	}
 	// The engine outlives ctx, which covers only the start. Its own context
 	// is cancelled by kill, which also arms the command's WaitDelay.
 	pctx, pcancel := context.WithCancel(context.Background())
-	cmd := s.eng.Command(pctx, s.root, Database)
+	cmd := s.eng.Command(pctx, s.root, filepath.Join(boot, DatabaseName))
 	cmd.Env = withoutForeground(cmd.Env)
 	if cmd.WaitDelay == 0 {
 		// A grandchild holding stdout (".shell cmd &" in sources.sql, or
@@ -316,15 +364,21 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		pcancel()
+		_ = os.RemoveAll(boot)
 		return nil, err
 	}
 	p.stdin = stdin
 	if err := cmd.Start(); err != nil {
 		pcancel()
+		_ = os.RemoveAll(boot)
 		return nil, fmt.Errorf("start duckdb: %w", err)
 	}
 	go func() {
 		err := cmd.Wait()
+		// Before done, so that a clean Stop or Restart leaves no folder. A
+		// failure (Windows: a scanner holding the file) leaves it to
+		// removeStaleBootDirs.
+		_ = os.RemoveAll(boot)
 		p.mu.Lock()
 		p.err = err
 		close(p.done)
@@ -430,10 +484,34 @@ func (s *Server) startError(p *process) error {
 		return errBind
 	case p.steps.seen(markerSources):
 		return p.exitError("engine failed to start the httpserver API")
-	case p.steps.seen(markerPreamble):
+	case p.steps.seen(markerDatabase):
 		return p.exitError(s.sources + " failed")
-	default:
+	case p.steps.seen(markerBoot):
 		return p.exitError("duckdb failed to open " + Database)
+	case p.steps.seen(markerPreamble):
+		return p.exitError("duckdb failed to switch from its boot database to " + Database)
+	default:
+		return p.exitError("duckdb failed to start")
+	}
+}
+
+// bootDirPrefix starts the name of each engine's boot folder in tmp/.
+const bootDirPrefix = "engine-"
+
+// staleBootAge is when a boot folder is surely not needed any more: an engine
+// detaches its boot file within seconds of starting.
+const staleBootAge = 10 * time.Minute
+
+// removeStaleBootDirs removes boot folders an engine left behind because
+// metis did not outlive it (killed, crashed). A younger folder may belong to
+// a serve that is starting in the same workspace right now. Errors are
+// ignored: the folders are small and the next start tries again.
+func removeStaleBootDirs(tmp string, now time.Time) {
+	dirs, _ := filepath.Glob(filepath.Join(tmp, bootDirPrefix+"*"))
+	for _, d := range dirs {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() && now.Sub(fi.ModTime()) > staleBootAge {
+			_ = os.RemoveAll(d)
+		}
 	}
 }
 
@@ -561,7 +639,7 @@ func (p *process) exitError(msg string) error {
 func stripMarkers(s string) string {
 	var keep []string
 	for _, line := range strings.Split(s, "\n") {
-		if line != markerPreamble && line != markerSources {
+		if !slices.Contains(markers, line) {
 			keep = append(keep, line)
 		}
 	}
@@ -586,7 +664,7 @@ func (w *stepWriter) Write(b []byte) (int, error) {
 		if c == '\n' {
 			if !w.overflow {
 				line := strings.TrimSuffix(string(w.line), "\r")
-				if line == markerPreamble || line == markerSources {
+				if slices.Contains(markers, line) {
 					if w.marks == nil {
 						w.marks = map[string]bool{}
 					}
