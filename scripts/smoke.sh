@@ -2,7 +2,8 @@
 # Smoke test an unzipped metis distribution the way a user on a fresh,
 # offline machine would run it. The caller cuts the network first (see the
 # smoke job in .github/workflows/release.yml); this script checks that the
-# cut holds, then runs doctor, a run of the example workspace, and serve.
+# cut holds, then runs doctor, a run of the example workspace, and serve,
+# also on a metis.duckdb in SQLite format.
 #
 # Usage: scripts/smoke.sh DIST EXAMPLE WORKDIR
 #   DIST     the unzipped metis-<version>-<platform> folder
@@ -85,8 +86,27 @@ echo "== metis serve"
 # prints its output.
 node "$here/smoke-serve.mjs" "$(native "$dist")" "$(native "$ws")"
 
-# Everything metis needs is in the distribution and the workspace.
+echo "== metis serve on a SQLite-format metis.duckdb"
+# Opening such a file makes DuckDB load sqlite_scanner. It must come from
+# the distribution, after the offline settings, not from ~/.duckdb or the
+# network (#65). The file is made with the bundled sqlite_scanner.
+sqlite_ws="$work/shop-sqlite"
+cp -R "$ws" "$sqlite_ws"
+rm -f "$sqlite_ws/metis.duckdb" "$sqlite_ws/metis.duckdb.wal"
+(cd "$sqlite_ws" && "$duckdb" -bail -batch <<SQL
+SET extension_directory = '$(native "$dist/extensions")';
+SET autoinstall_known_extensions = false;
+ATTACH 'metis.duckdb' AS m (TYPE sqlite);
+CREATE TABLE m.note AS SELECT 'sqlite' AS kind;
+SQL
+)
+head -c 15 "$sqlite_ws/metis.duckdb" | grep -q '^SQLite format 3' || fail "metis.duckdb is not a SQLite file"
+node "$here/smoke-serve.mjs" "$(native "$dist")" "$(native "$sqlite_ws")"
+
+# Everything metis needs is in the distribution and the workspace. DuckDB's
+# cache folder counts even when empty: a failed download leaves its folders.
 left="$(find "$work/home" -type f)"
 [ -z "$left" ] || fail "files written to the home folder: $left"
+[ ! -e "$work/home/.duckdb" ] || fail "DuckDB wrote to the home folder: $(find "$work/home/.duckdb")"
 
 echo "smoke test passed"

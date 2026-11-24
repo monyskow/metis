@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -227,7 +228,11 @@ func TestRealDatabaseLocked(t *testing.T) {
 		t.Fatal("second engine on the same metis.duckdb started")
 	}
 	t.Logf("error: %v", err)
-	if !strings.Contains(err.Error(), server.Database) {
-		t.Errorf("error does not name %s: %v", server.Database, err)
+	if !strings.HasPrefix(err.Error(), "duckdb failed to open "+server.Database) {
+		t.Errorf("error does not blame %s: %v", server.Database, err)
+	}
+	// Unix names the holder; Windows has its own text (see doctor's inUseTexts).
+	if runtime.GOOS != "windows" && !strings.Contains(err.Error(), "Conflicting lock is held in") {
+		t.Errorf("error lacks DuckDB's lock message: %v", err)
 	}
 }
