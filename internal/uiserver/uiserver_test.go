@@ -158,7 +158,7 @@ func TestEnvJS(t *testing.T) {
 			t.Errorf("cache control %q", cc)
 		}
 		js, ok := strings.CutPrefix(body, "window.env = ")
-		js, ok2 := strings.CutSuffix(js, ";\n")
+		js, ok2 := strings.CutSuffix(js, ";\n"+envLoader)
 		if !ok || !ok2 {
 			t.Fatalf("env.js %q", body)
 		}
@@ -173,6 +173,7 @@ func TestEnvJS(t *testing.T) {
 			"DUCK_UI_EXTERNAL_API_KEY":         "ui-key",
 			"DUCK_UI_DUCKDB_WASM_USE_CDN":      false,
 			"DUCK_UI_STUN_URLS":                "",
+			"DUCK_UI_PYODIDE_BASE_URL":         "/metis/no-python/",
 		}
 		for k, v := range want {
 			if env[k] != v {
@@ -181,6 +182,54 @@ func TestEnvJS(t *testing.T) {
 		}
 		if strings.Contains(body, "engine-token") || strings.Contains(body, f.eng.Addr()) {
 			t.Error("env.js leaks the engine token or address")
+		}
+	}
+}
+
+func TestEnvJSLoadsStylesheet(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	_, body := f.do(t, "GET", "/env.js", "")
+	if !strings.Contains(body, `l.href = "/metis/ui.css";`) || !strings.Contains(body, "document.head.appendChild(l)") {
+		t.Errorf("env.js does not load the metis stylesheet:\n%s", body)
+	}
+}
+
+func TestOwnFiles(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	for _, tc := range []struct {
+		path, ctype, want string
+	}{
+		{"/metis/ui.css", "text/css; charset=utf-8", `[role="menuitem"]:has(.lucide-square-terminal)`},
+		{"/metis/no-python/pyodide.mjs", "text/javascript; charset=utf-8", "Python cells do not work in metis serve"},
+	} {
+		resp, body := f.do(t, "GET", tc.path, "")
+		if resp.StatusCode != 200 {
+			t.Errorf("%s: status %d", tc.path, resp.StatusCode)
+			continue
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != tc.ctype {
+			t.Errorf("%s: Content-Type %q, want %q", tc.path, ct, tc.ctype)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("%s: Cache-Control %q", tc.path, cc)
+		}
+		if resp.Header.Get("Content-Security-Policy") != CSP {
+			t.Errorf("%s: no CSP", tc.path)
+		}
+		if !strings.Contains(body, tc.want) {
+			t.Errorf("%s: body lacks %q", tc.path, tc.want)
+		}
+		if resp, _ := f.do(t, "HEAD", tc.path, ""); resp.StatusCode != 200 {
+			t.Errorf("HEAD %s: %d", tc.path, resp.StatusCode)
+		}
+		if resp, _ := f.do(t, "POST", tc.path, ""); resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("POST %s: %d", tc.path, resp.StatusCode)
+		}
+	}
+	// Only files, never index.html or a listing, and nothing outside static/.
+	for _, p := range []string{"/metis/", "/metis/no-python/", "/metis/missing.css", "/metis/../uiserver.go", "/metis/no-python", "/metis/x.go"} {
+		if resp, _ := f.do(t, "GET", p, ""); resp.StatusCode != 404 {
+			t.Errorf("%s: status %d, want 404", p, resp.StatusCode)
 		}
 	}
 }

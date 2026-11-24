@@ -2,11 +2,13 @@
 // bundle, a per-session /env.js, and a same-origin /api/ reverse proxy to the
 // engine's httpserver API with a response size cap. Every response carries a
 // strict Content-Security-Policy, so the browser refuses outbound requests.
+// A few files of metis's own under /metis/ (static/) adapt Duck-UI to that.
 package uiserver
 
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -41,6 +43,40 @@ const DefaultConnectionName = "metis"
 
 // APIPrefix is the path the UI sends queries to.
 const APIPrefix = "/api/"
+
+// OwnPrefix is where metis serves its own files (static/) next to the
+// bundle. The Duck-UI bundle has no metis/ folder.
+const OwnPrefix = "/metis/"
+
+// NoPythonURL is the Pyodide base URL env.js hands to Duck-UI. Its
+// pyodide.mjs throws a clear error instead of loading Python from a CDN.
+const NoPythonURL = OwnPrefix + "no-python/"
+
+// StylesheetURL is metis's stylesheet on top of Duck-UI's. It hides the
+// ways to add a Python notebook cell.
+const StylesheetURL = OwnPrefix + "ui.css"
+
+//go:embed static
+var staticFiles embed.FS
+
+// ownTypes are the Content-Types of the files under OwnPrefix; a file with
+// another extension is not served.
+var ownTypes = map[string]string{
+	".css": "text/css; charset=utf-8",
+	".mjs": "text/javascript; charset=utf-8",
+}
+
+// envLoader follows window.env in env.js and adds metis's stylesheet.
+// env.js is the one page script metis writes. It is a classic script at the
+// end of <body>, so it runs before the deferred app module renders, and it
+// is a same-origin file, so the CSP needs no change.
+const envLoader = `(function () {
+  var l = document.createElement("link");
+  l.rel = "stylesheet";
+  l.href = "` + StylesheetURL + `";
+  document.head.appendChild(l);
+})();
+`
 
 // CSP is the Content-Security-Policy of every response. See
 // docs/architecture.md for why each directive is there.
@@ -156,6 +192,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveEnv(w, r)
 	case p == "/api" || strings.HasPrefix(p, APIPrefix):
 		h.serveAPI(w, r)
+	case strings.HasPrefix(p, OwnPrefix):
+		h.serveOwn(w, r)
 	default:
 		h.serveStatic(w, r)
 	}
@@ -203,6 +241,9 @@ func (h *Handler) serveEnv(w http.ResponseWriter, r *http.Request) {
 		"DUCK_UI_EXTERNAL_API_KEY":    h.key,
 		"DUCK_UI_DUCKDB_WASM_USE_CDN": false,
 		"DUCK_UI_STUN_URLS":           "",
+		// Python cells need Pyodide, which metis does not ship. This base
+		// URL makes them fail at once with a message that says so.
+		"DUCK_UI_PYODIDE_BASE_URL": NoPythonURL,
 	})
 	if err != nil {
 		textError(w, http.StatusInternalServerError, err.Error())
@@ -210,7 +251,29 @@ func (h *Handler) serveEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = fmt.Fprintf(w, "window.env = %s;\n", env)
+	_, _ = fmt.Fprintf(w, "window.env = %s;\n%s", env, envLoader)
+}
+
+// serveOwn serves metis's own files from static/ under OwnPrefix.
+func (h *Handler) serveOwn(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
+		return
+	}
+	name, ok := strings.CutPrefix(path.Clean(r.URL.Path), OwnPrefix)
+	ctype := ownTypes[path.Ext(name)]
+	if !ok || ctype == "" {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := staticFiles.ReadFile("static/" + name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(data)
 }
 
 // serveStatic serves files of the bundle. Paths without a file extension
