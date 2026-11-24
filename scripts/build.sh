@@ -79,7 +79,9 @@ fetch() { # url dest [sha256]
   fi
   if [ ! -s "$2" ]; then
     echo "fetch $1"
-    curl -fsSL --retry 3 -o "$2.part" "$1"
+    # A stalled download (under 1 KB/s for 60 s) aborts with exit 28, which --retry retries.
+    curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+      -o "$2.part" "$1"
     if [ -n "${3:-}" ]; then
       local got
       got="$(sha256 "$2.part")"

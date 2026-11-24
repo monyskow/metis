@@ -56,7 +56,9 @@ for platform in $PLATFORMS; do
   list="$(duckdb_downloads "$VERSION" "$platform")"
   while read -r file url; do
     echo "fetch $url" >&2
-    curl -fsSL --retry 3 -o "$TMP/$platform/$file" "$url"
+    # A stalled download (under 1 KB/s for 60 s) aborts with exit 28, which --retry retries.
+    curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+      -o "$TMP/$platform/$file" "$url"
     echo "$(sha256 "$TMP/$platform/$file")  $platform/$file" >>"$TMP/sums"
   done <<<"$list"
 done
