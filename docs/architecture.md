@@ -1324,3 +1324,292 @@ None of these is committed. Scratch files are in `spike/`.
     so the telemetry ping stays off even if `httpfs` is ever shipped;
     `scripts/smoke.sh` network probe to `extension_directories`; pin
     extension SHA-256 in `versions.env` (side finding above).
+
+## Spike results (Quack)
+
+Checked 2026-11-24 on osx_arm64 (#66): the pinned folder from
+`scripts/build.sh` (v1.5.6) and the trial folder from
+`DUCKDB_VERSION=v2.0.1 scripts/build.sh`, the `quack` and `httpfs`
+extensions downloaded for the spike only, DuckDB-WASM from npm, headless
+Chrome. Scratch files are in `spike/quack/`.
+
+**Verdict: go for Quack as the UI transport on DuckDB 2.x, no-go on
+1.5.x.** A static page on 127.0.0.1 with DuckDB-WASM loads the WASM
+`quack` extension from its own origin, attaches to a local Quack server
+through a same-origin proxy, under the metis CSP, with no request leaving
+the machine. Types arrive intact and 10M rows reach the page in about
+1.5 s. What blocks using it today is the UI, not the protocol:
+
+- Duck-UI v2.5.x can attach a Quack server, but it always installs
+  extensions from `extensions.duckdb.org` (blocked offline), has no way to
+  preconfigure the attachment from `env.js`, and pins a DuckDB-WASM 1.5.5
+  build, which cannot talk to a 2.x server.
+- On 1.5.x the Quack client only reaches the remote `main` schema and has
+  no `CONNECT`, so the catalogs from `sources.sql` (`erp.dbo.x`) are only
+  reachable through `m.query('...')`. Not usable as the metis UI.
+
+Recommended path: a Duck-UI change upstream (see [Paths](#paths)), with
+the metis side done once Duck-UI ships a DuckDB-WASM 2.0.x build. The UI
+then needs no `httpserver`, no Query.Farm repository, no trust file and no
+`-unsigned`, which is most of #58.
+
+### Versions
+
+| | Version | Note |
+|---|---|---|
+| CLI | v1.5.6 `069cc9f9b5`, v2.0.1 `8d78114e90` | |
+| `quack`, native osx_arm64 | v1.5.6: 26 MB; v2.0.1: 46 MB | core extension, loads offline without `.info` |
+| `httpfs`, native osx_arm64 | v1.5.6: 16 MB; v2.0.1: 19 MB | needed by the 2.x server (difference 2) |
+| DuckDB-WASM `1.33.1-dev64.0` (npm) | DuckDB v1.5.5 | `duckdb-eh.wasm` is byte-identical to the one in the Duck-UI v2.4.0 bundle; Duck-UI v2.5.1 and `main` still pin this version |
+| DuckDB-WASM `1.33.1-dev124.0` (npm, published 2026-11-24) | DuckDB v2.0.1 | new bundles `base` and `threads` instead of `mvp`, `eh`, `coi`. The npm `latest` tag still points to `1.33.1-dev57.0` |
+| WASM `quack` | v1.5.5 `wasm_eh` 0.7 MB (`c154811`); v2.0.1 `wasm_eh` 1.45 MB (`3bc63c01f8`) | |
+
+WASM `quack` on extensions.duckdb.org (HTTP status, checked 2026-11-24):
+
+| | `wasm_eh` | `wasm_mvp` | `wasm_threads` |
+|---|---|---|---|
+| v1.5.5, v1.5.6, v2.0.0 | 200 | 200 | 200 |
+| v2.0.1 | 200 | 404 | 200 |
+
+`httpfs` has the same pattern. The 2.0.1 `base` bundle loads extensions
+from the `wasm_eh` path, the `threads` bundle from `wasm_threads`.
+
+### Checklist
+
+| Question (#66) | Result |
+|---|---|
+| Server on 1.5.6 | OK: stdin as metis does it, `LOAD quack; SELECT listen_uri, listen_url FROM quack_serve('quack:127.0.0.1:<port>', token = '<token>')`. Selecting only those columns keeps the token out of the output |
+| Server on 2.0.1 | OK the same way, but only with `httpfs` next to `quack` (difference 2) |
+| `duckdb -serve quack` (2.x) | not usable as is: binds `localhost:9494`, prints a random token on stdout, ends when stdin closes |
+| CLI client, wrong token | `Invalid Input Error: Authentication failed` |
+| 1.5 client to 2.0 server, and back | fails (difference 1). Client and server must have the same major version |
+| WASM `quack` from our own origin | OK on both: `db.open({extensionRepository: '<origin>/ext'})` or `SET custom_extension_repository`. The engine fetches `<repo>/<version>/<wasm platform>/quack.duckdb_extension.wasm` (and `httpfs` on 2.x). Signature checks stay on |
+| Duck-UI's own WASM (v1.5.5) speaks Quack | yes, to a 1.5.6 server. Not to 2.x |
+| WASM `ATTACH` with the network off | OK through a `/quack` proxy on the page origin, strict CSP unchanged. Directly to the engine port it is blocked by `connect-src 'self'`; with the engine origin added to `connect-src` it works too, because Quack answers CORS with `*` |
+| `CONNECT m` in WASM | 2.x: OK, the whole session runs on the server, `other.dbo.t` and `COPY ... TO` work. 1.5.x: `Parser Error: syntax error at or near "CONNECT"` |
+| Type list | identical, see below |
+| 10M rows | 1.44 to 1.46 s (2.0.1), 2.18 to 2.26 s (1.5.5), see below |
+| Headers, token, Duck-UI | see below |
+
+### Headers
+
+- Same origin: the page attaches to `quack:127.0.0.1:<ui-port>`, so the
+  WASM client posts to `http://127.0.0.1:<ui-port>/quack`. A proxy route
+  on the UI server forwards it to the engine. The browser then sends no
+  preflight and needs no CORS header. All Quack traffic is `POST /quack`
+  (requests of 56 B to a few hundred bytes, responses up to 2 MB each in
+  this test; `quack_target_batch_bytes` caps a batch at 32 MiB). `GET
+  /quack` answers a text banner. The spike's Node proxy kept no state and
+  made a new upstream request per call; that worked.
+- COOP and COEP: not needed for the `eh` and `base` bundles (same result
+  with `crossOriginIsolated` false). The `threads` bundle needs them; metis
+  already sends `same-origin` and `credentialless`, and the `threads` run
+  passed with them.
+- The Quack server answers `OPTIONS` with `Access-Control-Allow-Origin:
+  *`, `Allow-Headers: *`, `Allow-Methods: GET, POST, OPTIONS`, and `*` on
+  every response, like httpserver. The proxy must drop those headers, as
+  the `/api/` proxy does today.
+- CSP: unchanged (`connect-src 'self' data: blob:`). The WASM extension
+  files are served from the same origin.
+
+### Token
+
+- The WASM client sends the token once, inside the first `POST /quack`
+  body (the connection request, DuckDB's binary format, the token bytes
+  readable as is). Later requests carry the server's session id, not the
+  token. It is never in a URL or an HTTP header, and the engine logs
+  nothing about it unless `enable_logging('Quack')` is on.
+- Given as a secret (`CREATE TEMPORARY SECRET (TYPE quack, TOKEN ...,
+  SCOPE 'quack:127.0.0.1:<port>')`, then `ATTACH ... (TYPE quack)`), it is
+  not readable through `duckdb_databases()` or `duckdb_secrets()` in the
+  browser engine. Duck-UI does exactly this.
+- The cost: the browser holds a token the engine accepts. Today the
+  browser holds a separate UI key and the `/api/` proxy swaps it for the
+  engine token. With Quack the proxy would have to rewrite the first
+  request body to keep that, which depends on a beta binary format. The
+  engine port also answers CORS `*` and does not check `Host`, so the token
+  and the random port are the only guard against other pages, as with
+  httpserver today. An authentication macro
+  (`quack_authentication_function`) sees only the session id and the two
+  tokens, not headers.
+
+### Type list
+
+The M0 types, as the DuckDB types `mssql` maps them to (a row of maximum
+values, a row of minimum values, a row of NULLs), in a DuckDB table on the
+server. A hash over every column (`md5(concat_ws('|', ...))`, timestamps
+as epoch numbers) computed on the server, in the native CLI client, and in
+the browser after copying the rows into a local temp table: the same three
+hashes on 1.5.6 with WASM 1.5.5 and on 2.0.1 with WASM 2.0.1. `typeof()` in
+the browser gives the server types unchanged (`TIMESTAMP WITH TIME ZONE`,
+`DECIMAL(19,4)`, `DECIMAL(10,4)`, `UUID`, `BLOB`, `VARCHAR` with 100k
+Polish/CJK characters, `TIMESTAMP_NS`, `TIMESTAMP`, `TIME`,
+`DECIMAL(38,10)`, `BOOLEAN`).
+
+Unlike httpserver's JSON, `DECIMAL` stays exact (Arrow `Decimal[38e+10]`).
+What a UI must still handle in JavaScript: Arrow hands `DECIMAL` over as
+the unscaled integer (`9223372036854775807` for `922337203685477.5807`),
+and `TIMESTAMP_NS` as a float of milliseconds, which loses the
+nanoseconds. WASM 1.5.5 casts `TIMESTAMPTZ` to text in UTC (no time zone
+data in that build); 2.0.1 uses the browser's zone. Duck-UI has its own
+decoders for its WASM results (`cellDecoders.ts`); not checked against
+these values.
+
+### Numbers
+
+`SELECT * FROM m.big LIMIT n`, the M0 shape (`bigint`, `int`,
+`decimal(18,2)`, `timestamp`, `varchar`), into an Arrow table in the page
+(`conn.query`), through the proxy, three runs each for 10M. Peak RSS is
+the sum over all Chrome processes of the profile.
+
+| | 1M rows | 10M rows | Peak Chrome RSS, 10M |
+|---|---|---|---|
+| WASM 2.0.1 `base` vs server 2.0.1 | 0.17 s | 1.44 to 1.46 s | 4.45 to 4.47 GB |
+| WASM 1.5.5 `eh` vs server 1.5.6 | 0.23 s | 2.18 to 2.26 s | 3.84 to 4.09 GB |
+
+Idle page with the engine loaded: about 1.3 GB. The 10M result is an Arrow
+table of 509 MB in 4883 batches; about 430 MB crossed the proxy in 104
+requests. The engine stays small: peak RSS 123 MB (1.5.6) and 416 MB
+(2.0.1) while serving these runs, against 2.4 GB for the same row count
+through httpserver in M0 (553 MB of JSON in 8.4 s, which Duck-UI could not
+show). A UI still needs a row limit: the browser holds every row twice
+(WASM heap and Arrow in JS), and 10M rows of five columns are already about
+3 GB above idle.
+
+`count(*)` and `sum()` over `m.big` take 3 to 6 ms: the aggregate runs on
+the server.
+
+### Catalogs and schemas
+
+Server with a second catalog `other` (schema `dbo`, as `ATTACH ... (TYPE
+mssql)` gives) and a schema `s2` in its main file:
+
+| From the browser | 1.5.5 vs 1.5.6 | 2.0.1 vs 2.0.1 |
+|---|---|---|
+| `information_schema.tables` for `m` | empty (Duck-UI asks the server with `quack_query_by_name`) | lists `main`, `s2` and also `dbo.t` from `other`, which then cannot be queried as `m.dbo.t` |
+| `FROM m.s2.t` | `Table with name t does not exist!` | OK |
+| `FROM m.query('FROM other.dbo.t')` | OK | OK |
+| `CONNECT m`, then `FROM other.dbo.t`, `SHOW DATABASES`, `COPY ... TO` | no `CONNECT` | OK; `COPY` writes on the server, relative to its working directory |
+| `USE m`, then unqualified names | OK for `main` | OK |
+| `CREATE TABLE m.w AS ...` | OK | OK |
+
+So the usable shape for metis is `ATTACH` plus `CONNECT` on 2.x: the
+editor's SQL then runs as on the engine, `sources.sql` catalogs included.
+
+### Concurrency and cancel
+
+- Not serialized like httpserver: on 2.0.1 a small query from a second
+  client answered in about 0.2 s (CLI start included) while a 4 s query
+  ran. One long query no longer blocks the UI.
+- Cancel from the page does not work: the WASM worker waits in one
+  synchronous request for the whole query (a 45 s query was a single
+  `POST` of 45.8 s), and `cancelSent()` returned false. Closing the tab, with
+  and without the proxy, did not stop the query on the server; it ran to
+  the end. Quack has `quack_cancel(catalog, connection_id)` on the client
+  side, which this spike did not try (it needs a second engine in the
+  page, or metis calling it). Restart stays the real cancel.
+
+### Offline
+
+- Engine: the 2.0.1 server started under `sandbox-exec` with outbound
+  network denied except loopback and an empty `HOME`; a CLI client in the
+  same sandbox attached, ran `CONNECT` and queries. `HOME` stayed empty. A
+  `curl` to extensions.duckdb.org with the same profile failed, so the
+  profile works.
+- Browser: Chrome was not run under `sandbox-exec` (#56 found it does not
+  start there on this machine). Instead, as `scripts/check-offline-ui.mjs`
+  does: a deny-all proxy for Chrome, the metis CSP, and the DevTools
+  network log of the page and its workers. In every run no page or worker
+  request went to a host other than 127.0.0.1; the proxy saw only Chrome's
+  own background requests (the `CHROME_BACKGROUND` hosts). With the
+  extension repository on the page origin, DuckDB-WASM did not try
+  `extensions.duckdb.org` at all.
+
+### Differences found
+
+1. **No wire compatibility across major versions.** 2.0.1 client to a 1.5.6
+   server: `IO Error: Failed to send message: HTTP Error: Request returned
+   HTTP 500 for HTTP POST to 'http://127.0.0.1:<port>/quack'`. 1.5.6 client
+   to a 2.0.1 server: `Serialization Error: Failed to deserialize: expected
+   end of object, but found field id: 2`. 1.5.5 to 1.5.6 works. The
+   DuckDB-WASM in the UI must move with the engine pin.
+2. **The 2.x server needs `httpfs`.** Without it `quack_serve` fails:
+   ``Invalid Configuration Error:  DuckDB currently has a read-only crypto
+   module loaded. Please ensure httpfs is loaded using `LOAD httpfs`, or for
+   DuckDB database files consider READONLY mode. ...`` With `httpfs` in the
+   extension directory it autoloads and the server starts. So 2.x ships
+   `quack` and `httpfs` (65 MB native on osx_arm64) instead of `httpserver`
+   (46 MB from Query.Farm). 1.5.6 needs only `quack`.
+3. **The WASM `quack` client on 2.x autoloads WASM `httpfs`** (0.8 MB) from
+   the same repository; 1.5.5 does not.
+
+### Paths
+
+Duck-UI v2.5.0 (2026-10-22, PR #76) added "Remote DuckDB (Quack)": a form
+that runs, on the in-browser engine, `INSTALL quack; LOAD quack; CREATE
+OR REPLACE TEMPORARY SECRET ... (TYPE quack, TOKEN ..., SCOPE ...);
+ATTACH 'quack:<host>' AS <alias>` (`src/lib/quack.ts`). The token is
+stored AES-encrypted per profile in IndexedDB and attached again on boot.
+The explorer lists a Quack catalog through `quack_query_by_name`. v2.5.1
+(PR #79) also offers it under "Add connection". There is no `CONNECT`, no
+`env.js` key for it, and the engine is opened with only
+`allowUnsignedExtensions` (`wasmConnection.ts`), so `INSTALL quack` goes to
+extensions.duckdb.org. Both Quack PRs came from the maintainer's own
+branches and were merged within a day; how outside PRs are handled was not
+checked.
+
+What metis needs from the UI, whatever the path:
+
+1. the extension repository on the page origin (one config value);
+2. a Quack attachment from `env.js` (host = the UI origin, token), not
+   stored in IndexedDB, followed by `CONNECT`;
+3. a DuckDB-WASM 2.0.x build, matching the engine.
+
+| Path | What | Rough effort | Risk |
+|---|---|---|---|
+| a. Duck-UI upstream | PR 1: `DUCK_UI_DUCKDB_EXTENSION_REPOSITORY`, passed as `extensionRepository` to `db.open`. PR 2: `DUCK_UI_QUACK_HOST`, `DUCK_UI_QUACK_TOKEN`, `DUCK_UI_QUACK_ALIAS` for a preconfigured attachment, with an option to `CONNECT` to it. Ask the maintainer about the DuckDB-WASM 2.0 bump (bundle names changed, the 2.0 SQL changes) | 0.5 day for PR 1, 1 to 2 days for PR 2 with tests; the WASM 2.0 bump is the maintainer's, timing unknown | upstream acceptance and timing |
+| b. Duck-UI patch at build time | The same changes as a patch on a pinned Duck-UI tag, built from source in `scripts/build.sh` | 1 to 2 days, plus a Node or Bun toolchain in the build (today the release tarball is used as is) and rebasing the patch on each bump | owning a fork; patching the minified chunks instead would be fragile |
+| c. Own minimal UI (#22) | Editor, result grid, catalog tree, on DuckDB-WASM plus `quack`, with `CONNECT` | 2 to 4 weeks for a first usable version | everything Duck-UI does now is ours |
+
+metis side for any of them, once the pin is 2.x: `quack_serve` instead of
+`httpserve_start` in the serve engine; `quack` and `httpfs` in the build
+instead of `httpserver`; the WASM `quack` and `httpfs` for `wasm_eh` (and
+`wasm_threads` if that bundle is used) served from the tool folder under
+the UI origin; a `POST /quack` proxy route (streaming; the 256 MB cap per
+response no longer limits a result, which arrives in many responses);
+`env.js` keys; a new readiness probe (no HTTP query endpoint any more);
+the offline check updated. About 2 to 3 days with tests. This replaces
+code changes 4 to 6 and 10 of "Spike results (DuckDB 2.0.1)" and the
+`-unsigned` work in #58; 1 to 3 and 7 to 9 stay.
+
+Recommendation: path a. Start with PR 1 (small, useful for any offline
+deployment of Duck-UI) and an issue for PR 2 and the WASM 2.0 bump. If
+upstream has not moved by the end of 2026, path b with the same patch,
+since DuckDB 1.5 support ends in March 2027. Path c only if #22 is wanted
+for other reasons.
+
+### Open risks
+
+- Quack is beta: the wire format may change in a 2.0.x patch, and the
+  engine and the WASM build must then move together.
+- DuckDB-WASM 2.0.1 is a dev release from today, not on the npm `latest`
+  tag yet.
+- No cancel from the UI (see above); restart stays the cancel.
+- Browser memory: a result is held in the WASM heap and as Arrow in JS; a
+  UI needs a row limit. Duck-UI's behaviour on 10M rows over Quack was not
+  checked.
+- The UI key separation is lost (see Token).
+- The 2.x catalog listing quirk: tables of other server catalogs are
+  listed under the attachment but cannot be queried that way; with
+  `CONNECT` this does not matter.
+
+### Could not check
+
+- Duck-UI itself against a Quack server under the metis CSP: it would
+  stop at `INSTALL quack` (no setting for the repository), so the page in
+  `spike/quack/www/` stood in for it, with the statements Duck-UI runs.
+- Linux, Windows, Firefox, Safari; Chrome under `sandbox-exec`.
+- SQL Server as the source of the type list: the M0 types were built as
+  the DuckDB types `mssql` returns, which is all the transport sees.
+- `quack_cancel`, reconnects (`quack_enable_reconnects`), and an engine
+  restart while a page is attached.
