@@ -47,6 +47,8 @@ const (
 	fakeFlag      = "-fake-unsigned"
 	fakeFirst     = "SET fake_repositories = true;"
 	fakeNoLoadEnv = "METIS_FAKE_NOLOAD"
+	// The SET allow_extension_repositories line fails when this is set.
+	fakeNoForbidEnv = "METIS_FAKE_NOFORBID"
 )
 
 type fakeEngine struct{}
@@ -165,6 +167,11 @@ func runFake() int {
 		case line == "ATTACH '"+Database+"' AS "+DatabaseName+";":
 			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: locked") {
 				fmt.Fprintln(os.Stderr, "IO Error: Could not set lock on file: Conflicting lock is held in fake")
+				return 1
+			}
+		case line == "SET allow_extension_repositories = 'forbidden';":
+			if _, ok := os.LookupEnv(fakeNoForbidEnv); ok {
+				fmt.Fprintln(os.Stderr, "Invalid Input Error: cannot forbid")
 				return 1
 			}
 		case line == "LOAD httpserver FROM query_farm;":

@@ -181,14 +181,18 @@ func TestStartErrors(t *testing.T) {
 	}{
 		{"sources", "SELECT 1;\n-- fake: fail 1\n", "", []string{"sources.sql failed", "exit status 1", "Catalog Error: boom"}},
 		{"load", "SELECT 1;\n", "", []string{"duckdb failed to load httpserver", "Extension httpserver not found"}},
+		{"forbid", "SELECT 1;\n", "", []string{"duckdb failed to forbid new extension repositories", "cannot forbid"}},
 		{"database", "SELECT 1;\n", "fake: locked", []string{"duckdb failed to open " + Database, "exit status 1", "Conflicting lock"}},
 		{"default", "SELECT 1;\n", "fake: nouse", []string{"duckdb failed to make " + Database + " the default database", "cannot use"}},
 		{"boot", "SELECT 1;\n", "fake: nodetach", []string{"duckdb failed to switch from its boot database to " + Database, "cannot detach"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.name == "load" {
+			switch tt.name {
+			case "load":
 				t.Setenv(fakeNoLoadEnv, "1")
+			case "forbid":
+				t.Setenv(fakeNoForbidEnv, "1")
 			}
 			ws := testWS(t, tt.sources)
 			if tt.db != "" {
@@ -273,8 +277,9 @@ func TestInputOrder(t *testing.T) {
 		"SET temp_directory = ", // the fake preamble
 		".print " + markerPreamble,
 		"LOAD httpserver FROM query_farm;",
-		"SET allow_extension_repositories = 'forbidden';",
 		".print " + markerLoaded,
+		"SET allow_extension_repositories = 'forbidden';",
+		".print " + markerLocked,
 		"DETACH " + DatabaseName + ";",
 		"ATTACH '" + Database + "' AS " + DatabaseName + ";",
 		".read ",

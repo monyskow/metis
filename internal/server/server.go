@@ -269,13 +269,14 @@ func (s *Server) launchLocked(ctx context.Context, port int) error {
 const (
 	markerPreamble = "metis: preamble done"
 	markerLoaded   = "metis: httpserver loaded"
+	markerLocked   = "metis: repositories forbidden"
 	markerBoot     = "metis: boot database detached"
 	markerOpened   = "metis: database opened"
 	markerDatabase = "metis: database attached"
 	markerSources  = "metis: sources done"
 )
 
-var markers = []string{markerPreamble, markerLoaded, markerBoot, markerOpened, markerDatabase, markerSources}
+var markers = []string{markerPreamble, markerLoaded, markerLocked, markerBoot, markerOpened, markerDatabase, markerSources}
 
 var (
 	errBind         = errors.New("API port is taken")
@@ -323,8 +324,9 @@ func (s *Server) input(port int) string {
 		s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
 		".print " + markerPreamble + "\n" +
 		engine.Load("httpserver") + "\n" +
-		"SET allow_extension_repositories = 'forbidden';\n" +
 		".print " + markerLoaded + "\n" +
+		"SET allow_extension_repositories = 'forbidden';\n" +
+		".print " + markerLocked + "\n" +
 		"ATTACH ':memory:' AS " + bootDBName + ";\n" +
 		"USE " + bootDBName + ";\n" +
 		"DETACH " + DatabaseName + ";\n" +
@@ -515,8 +517,10 @@ func (s *Server) startError(p *process) error {
 		return p.exitError("duckdb failed to make " + Database + " the default database")
 	case p.steps.seen(markerBoot):
 		return p.exitError("duckdb failed to open " + Database)
-	case p.steps.seen(markerLoaded):
+	case p.steps.seen(markerLocked):
 		return p.exitError("duckdb failed to switch from its boot database to " + Database)
+	case p.steps.seen(markerLoaded):
+		return p.exitError("duckdb failed to forbid new extension repositories")
 	case p.steps.seen(markerPreamble):
 		return p.exitError("duckdb failed to load httpserver")
 	default:
