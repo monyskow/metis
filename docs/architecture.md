@@ -1351,7 +1351,8 @@ the machine. Types arrive intact and 10M rows reach the page in about
 Recommended path: a Duck-UI change upstream (see [Paths](#paths)), with
 the metis side done once Duck-UI ships a DuckDB-WASM 2.0.x build. The UI
 then needs no `httpserver`, no Query.Farm repository, no trust file and no
-`-unsigned`, which is most of #58.
+`-unsigned`, which is part of #58: changes 4 to 6 and 10, and the
+`-unsigned` work.
 
 ### Versions
 
@@ -1397,8 +1398,8 @@ from the `wasm_eh` path, the `threads` bundle from `wasm_threads`.
   WASM client posts to `http://127.0.0.1:<ui-port>/quack`. A proxy route
   on the UI server forwards it to the engine. The browser then sends no
   preflight and needs no CORS header. All Quack traffic is `POST /quack`
-  (requests of 56 B to a few hundred bytes, responses up to 2 MB each in
-  this test; `quack_target_batch_bytes` caps a batch at 32 MiB). `GET
+  (requests of 56 B to a few hundred bytes, responses up to about 5.3 MB each
+  in this test; `quack_target_batch_bytes` caps a batch at 32 MiB). `GET
   /quack` answers a text banner. The spike's Node proxy kept no state and
   made a new upstream request per call; that worked.
 - COOP and COEP: not needed for the `eh` and `base` bundles (same result
@@ -1592,8 +1593,8 @@ for other reasons.
 
 - Quack is beta: the wire format may change in a 2.0.x patch, and the
   engine and the WASM build must then move together.
-- DuckDB-WASM 2.0.1 is a dev release from today, not on the npm `latest`
-  tag yet.
+- DuckDB-WASM 2.0.1 is a dev release published 2026-11-24, not on the
+  npm `latest` tag yet.
 - No cancel from the UI (see above); restart stays the cancel.
 - Browser memory: a result is held in the WASM heap and as Arrow in JS; a
   UI needs a row limit. Duck-UI's behaviour on 10M rows over Quack was not
