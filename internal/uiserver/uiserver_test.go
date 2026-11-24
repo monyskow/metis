@@ -219,6 +219,16 @@ func TestOwnFiles(t *testing.T) {
 		if !strings.Contains(body, tc.want) {
 			t.Errorf("%s: body lacks %q", tc.path, tc.want)
 		}
+		etag := resp.Header.Get("ETag")
+		if len(etag) < 10 || !strings.HasPrefix(etag, `"`) {
+			t.Errorf("%s: ETag %q", tc.path, etag)
+		}
+		if resp, body := f.do(t, "GET", tc.path, "", withHeader("If-None-Match", etag)); resp.StatusCode != http.StatusNotModified || body != "" {
+			t.Errorf("%s with If-None-Match: %d %q, want 304", tc.path, resp.StatusCode, body)
+		}
+		if resp, _ := f.do(t, "GET", tc.path, "", withHeader("If-None-Match", `"other"`)); resp.StatusCode != 200 {
+			t.Errorf("%s with a stale ETag: %d, want 200", tc.path, resp.StatusCode)
+		}
 		if resp, _ := f.do(t, "HEAD", tc.path, ""); resp.StatusCode != 200 {
 			t.Errorf("HEAD %s: %d", tc.path, resp.StatusCode)
 		}

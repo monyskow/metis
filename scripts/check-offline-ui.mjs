@@ -446,7 +446,7 @@ class UI extends Page {
 
     // A real click on the badge of the SQL cell must not change its type.
     const label = `${badge}?.getAttribute("aria-label") ?? ""`;
-    await this.click(await this.center(`e.title === "Change cell type"`));
+    await this.click(await this.waitFor("cell type badge", `e.title === "Change cell type"`, 10_000));
     await sleep(500);
     const after = await this.eval(label);
     if (!after.startsWith("Cell type sql.")) throw new Error(`UI: a click on the SQL cell type badge changed it: ${after}`);

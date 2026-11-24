@@ -455,7 +455,7 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
      without flags. `Cache-Control: no-store`. After `window.env` it adds
      `<link rel="stylesheet" href="/metis/ui.css">` to the page (see below).
    - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`
-     and `.mjs` only, `no-cache`), which hide Duck-UI's notebook Python
+     and `.mjs` only, `no-cache` with a content-hash ETag), which hide Duck-UI's notebook Python
      cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
      offline and under this CSP they always fail. Duck-UI v2.4.0 has no
      setting to turn them off, and metis does not patch the bundle or ship

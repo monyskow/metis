@@ -6,6 +6,7 @@
 package uiserver
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
@@ -22,6 +23,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/monyskow/metis/internal/server"
 )
@@ -271,9 +273,13 @@ func (h *Handler) serveOwn(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// A content-hash ETag, as for bundle files, so a reload gets a 304.
+	// ServeContent answers If-None-Match and HEAD.
+	sum := sha256.Sum256(data)
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(data)
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:16])+`"`)
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
 }
 
 // serveStatic serves files of the bundle. Paths without a file extension
