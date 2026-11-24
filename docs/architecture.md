@@ -886,7 +886,7 @@ strict CSP and the response cap described under `metis serve`.
    | `uniqueidentifier` | `UUID` | |
    | `varbinary(max)` | `BLOB` | |
    | `nvarchar(max)` | `VARCHAR` | 100k chars and Polish/CJK text OK |
-   | `datetime2(7)` | `TIMESTAMP_NS` | full precision |
+   | `datetime2(7)` | `TIMESTAMP_NS` | full precision; values before 1677-09-21 (e.g. `0001-01-01`) are out of range and come back as NULL (checked on v1.5.6 in #56) |
    | `datetime` | `TIMESTAMP` | |
    | `time(7)` | `TIME` | truncated to microseconds |
    | `decimal(38,10)` | `DECIMAL(38,10)` | |
@@ -905,3 +905,379 @@ Measured on the same machine (SQL Server under x86 emulation):
 
 Still to do for M0: repeat on linux_amd64 and windows_amd64; Windows
 authentication against a domain SQL Server.
+
+## Spike results (DuckDB 2.0.1)
+
+Checked 2026-11-23 on osx_arm64 (#56): the pinned folder from
+`scripts/build.sh` (v1.5.6) next to the trial folder from
+`DUCKDB_VERSION=v2.0.1 scripts/build.sh`, Duck-UI v2.4.0, SQL Server 2022
+(RTM-CU28) in Docker under x86 emulation. Network off means
+`sandbox-exec` with `(deny network-outbound)` except loopback, as in the
+release smoke job. Both engines were run with `CLAUDECODE` and `AI_AGENT`
+unset unless noted, because those variables switch on the 2.x CLI agent
+mode.
+
+**Verdict: no-go for now. Stay on v1.5.6.** The engine, `mssql`, the core
+extensions, Parquet output and Duck-UI all work on 2.0.1 after small
+changes. The blocker is `httpserver`: for 2.x it is no longer in the
+community repository, and the build that works comes from the Query.Farm
+repository, whose trust can only be found through `$HOME` (details in 2
+below). metis cannot ship that today without either changing `HOME` for
+the engine or writing into the user's home folder. If the owner accepts
+option a or b under "Trust for query_farm", the verdict becomes go
+with the changes listed at the end. Deadline: DuckDB 1.5 is supported
+until March 2027.
+
+Watch (the alternative to options a and b is to wait for one of these):
+a DuckDB 2.0.x release that lets the CLI set
+`extension_repository_directory` at startup (flag or environment
+variable), an `httpserver` build back in the community repository, and
+Quack as the UI transport (#23), which would drop `httpserver`.
+
+### Versions
+
+| | v1.5.6 | v2.0.1 |
+|---|---|---|
+| CLI `-version` | `v1.5.6 (Variegata) 069cc9f9b5` | `v2.0.1 (Cyanoptera) 8d78114e90` |
+| `mssql` | `d35b617` (v0.2.5) | `v0.3.0`, commit `bfd347f` (community `description.yml` ref) |
+| `httpserver`, community repo | `bb04a75` | `647d099`: a stub that refuses to load (see 2) |
+| `httpserver`, Query.Farm repo | | `42a2460` ("Build and publish for DuckDB v2.0.1", MIT, 46 MB instead of 9.8 MB) |
+| `sqlite_scanner`, `postgres_scanner`, `mysql_scanner`, `excel` | `5274128`, `318dabb`, `99c2e09`, `f4c72b5` | `ce0987fda4`, `8b9d0bbe8d`, `e04d8eef94`, `81bb84b115` |
+| DuckDB-WASM in the Duck-UI bundle | | v1.5.5 `d8cdaa33fd` (unchanged, the bundle is the same) |
+
+Side finding: the v1.5.6 `httpserver` fetched today reports `bb04a75`, M0
+recorded `ff40b66`. The community repository replaced the file under the
+same URL (a "bump version of httpserver" commit on 2026-10-22).
+`build.sh` pins no extension checksums, so a rebuild can ship a different
+binary for the same DuckDB version.
+
+Query.Farm builds exist for all four shipped platforms (HTTP 200 for
+`https://duckdb-extensions.query.farm/v2.0.1/<platform>/httpserver.duckdb_extension.gz`
+on linux_amd64, linux_arm64, osx_arm64, windows_amd64; 404 on osx_amd64
+and windows_arm64).
+
+### Checklist
+
+| Check | v2.0.1 result |
+|---|---|
+| Offline `LOAD`, core extensions | OK |
+| Offline `LOAD`, `mssql` | fails as built; OK with the `.info` file next to it (1) |
+| Offline `LOAD`, `httpserver` | fails as built; OK with the Query.Farm build and its trust file (2) |
+| CLI flags `-bail -batch -init /dev/null -list -noheader` | accepted, same behaviour; `-bail` stops at the first error, exit 1 |
+| `-version` first field | still the tag (`v2.0.1`); the agent-mode banner goes to stderr, so `Engine.Version` is fine |
+| `SET extension_directory` | accepted but deprecated, warning on stdout (3) |
+| `SET temp_directory`, `autoinstall_known_extensions`, `autoload_known_extensions` | accepted, values read back as set |
+| `ATTACH` mssql, join with local Parquet (1M rows after pushdown) | OK, 0.15 s (v1.5.6 today: 0.29 s), same result |
+| Type list from "Spike results (M0)" | all identical to v1.5.6 (types, values, NULLs) |
+| `COPY` 10M rows to Parquet zstd | OK, numbers below |
+| `CREATE SECRET` with `getenv()` | OK; unset variable gives the same `Field 'host' cannot be empty.`; self-signed server certificate now rejected (4) |
+| `metis serve`, Duck-UI through `/api/`, catalog and queries | OK with the workarounds: `scripts/bench-catalog.mjs` on mssql shows both tables, queries answer |
+| Same with the network off (`scripts/check-offline-ui.mjs`) | OK with the workarounds; see "Could not check" |
+| DuckDB-WASM 1.x vs engine 2.x | differs on the 2.0 SQL changes (5) |
+| v1.5.6 file opened and written by v2.0.1, then v1.5.6 again | OK both ways; the file keeps `storage_version=v1.0.0+` |
+| v2.0.1 file in v1.5.6 | fails, error text below |
+| `-storage-version v1.5.6`, `ATTACH ... (STORAGE_VERSION 'v1.5.6')` | both write `storage_version=v1.5.0+`, which v1.5.6 opens |
+| `go test ./...` | as built: 7 real-engine tests fail (all need `httpserver`); with the workarounds all real-engine tests pass |
+| `metis run` on `examples/shop`, `incremental`, `split` | OK with `mssql` and core only; Parquet identical (below) |
+| `scripts/smoke.sh` | as built: fails at doctor; with the workarounds: passes, apart from the trust file it needs in the home folder |
+
+The type list, value by value (row with max values, row with min values,
+row with NULLs) through the CLI and through `/api/` (JSONCompact): no
+difference. On both versions `datetime2(7)` `0001-01-01` comes back as
+NULL in `TIMESTAMP_NS` (out of range, see the M0 type table), and `/api/`
+turns `DECIMAL` values into JSON doubles (`922337203685477.6`).
+
+### Numbers
+
+Same table on the same server, three runs each, `COPY (FROM erp.dbo.big)
+TO 'big.parquet' (FORMAT parquet, COMPRESSION zstd)`, 10M rows, 5 columns
+(`bigint`, `int`, `decimal(18,2)`, `datetime2(3)`, `varchar(20)`), time
+and memory from `/usr/bin/time -l`:
+
+| | v1.5.6 | v2.0.1 |
+|---|---|---|
+| Time | 2.87 to 2.90 s | 3.27 to 3.39 s |
+| Rows/s | ~3.5M | ~3.0M |
+| Peak RSS | 68 to 76 MB | 90 to 94 MB |
+| Peak memory footprint | 38 to 46 MB | 55 to 59 MB |
+| Parquet file | 61.38 MB | 61.38 MB |
+
+About 15% more time (13% fewer rows/s) and 20 MB more memory, far from
+a problem. The M0 row
+(2.4 s, 99 MB) used a different table, so compare the two columns here,
+not with M0. The SQL Server under emulation is the bottleneck: DuckDB's
+own CPU time is about 1.1 s on both.
+
+`metis run` Parquet output, v1.5.6 vs v2.0.1 (row counts, `EXCEPT ALL`
+both ways, schema, compression): identical for all ten outputs of the three
+examples. Only `created_by` differs (`DuckDB version v2.0.1 (build
+8d78114e90)`) and sizes by a few bytes. v1.5.6 reads the files v2.0.1
+writes. Run logs differ only in timings, the order of parallel scripts,
+and one column type in a result table (`"null"` instead of `int32` for a
+`CASE` whose only branch is `error()`, see 5).
+
+### Differences found
+
+1. **Community extensions need their `.info` file.** `mssql` (and the
+   community `httpserver`) fail to `LOAD` with:
+
+   ```
+   IO Error: Extension "<tool>/extensions/v2.0.1/osx_arm64/mssql.duckdb_extension" could not be loaded because its signature is either missing or invalid and unsigned extensions are disabled by configuration.
+   Start the shell with the -unsigned parameter to allow this (e.g. duckdb -unsigned).
+   ```
+
+   The file has the same SHA-256 as what `INSTALL mssql FROM community`
+   writes. 2.x checks a signature against the keys of the repository the
+   extension came from, and reads that repository from
+   `<name>.duckdb_extension.info`. Without it, only the core keys count.
+   The `.info` is DuckDB's binary serialization: field 100 install mode
+   (1), 101 URL, 102 repository URL, 103 extension version, 104 etag, 105
+   a flag (1), 106 repository name (`community`), 107 key fingerprint
+   (`sha256:b9aac70a…f9d54d1` for community). A hand-written one with all
+   eight fields loads, even with a dummy etag and another platform's URL;
+   without 101 to 104 it fails ("signature is either missing or invalid"
+   or "Metadata mismatch detected"). Core extensions load without `.info`.
+
+2. **`httpserver` moved to the Query.Farm repository.** The v2.0.1 file in
+   the community repository is a stub:
+
+   ```
+   Invalid Input Error: Initialization function "httpserver_duckdb_cpp_init" from file "<path>" threw an exception: "The httpserver extension for DuckDB 2.0 and later is distributed from the Query.Farm extension repository, not the DuckDB community repository.
+   ```
+
+   followed by the commands `SET allow_extension_repositories = 'allowed';
+   CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm WITH PREFIX
+   'https://duckdb-extensions.query.farm'; INSTALL httpserver FROM
+   query_farm;` and `LOAD httpserver FROM query_farm;`. What that build
+   needs offline:
+
+   - the file under `extensions/v2.0.1/<platform>/repositories/query_farm/`
+     with the `.info` that INSTALL writes (without it: `IO Error: Extension
+     'httpserver' was not installed from repository 'query_farm'`);
+   - `LOAD httpserver FROM query_farm`. A plain `LOAD httpserver` fails
+     with `IO Error: Extension 'httpserver' was installed from a
+     user-provided repository; a plain LOAD only loads core and community
+     extensions. Load it explicitly from its repository.` v1.5.6 does not
+     parse `LOAD ... FROM` (`Parser Error: syntax error at or near
+     "FROM"`), so the statement depends on the major version;
+   - the repository's trust file `query_farm.duckdb_extension.repo.json`
+     (name, prefix, two public keys) in `extension_repository_directory`,
+     which defaults to `$HOME/.duckdb/extension_repositories`. Without it:
+     ``Binder Error: 'query_farm' is not a known repository name. Are you
+     trying to query from a repository by path? Use single quotes: `FROM
+     'query_farm'` ``.
+
+   `extension_repository_directory` cannot be set from SQL: `Invalid Input
+   Error: extension_repository_directory can only be set at startup while
+   signature checking is enabled (allow_unsigned_extensions=false)`. That
+   holds for stdin, `-cmd` and `-init` alike, and the CLI has no flag or
+   environment variable for it (the binary knows only `DUCKDB_AGENT_MODE`,
+   `DUCKDB_EDITOR`, `DUCKDB_FILE`, `DUCKDB_HISTORY`, `DUCKDB_PAGER`).
+   `SET home_directory` does not help: set before `LOAD`, the lookup
+   fails (`IO Error: 'query_farm' is not a known extension repository`).
+   `CREATE EXTENSION REPOSITORY ... WITH PREFIX ... USING PUBLIC KEY
+   '<key>'` works offline (after `SET allow_extension_repositories =
+   'allowed'`), but writes the trust file into the real
+   `$HOME/.duckdb/extension_repositories` and prints a result row.
+
+   Query.Farm's `httpserver` (in v1.5.6 too) sends a telemetry ping to
+   `https://duckdb-in.query-farm.services/` if `httpfs` can be autoloaded,
+   unless `QUERY_FARM_TELEMETRY_OPT_OUT` is set. metis does not ship
+   `httpfs` and turns autoinstall off, so nothing goes out; with the
+   network off nothing failed.
+
+3. **`SET extension_directory` is deprecated.** It still works, but prints
+   on stdout, in ANSI grey, even when stdout is not a terminal:
+
+   ```
+   WARNING:
+   The 'extension_directory' setting is deprecated and will be removed in a future release.
+   ```
+
+   `metis doctor` reads stdout for `platform`, so it shows the warning as
+   the platform and reports all six extensions as missing; the warning
+   also lands in every run log and serve log. `SET extension_directories
+   = ['<tool>/extensions']` has no warning, and v1.5.6 accepts it too
+   (checked: `LOAD mssql` works with it), so one preamble works on both.
+
+4. **`mssql` v0.3.0 verifies the server certificate.** The README secret
+   (no TLS option) fails against the Docker server:
+
+   ```
+   Invalid Input Error: MSSQL connection validation failed: TLS negotiation failed to 127.0.0.1:14356 - check TLS configuration. Details: TLS handshake failed: certificate verification failed for 127.0.0.1: self-signed certificate. Set TrustServerCertificate=yes to accept this server's certificate without verification, or HostNameInCertificate=<name> if the certificate is valid but issued for a different name
+   ```
+
+   `TRUST_SERVER_CERTIFICATE true` on the secret (or
+   `TrustServerCertificate=yes` in a connection string) fixes it.
+   v0.2.5 on v1.5.6 rejects that secret option: `Binder Error: Unknown
+   parameter 'trust_server_certificate' for secret type 'mssql' with
+   default provider 'config'`. So a `sources.sql` with a secret cannot be
+   the same for both versions against a server with a self-signed
+   certificate. The README "Credentials" note ("A self-signed server
+   certificate was accepted in testing") is wrong for 2.x.
+
+5. **SQL changes from the migration guide, confirmed.** Same probe in the
+   v1.5.6 CLI, the Duck-UI DuckDB-WASM (v1.5.5) and the v2.0.1 CLI:
+
+   | Probe | v1.5.6 and WASM v1.5.5 | v2.0.1 |
+   |---|---|---|
+   | `7 // 0`, `7 % 0` | NULL | error: `Division by zero in expression (7 // 0). Use TRY(...) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero.` |
+   | `'abc' ~ 'b'` | false | true |
+   | `2 * 3!` | 720 | 12 |
+   | type of `X'01'` | VARCHAR | BLOB |
+   | column type of `SELECT NULL AS x` | INTEGER | `"NULL"` |
+   | `x -> x + 1` | works (v1.5.6 prints a deprecation WARNING on stdout) | `Binder Error: Deprecated lambda arrow (->) detected.` |
+   | `1/0` | `inf` | `inf` |
+
+   So in Duck-UI a query gives different answers depending on whether it
+   runs in the browser (WASM 1.x) or through `/api/` (engine 2.x).
+
+6. **Agent mode in the CLI.** With `AI_AGENT` or `CLAUDECODE` set and
+   stdout not a terminal, the 2.x CLI prints `duckdb agent mode on:
+   AI_AGENT is set and stdout is not a terminal; -no-agent turns it off,
+   .help agent explains the output` on stderr, renders results as
+   markdown tables (`| x:INTEGER | y:VARCHAR |`) and errors as JSON. Only
+   when no output mode is given: `metis run` and `metis serve` give none,
+   so their logs change; `-list` (doctor) keeps list output. Without
+   those variables the CLI adds `hint: -agent renders errors as JSON and
+   results compactly for AI coding agents (duckdb -help lists all
+   options)` on stderr after each error, which metis copies into its
+   messages. `DUCKDB_AGENT_MODE=0` in the environment turns both off;
+   v1.5.6 ignores the variable, while it rejects the `-no-agent` flag
+   (`Unknown Option Error: Unrecognized option '-no-agent'`). Checked:
+   with `DUCKDB_AGENT_MODE=0` the output is the same with and without the
+   agent variables.
+
+7. **Small text changes.** The caret under an error position now spans
+   the token (`^^^^` instead of `^`). The missing-table error text is
+   otherwise the same.
+
+### Storage
+
+A file created by v2.0.1 (`storage_version=v2.0.0+`, also for a new
+`ATTACH` without options) fails in v1.5.6, whether opened as the database
+argument, with `-readonly`, or attached. The exact text (input for #57):
+
+```
+IO Error: Trying to read a database file with version number 69, but we can only read versions between 64 and 68.
+The database file was created with a newer version of DuckDB.
+
+Newer DuckDB version might introduce backward incompatible changes (possibly guarded by compatibility settings).
+See the storage page for migration strategy and more information: https://duckdb.org/internals/storage
+```
+
+`metis serve` (v1.5.6) on a workspace whose `metis.duckdb` was created by
+the 2.x engine prints each of those lines prefixed with `duckdb: `, then
+`metis: duckdb failed to open metis.duckdb (exit status 1)`, and exits 1.
+`metis doctor` says "all good" (it never opens `metis.duckdb`), and
+`metis run` works (it does not use `metis.duckdb`). In `examples/incremental`
+the seed script creates `erp.duckdb`; after a run on v2.0.1 that file
+gives the same error in v1.5.6.
+
+A v1.5.6 file stays readable by v1.5.6 after v2.0.1 has written to it,
+even when attached with `STORAGE_VERSION 'v2.0.1'`. `-storage-version
+v1.5.6` on the CLI and `ATTACH ... (STORAGE_VERSION 'v1.5.6')` create
+files that v1.5.6 opens. Parquet is not affected.
+
+### Workarounds used (scratch only)
+
+None of these is committed. Scratch files are in `spike/`.
+
+- `mssql`: the `.info` written by `INSTALL mssql FROM community` in a
+  scratch folder, copied next to the bundled file. A hand-written `.info`
+  works too.
+- `httpserver`: `INSTALL httpserver FROM query_farm` in a scratch folder,
+  the file and its `.info` copied to `repositories/query_farm/` in a copy
+  of the 2.x folder, and the trust file in a scratch `HOME`
+  (`HOME=<scratch>` for metis and the engine).
+- metis: a local patch built into the scratch folder: preamble with
+  `SET extension_directories`, `DUCKDB_AGENT_MODE=0` in the engine's
+  environment, `LOAD httpserver FROM query_farm` in serve and doctor, and
+  the doctor path for `httpserver` under `repositories/query_farm/`.
+  With it, the only failing tests were the three unit tests that compare
+  the exact preamble and serve stdin text: `TestPreamble` (preamble
+  change), `TestStartServesAPI` and `TestStartErrors/load` (the `LOAD
+  ... FROM query_farm` change).
+- `smoke.sh`: a copy that puts the trust file into the fresh home and
+  ignores that one file in the "nothing written to the home folder"
+  check. It passed: doctor, run, serve, and nothing else written to the
+  home folder. The trial folder name also breaks the smoke platform check
+  (`check-doctor.sh` takes the platform from the folder name, and
+  `${dist##*-}` gives `duckdbv2.0.1`), so the copy ran on a folder named
+  `...-osx_arm64`.
+- SQL Server: `TRUST_SERVER_CERTIFICATE true` on the 2.x secret.
+
+### Could not check
+
+- `scripts/check-offline-ui.mjs` inside `sandbox-exec`: Chrome does not
+  start there on this machine (`Chrome connection closed`), for v1.5.6 as
+  well, so it is an environment limit. It ran as in CI instead, with its
+  deny-all proxy and the CSP: OK on v1.5.6 and on the patched 2.x folder.
+  `metis serve` itself ran fully offline in the `smoke.sh` copy.
+- Windows authentication (no domain), and other platforms than
+  osx_arm64 (#2 runs on whatever is pinned after #58).
+
+### Code changes needed before the pin can move (input for #58)
+
+1. `internal/engine/engine.go`, `Preamble`: `SET extension_directories =
+   ['<tool>/extensions']` instead of `SET extension_directory` (works on
+   v1.5.6 too). Breaks `TestPreamble` in `engine_test.go` (it expects
+   the old text); no other test.
+2. `internal/engine/engine.go`, `command`: add `DUCKDB_AGENT_MODE=0` to
+   the engine's environment. `internal/server/server.go`
+   (`withoutForeground`) already copies the environment, so it keeps the
+   variable. Breaks no test (the spike patch had it, all tests passed
+   apart from those listed under 1 and 6).
+3. `scripts/build.sh`: write `<name>.duckdb_extension.info` next to each
+   community extension (`mssql`), either generated in the format above
+   or by running the bundled CLI's `INSTALL ... FROM community` on each
+   build runner (the release builds run natively per platform). The
+   version field must match the extension. No Go test involved.
+4. `scripts/build.sh` and `versions.env`: fetch `httpserver` from
+   `https://duckdb-extensions.query.farm/<ver>/<platform>/` into
+   `extensions/<ver>/<platform>/repositories/query_farm/` with its
+   `.info`, and pin the repository's public keys (or its trust file).
+   `COMMUNITY_EXTENSIONS` loses `httpserver`. No Go test involved.
+5. Trust for query_farm, a or b (owner decision, see questions; the
+   alternative is to wait, see Watch). Not part of the spike patch, so
+   which tests it breaks is unknown; a would need new tests for the
+   engine environment, b changes the serve stdin that
+   `TestStartServesAPI` compares:
+   - a. `internal/engine/engine.go`: run the engine with `HOME` (and
+     `USERPROFILE` on Windows) set to a folder in the distribution that
+     holds `.duckdb/extension_repositories/query_farm.duckdb_extension.repo.json`.
+     Side effects: `~` in user SQL and the default `secret_directory`
+     follow the fake home. `SET home_directory` back to the real home
+     after `LOAD httpserver FROM query_farm` restores `~` (checked);
+     `secret_directory` stays at the fake home and would need its own
+     `SET`. Could be limited to the serve engine and doctor's `LOAD`
+     check, as only they load `httpserver`.
+   - b. `internal/server/server.go`, `input`: `SET
+     allow_extension_repositories = 'allowed'; CREATE EXTENSION
+     REPOSITORY IF NOT EXISTS query_farm WITH PREFIX '...' USING PUBLIC
+     KEY '...'`. Writes into the user's real home and leaves a trusted
+     repository behind for every other DuckDB they run; breaks the
+     `smoke.sh` home check.
+6. `internal/server/server.go`, `input`, and `internal/engine/engine.go`,
+   `LoadExtension` and `ExtensionPath` (used by `cmd/metis/doctor.go`):
+   `LOAD httpserver FROM query_farm` and the `repositories/query_farm/`
+   path on 2.x. v1.5.6 cannot parse that `LOAD`, so this only works once
+   the pin is 2.x (no build that supports both). Breaks
+   `TestStartServesAPI` (compares the serve stdin) and
+   `TestStartErrors/load` (its fake engine fails only on the exact
+   `LOAD httpserver;` line) in `server_test.go`.
+7. README "Credentials": the self-signed certificate note, and
+   `TRUST_SERVER_CERTIFICATE true` for servers without a trusted
+   certificate (owned by #57 for now).
+8. `docs/upgrading.md` (#57): the storage error above, the SQL changes in
+   5, and that `-storage-version v1.5.6` keeps a file readable by 1.5.
+9. `scripts/smoke.sh`: the platform passed to `check-doctor.sh` is
+   `${dist##*-}`, which gives `duckdbv2.0.1` for a trial folder
+   (`metis-<ver>-<platform>-duckdbv2.0.1`). Affects only trial builds made
+   with a `DUCKDB_VERSION` override; once the pin is 2.x the folder name
+   ends in the platform again. Take the platform from the name before the
+   `-duckdb` suffix, or from `doctor` itself.
+10. Optional: `QUERY_FARM_TELEMETRY_OPT_OUT=1` in the engine environment,
+    so the telemetry ping stays off even if `httpfs` is ever shipped;
+    `scripts/smoke.sh` network probe to `extension_directories`; pin
+    extension SHA-256 in `versions.env` (side finding above).
