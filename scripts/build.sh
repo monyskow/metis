@@ -258,6 +258,8 @@ cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt"
 
 LDFLAGS="-s -w -X main.version=$VERSION"
 LDFLAGS="$LDFLAGS -X github.com/monyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
+# metis doctor compares the shipped trust file with this.
+LDFLAGS="$LDFLAGS -X main.trustSHA256=$QUERY_FARM_TRUST_SHA256"
 CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$ARCH" \
   go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/metis$EXE" ./cmd/metis
 
