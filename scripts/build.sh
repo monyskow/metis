@@ -165,6 +165,7 @@ if [ ! -f "$SUMS" ]; then
   echo "WARNING: run scripts/update-checksums.sh $DUCKDB_VERSION to pin them." >&2
 fi
 mkdir -p "$CACHE"
+downloads="$(duckdb_downloads "$DUCKDB_VERSION" "$PLATFORM")"
 while read -r file url; do
   want=""
   if [ "$VERIFY" = 1 ]; then
@@ -175,7 +176,7 @@ while read -r file url; do
     fi
   fi
   fetch "$url" "$CACHE/$file" "$want"
-done < <(duckdb_downloads "$DUCKDB_VERSION" "$PLATFORM")
+done <<<"$downloads"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM"

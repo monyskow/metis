@@ -53,7 +53,14 @@ duckdb_checksum_file() { # version
 }
 
 # Prints the value for <platform>/<file> from a checksum file, or nothing.
+# Fails when the file lists it more than once.
 # A CR is dropped in case a Windows checkout converted the line endings.
 duckdb_checksum() { # checksum-file platform file
-  awk -v f="$2/$3" '{ sub(/\r$/, "") } $2 == f { print $1 }' "$1"
+  awk -v f="$2/$3" -v sums="$1" '
+    { sub(/\r$/, "") }
+    $2 == f { n++; v = $1 }
+    END {
+      if (n > 1) { print sums ": " f " is listed " n " times" > "/dev/stderr"; exit 1 }
+      if (n == 1) print v
+    }' "$1"
 }
