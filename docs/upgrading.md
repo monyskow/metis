@@ -181,6 +181,22 @@ query can give a different answer depending on where it runs.
 The API also returns typed JSON now: numbers as JSON numbers, not
 strings, in every format.
 
+### Environment variables metis clears
+
+Every DuckDB process metis starts (`metis run`, `metis serve`,
+`metis doctor`) runs without these variables, because they change how
+the bundled DuckDB or its extensions behave:
+
+| Variable | Read by |
+|---|---|
+| `DUCKDB_AGENT_MODE` (set to `0` instead) | DuckDB CLI |
+| `DUCKDB_EDITOR`, `DUCKDB_FILE`, `DUCKDB_HISTORY`, `DUCKDB_PAGER` | DuckDB CLI |
+| `DUCKDB_HTTPSERVER_BASEPATH`, `DUCKDB_HTTPSERVER_DEBUG`, `DUCKDB_HTTPSERVER_FOREGROUND`, `DUCKDB_HTTPSERVER_SYSLOG` | httpserver |
+| `QUERY_FARM_TELEMETRY_OPT_OUT` (set to `1` instead) | httpserver |
+
+All other variables reach DuckDB as before, so `getenv('ERP_PASS')` in
+`sources.sql` works, also for a name that starts with `DUCKDB_`.
+
 ### `-unsigned` in the process list
 
 `metis serve` starts its engine as `duckdb ... -unsigned ...`, and

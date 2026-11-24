@@ -429,8 +429,10 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    before DuckDB binds, metis retries with a new port. Auth is the
    `X-API-Key` header, which is what Duck-UI sends when an API key is
    configured. The token travels on stdin, never on the command line.
-   - Every `DUCKDB_*` variable is removed from the engine's environment
-     (`engine.Environ`), and `DUCKDB_AGENT_MODE=0` and
+   - The variables the bundled CLI and extensions read (`engine.EngineEnv`,
+     found in the shipped binaries) are removed from the engine's
+     environment (`engine.Environ`); other ones, also a user's own
+     `DUCKDB_*` for `getenv()`, stay. `DUCKDB_AGENT_MODE=0` and
      `QUERY_FARM_TELEMETRY_OPT_OUT=1` are set: the first keeps the 2.x CLI
      out of its agent output mode, the second keeps httpserver from its
      telemetry ping. Among the removed ones is
