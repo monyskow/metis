@@ -46,6 +46,34 @@ func wantLine(t *testing.T, out, want string) {
 	}
 }
 
+func TestDoctorRepositories(t *testing.T) {
+	repo := t.TempDir()
+	eng := &engine.Engine{RepoDir: repo}
+	run := func() (bool, string) {
+		var out strings.Builder
+		row := func(k, v string) { fmt.Fprintf(&out, "%-12s %s\n", k, v) }
+		sub := func(k, v string) { fmt.Fprintf(&out, "  %-18s %s\n", k, v) }
+		ok := doctorRepositories(eng, row, sub)
+		return ok, out.String()
+	}
+	ok, out := run()
+	if ok {
+		t.Errorf("ok without the trust file:\n%s", out)
+	}
+	wantLine(t, out, "query_farm         MISSING")
+	wantLine(t, out, "-unsigned")
+
+	if err := os.WriteFile(filepath.Join(repo, "query_farm.duckdb_extension.repo.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ok, out = run()
+	if !ok {
+		t.Errorf("not ok with the trust file:\n%s", out)
+	}
+	wantLine(t, out, "trust        "+repo)
+	wantLine(t, out, "query_farm         ok")
+}
+
 func TestDoctorDatabaseMissing(t *testing.T) {
 	root := t.TempDir()
 	// No engine is needed: a missing file is never opened.

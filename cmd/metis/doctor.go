@@ -106,7 +106,29 @@ func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v st
 		}
 		sub(name, "ok")
 	}
+	ok = doctorRepositories(eng, row, sub) && ok
 	return ok, true
+}
+
+// unsignedNote explains the -unsigned that metis serve's duckdb shows in the
+// process list (see engine.Repositories and docs/upgrading.md).
+const unsignedNote = "metis serve runs duckdb with -unsigned only to point it at this folder;" +
+	" its first SQL turns unsigned extensions off, before any extension loads"
+
+// doctorRepositories reports the trust files of the user-provided
+// repositories. httpserver's LOAD check above already used them.
+func doctorRepositories(eng *engine.Engine, row, sub func(k, v string)) bool {
+	row("trust", eng.RepoDir)
+	ok := true
+	file := filepath.Join(eng.RepoDir, engine.QueryFarm+".duckdb_extension.repo.json")
+	if _, err := os.Stat(file); err != nil {
+		sub(engine.QueryFarm, "MISSING: "+err.Error())
+		ok = false
+	} else {
+		sub(engine.QueryFarm, "ok")
+	}
+	sub("note", unsignedNote)
+	return ok
 }
 
 func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v string)) bool {

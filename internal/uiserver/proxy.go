@@ -92,8 +92,8 @@ func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
 }
 
 func (h *Handler) modifyResponse(resp *http.Response) error {
-	// httpserver answers CORS with "*". The UI is same-origin and no other
-	// site may read API responses.
+	// httpserver may send CORS headers (its 1.5 builds answer "*"). The UI
+	// is same-origin and no other site may read API responses.
 	for k := range resp.Header {
 		if strings.HasPrefix(k, "Access-Control-") {
 			resp.Header.Del(k)

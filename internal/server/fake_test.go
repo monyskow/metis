@@ -22,7 +22,6 @@ import (
 //
 //	-- fake: fail 3                (stderr "Catalog Error: boom", exit 3)
 //	-- fake: sleep 200ms           (while reading the file)
-//	-- fake: noload                (LOAD httpserver fails)
 //	-- fake: bindfail <file>       (first start only: httpserve_start fails)
 //	-- fake: bindfailtimes N <file> (httpserve_start fails while <file> has < N bytes)
 //	-- fake: print N               (N lines of stdout noise)
@@ -36,12 +35,23 @@ import (
 // folder). ATTACH of metis.duckdb fails like a locked file when
 // metis.duckdb holds "fake: locked", DETACH of the boot file fails when it
 // holds "fake: nodetach", and USE metis fails when it holds "fake: nouse".
+// It must get fakeFlag (from Repositories) and stdin must start with
+// fakeFirst. LOAD httpserver comes before sources.sql, so it fails when
+// fakeNoLoadEnv is set in the test's environment.
 //
 // The API answers POST with 200 when X-API-Key matches, 401 otherwise. A
 // "SELECT '<x>' AS metis_ready" query gets <x> back, like DuckDB would.
 const fakeEnv = "METIS_FAKE_DUCKDB"
 
+const (
+	fakeFlag      = "-fake-unsigned"
+	fakeFirst     = "SET fake_repositories = true;"
+	fakeNoLoadEnv = "METIS_FAKE_NOLOAD"
+)
+
 type fakeEngine struct{}
+
+func (fakeEngine) Repositories() (flag, sql string) { return fakeFlag, fakeFirst + "\n" }
 
 func (fakeEngine) Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestHelperProcess$"}, args...)...)
@@ -73,13 +83,22 @@ func runFake() int {
 		fmt.Fprintln(os.Stderr, "fake: expected tmp/engine-*/"+DatabaseName, "(relative) as last argument, got", os.Args)
 		return 94
 	}
+	if os.Args[len(os.Args)-2] != fakeFlag {
+		fmt.Fprintln(os.Stderr, "fake: expected", fakeFlag, "before the boot file, got", os.Args)
+		return 93
+	}
 	var (
 		dump, bindfail, token string
 		bindfailN             int
-		noload, hang, first   bool
+		hang, first           bool
 		exitAfter             time.Duration
 	)
+	_, noload := os.LookupEnv(fakeNoLoadEnv)
 	in := bufio.NewScanner(os.Stdin)
+	if !in.Scan() || in.Text() != fakeFirst {
+		fmt.Fprintln(os.Stderr, "fake: stdin must start with", fakeFirst)
+		return 92
+	}
 	for in.Scan() {
 		line := in.Text()
 		if dump != "" {
@@ -109,8 +128,6 @@ func runFake() int {
 				case "sleep":
 					dur, _ := time.ParseDuration(arg)
 					time.Sleep(dur)
-				case "noload":
-					noload = true
 				case "bindfail":
 					bindfail, bindfailN = arg, 1
 				case "bindfailtimes":
@@ -150,7 +167,7 @@ func runFake() int {
 				fmt.Fprintln(os.Stderr, "IO Error: Could not set lock on file: Conflicting lock is held in fake")
 				return 1
 			}
-		case line == "LOAD httpserver;":
+		case line == "LOAD httpserver FROM query_farm;":
 			if noload {
 				fmt.Fprintln(os.Stderr, "IO Error: Extension httpserver not found")
 				return 1

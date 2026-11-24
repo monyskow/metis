@@ -86,7 +86,7 @@ func TestPreamble(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "it's tmp")
 	got := e.Preamble(tmp)
 
-	wantExt := "SET extension_directory = " + Quote(filepath.ToSlash(filepath.Join(home, "extensions"))) + ";"
+	wantExt := "SET extension_directories = [" + Quote(filepath.ToSlash(filepath.Join(home, "extensions"))) + "];"
 	for _, want := range []string{
 		wantExt,
 		"SET autoinstall_known_extensions = false;",
@@ -121,6 +121,8 @@ func TestCommand(t *testing.T) {
 	if cmd.Dir != dir {
 		t.Errorf("Dir = %q", cmd.Dir)
 	}
+	// No -unsigned: only callers of Repositories add it, and metis run
+	// (internal/runner) is not one of them.
 	args := strings.Join(cmd.Args[1:], " ")
 	if want := "-bail -batch -init " + os.DevNull + " -list"; args != want {
 		t.Errorf("args = %q, want %q", args, want)
@@ -132,9 +134,83 @@ func TestCommand(t *testing.T) {
 
 func TestExtensionPath(t *testing.T) {
 	e := &Engine{ExtDir: filepath.Join("x", "extensions")}
-	got := e.ExtensionPath("v1.5.6", "osx_arm64", "mssql")
-	want := filepath.Join("x", "extensions", "v1.5.6", "osx_arm64", "mssql.duckdb_extension")
-	if got != want {
-		t.Errorf("got %q, want %q", got, want)
+	tests := []struct{ name, want string }{
+		{"mssql", filepath.Join("x", "extensions", "v2.0.1", "osx_arm64", "mssql.duckdb_extension")},
+		{"httpserver", filepath.Join("x", "extensions", "v2.0.1", "osx_arm64", "repositories", "query_farm", "httpserver.duckdb_extension")},
+	}
+	for _, tt := range tests {
+		if got := e.ExtensionPath("v2.0.1", "osx_arm64", tt.name); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestLoad(t *testing.T) {
+	for name, want := range map[string]string{
+		"mssql":      "LOAD mssql;",
+		"excel":      "LOAD excel;",
+		"httpserver": "LOAD httpserver FROM query_farm;",
+	} {
+		if got := Load(name); got != want {
+			t.Errorf("Load(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// Repositories gives the flag and the lines that must come first; the
+// SET of the trust folder must come before unsigned is turned off, as DuckDB
+// refuses it afterwards, and the check must come after.
+func TestRepositories(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "it's metis")
+	e := &Engine{RepoDir: filepath.Join(home, "extension_repositories")}
+	flag, sql := e.Repositories()
+	if flag != "-unsigned" {
+		t.Errorf("flag = %q, want -unsigned", flag)
+	}
+	lines := strings.Split(strings.TrimSuffix(sql, "\n"), "\n")
+	want := []string{
+		"SET extension_repository_directory = " + Quote(filepath.ToSlash(e.RepoDir)) + ";",
+		"SET allow_unsigned_extensions = false;",
+		"SET VARIABLE metis_unsigned_check = CASE WHEN current_setting('allow_unsigned_extensions') THEN error('metis: unsigned extensions are still allowed') END;",
+		"RESET VARIABLE metis_unsigned_check;",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("sql:\n%s\nwant:\n%s", sql, strings.Join(want, "\n"))
+	}
+	if !strings.HasSuffix(sql, "\n") || strings.Contains(sql, `\`) || !strings.Contains(sql, "it''s metis") {
+		t.Errorf("sql not newline terminated, has backslashes or bad quoting:\n%s", sql)
+	}
+}
+
+func TestEnviron(t *testing.T) {
+	got := Environ([]string{
+		"PATH=/bin",
+		"DUCKDB_HTTPSERVER_FOREGROUND=1",
+		"duckdb_pager=less",
+		"DUCKDB_AGENT_MODE=1",
+		"Query_Farm_Telemetry_Opt_Out=",
+		"AI_AGENT=x",
+		"DUCKDBX=keep",
+	})
+	want := []string{"PATH=/bin", "AI_AGENT=x", "DUCKDBX=keep", "DUCKDB_AGENT_MODE=0", "QUERY_FARM_TELEMETRY_OPT_OUT=1"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("Environ = %q, want %q", got, want)
+	}
+}
+
+func TestCommandEnv(t *testing.T) {
+	e, err := New(fakeHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DUCKDB_PAGER", "less")
+	env := strings.Join(e.Command(t.Context(), "").Env, "\n")
+	for _, want := range []string{"DUCKDB_AGENT_MODE=0", "QUERY_FARM_TELEMETRY_OPT_OUT=1"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("engine env lacks %s", want)
+		}
+	}
+	if strings.Contains(env, "DUCKDB_PAGER") {
+		t.Error("engine env keeps DUCKDB_PAGER")
 	}
 }

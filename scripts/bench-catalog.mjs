@@ -172,7 +172,7 @@ function generate(env, { kind, n }) {
   const attach = (opts) => `ATTACH '${file}' AS bench${opts.length ? ` (${opts.join(", ")})` : ""};\n`;
   const type = kind === "sqlite" ? ["TYPE sqlite"] : [];
   const setup =
-    `SET extension_directory = '${ext}';\nSET autoinstall_known_extensions = false;\n` +
+    `SET extension_directories = ['${ext}'];\nSET autoinstall_known_extensions = false;\n` +
     `${attach(type)}${localSQL(kind, n)}`;
   const gen = join(env.ws, "tmp-generate.sql");
   writeFileSync(gen, setup);
