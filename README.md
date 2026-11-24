@@ -11,6 +11,9 @@ work.
 ## Build
 
 Needs Go, bash, curl, tar and unzip (on Windows: Git Bash). Downloads are cached in `build/cache`.
+The DuckDB CLI and extensions are checked against the SHA-256 values in
+[checksums/](checksums/); a mismatch or a missing value fails the build. After
+changing the pin, refresh them with `scripts/update-checksums.sh <duckdb version>`.
 
 ```sh
 scripts/build.sh            # host platform
@@ -30,6 +33,8 @@ release without changing the pin, set `DUCKDB_VERSION`, e.g.
 `DUCKDB_VERSION=v2.0.1 scripts/build.sh`. The extensions follow the same version.
 Such a build goes to `dist/metis-<version>-<platform>-duckdb<duckdb version>/`,
 next to the pinned one; scripts that look for `dist/metis-*-<platform>` ignore it.
+Without a checksum file for that version, the build warns that the downloads
+are not verified and goes on.
 
 ## Releases
 

@@ -49,6 +49,6 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: build/cache
-          key: build-cache-linux_amd64-${{ hashFiles('versions.env') }}
+          key: build-cache-linux_amd64-${{ hashFiles('versions.env', 'checksums/**') }}
       - run: scripts/build.sh linux_amd64
       - run: node scripts/check-offline-ui.mjs

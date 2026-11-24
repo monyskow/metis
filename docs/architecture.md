@@ -948,8 +948,8 @@ Quack as the UI transport (#23), which would drop `httpserver`.
 Side finding: the v1.5.6 `httpserver` fetched today reports `bb04a75`, M0
 recorded `ff40b66`. The community repository replaced the file under the
 same URL (a "bump version of httpserver" commit on 2026-10-22).
-`build.sh` pins no extension checksums, so a rebuild can ship a different
-binary for the same DuckDB version.
+`build.sh` pinned no extension checksums then, so a rebuild could ship a
+different binary for the same DuckDB version; since #61 it fails instead.
 
 Query.Farm builds exist for all four shipped platforms (HTTP 200 for
 `https://duckdb-extensions.query.farm/v2.0.1/<platform>/httpserver.duckdb_extension.gz`

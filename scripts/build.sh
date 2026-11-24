@@ -4,16 +4,21 @@
 # The pinned Duck-UI bundle is extracted into internal/ui/dist and embedded.
 # Usage: scripts/build.sh [platform]   (default: the host, e.g. osx_arm64)
 # Needs network for the downloads; they are cached in build/cache.
+# The DuckDB CLI and extensions are checked against checksums/duckdb-<ver>.sha256
+# (written by scripts/update-checksums.sh); a missing or wrong value fails.
 # DUCKDB_VERSION from the environment overrides the pin in versions.env,
 # e.g. DUCKDB_VERSION=v2.0.1 scripts/build.sh. Such a build goes to
 # dist/metis-<version>-<platform>-duckdb<duckdb version>, so it does not
 # replace the pinned build and the dist/metis-*-<platform> globs skip it.
+# Without a checksum file for that version the downloads are not verified.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 DUCKDB_VERSION_ENV="${DUCKDB_VERSION:-}"
 # shellcheck source=versions.env
 source versions.env
+# shellcheck source=scripts/lib/duckdb.sh
+source scripts/lib/duckdb.sh
 DUCKDB_PIN="$DUCKDB_VERSION"
 if [ -n "$DUCKDB_VERSION_ENV" ] && [ "$DUCKDB_VERSION_ENV" != "$DUCKDB_PIN" ]; then
   DUCKDB_VERSION="$DUCKDB_VERSION_ENV"
@@ -51,21 +56,12 @@ esac
 OS="${PLATFORM%_*}"
 ARCH="${PLATFORM#*_}"
 case "$OS" in
-  osx) GOOS=darwin; CLI_TARGET=osx-universal ;;
-  linux) GOOS=linux; CLI_TARGET=linux-$ARCH ;;
-  windows) GOOS=windows; CLI_TARGET=windows-$ARCH ;;
+  osx) GOOS=darwin ;;
+  linux) GOOS=linux ;;
+  windows) GOOS=windows ;;
   *) echo "unknown platform $PLATFORM" >&2; exit 1 ;;
 esac
-# The CLI asset was renamed in DuckDB 2: duckdb_cli-<target>.zip up to 1.x,
-# duckdb-cli-<target>.tar.gz from 2.0. The .tar.gz is used on Windows too,
-# as v2.0.0 has no Windows .zip.
-DUCKDB_MAJOR="${DUCKDB_VERSION#v}"
-DUCKDB_MAJOR="${DUCKDB_MAJOR%%.*}"
-if [ "$DUCKDB_MAJOR" -le 1 ]; then
-  CLI_ARCHIVE=duckdb_cli-$CLI_TARGET.zip
-else
-  CLI_ARCHIVE=duckdb-cli-$CLI_TARGET.tar.gz
-fi
+CLI_ARCHIVE="$(duckdb_cli_archive "$DUCKDB_VERSION" "$PLATFORM")"
 EXE=""
 [ "$OS" = windows ] && EXE=.exe
 
@@ -73,14 +69,6 @@ VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
 CACHE="build/cache/$DUCKDB_VERSION/$PLATFORM"
 OUT="dist/metis-$VERSION-$PLATFORM"
 [ "$DUCKDB_VERSION" = "$DUCKDB_PIN" ] || OUT="$OUT-duckdb$DUCKDB_VERSION"
-
-sha256() { # file
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | cut -d' ' -f1
-  else
-    shasum -a 256 "$1" | cut -d' ' -f1
-  fi
-}
 
 # With a sha256, a cached file that does not match is fetched again, and a
 # download that does not match never enters the cache.
@@ -163,14 +151,31 @@ while IFS= read -r f; do
 done <<<"$mvp_out"
 rm -f -- "${mvp_assets[@]}"
 
+# The pinned version must have a checksum file with every value. A trial
+# version (DUCKDB_VERSION override) may have none, then nothing is verified.
+SUMS="$(duckdb_checksum_file "$DUCKDB_VERSION")"
+VERIFY=1
+if [ ! -f "$SUMS" ]; then
+  if [ "$DUCKDB_VERSION" = "$DUCKDB_PIN" ]; then
+    echo "no $SUMS for the pinned DuckDB $DUCKDB_PIN: run scripts/update-checksums.sh $DUCKDB_PIN" >&2
+    exit 1
+  fi
+  VERIFY=0
+  echo "WARNING: no $SUMS, so the DuckDB $DUCKDB_VERSION CLI and extensions are NOT verified." >&2
+  echo "WARNING: run scripts/update-checksums.sh $DUCKDB_VERSION to pin them." >&2
+fi
 mkdir -p "$CACHE"
-fetch "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/$CLI_ARCHIVE" "$CACHE/$CLI_ARCHIVE"
-for e in $CORE_EXTENSIONS; do
-  fetch "https://extensions.duckdb.org/$DUCKDB_VERSION/$PLATFORM/$e.duckdb_extension.gz" "$CACHE/$e.duckdb_extension.gz"
-done
-for e in $COMMUNITY_EXTENSIONS; do
-  fetch "https://community-extensions.duckdb.org/$DUCKDB_VERSION/$PLATFORM/$e.duckdb_extension.gz" "$CACHE/$e.duckdb_extension.gz"
-done
+while read -r file url; do
+  want=""
+  if [ "$VERIFY" = 1 ]; then
+    want="$(duckdb_checksum "$SUMS" "$PLATFORM" "$file")"
+    if [ -z "$want" ]; then
+      echo "no checksum for $PLATFORM/$file in $SUMS: run scripts/update-checksums.sh $DUCKDB_VERSION" >&2
+      exit 1
+    fi
+  fi
+  fetch "$url" "$CACHE/$file" "$want"
+done < <(duckdb_downloads "$DUCKDB_VERSION" "$PLATFORM")
 
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM"
