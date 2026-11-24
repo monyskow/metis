@@ -3,8 +3,11 @@
 //
 // Runs `metis serve -no-open` from a built distribution on a fresh workspace,
 // drives the UI in headless Chrome over the DevTools protocol (load, create a
-// profile, run a query, see the result), then stops serve with SIGTERM and
-// expects a clean exit. Fails on:
+// profile, run a query, see the result, open a notebook), then stops serve
+// with SIGTERM and expects a clean exit. Fails on:
+//   - a way to add a Python notebook cell left visible (the "add cell" menu
+//     item, a SQL cell's type badge that still takes clicks), or a Python
+//     cell that does not show metis's "Python cells do not work" message;
 //   - any request from a page or worker to a host other than 127.0.0.1,
 //     localhost or [::1] (CDP Network events), except the known in-browser
 //     fetch of the excel, ducklake and autocomplete WASM extensions from
@@ -418,6 +421,66 @@ class UI extends Page {
     throw new Error(`UI: query result ${MARKER} not shown`);
   }
 
+  // notebook checks that Python cells are hidden (#73): a new notebook's
+  // "add cell" menu shows no Python item, a click on a SQL cell's type badge
+  // does not turn it into Python, and a Python cell (as in a notebook saved
+  // before) shows metis's message when run instead of loading Pyodide from
+  // a CDN. Throws on the first problem.
+  async notebook() {
+    log("opening a notebook");
+    await this.click(await this.waitFor("New notebook button", `e.getAttribute("aria-label") === "New notebook"`, 10_000));
+    const badge = `document.querySelector('button[title="Change cell type"]')`;
+    await this.waitFor("cell type badge", `e.title === "Change cell type"`, 30_000);
+    await this.click(await this.waitFor("Add cell menu", `e.getAttribute("aria-label") === "Add cell below"`, 10_000));
+    await this.waitFor("SQL Cell menu item", `e.getAttribute("role") === "menuitem" && e.textContent.trim() === "SQL Cell"`, 10_000);
+    const items = await this.eval(
+      `[...document.querySelectorAll('[role="menu"] > [role="menuitem"]')].filter((e) => e.checkVisibility()).map((e) => e.textContent.trim())`,
+    );
+    log(`add cell menu shows: ${JSON.stringify(items)}`);
+    if (!items?.includes("SQL Cell") || !items.includes("Markdown Cell")) throw new Error(`UI: add cell menu lacks SQL or Markdown: ${JSON.stringify(items)}`);
+    if (items.some((t) => /python/i.test(t))) throw new Error(`UI: add cell menu shows a Python item: ${JSON.stringify(items)}`);
+    await this.key("Escape", 27);
+    for (const deadline = Date.now() + 5_000; await this.eval(`!!document.querySelector('[role="menu"]')`); await sleep(100)) {
+      if (Date.now() > deadline) throw new Error("UI: the add cell menu does not close on Escape");
+    }
+
+    // A real click on the badge of the SQL cell must not change its type.
+    const label = `${badge}?.getAttribute("aria-label") ?? ""`;
+    await this.click(await this.waitFor("cell type badge", `e.title === "Change cell type"`, 10_000));
+    await sleep(500);
+    const after = await this.eval(label);
+    if (!after.startsWith("Cell type sql.")) throw new Error(`UI: a click on the SQL cell type badge changed it: ${after}`);
+
+    // A Python cell as an old notebook would have it: type some code, then
+    // switch the type from the page (a script click ignores pointer-events).
+    log("running a Python cell");
+    const cellEditor = `e.classList.contains("cm-content") && !!e.closest(".group")?.querySelector('button[title="Change cell type"]')`;
+    await this.click(await this.waitFor("notebook cell editor", cellEditor, 10_000));
+    await this.type("1 + 1");
+    await this.eval(`${badge}.click()`);
+    for (const deadline = Date.now() + 5_000; !(await this.eval(label)).startsWith("Cell type python."); await sleep(100)) {
+      if (Date.now() > deadline) throw new Error(`UI: the cell did not become Python: ${await this.eval(label)}`);
+    }
+    // The Run button shows on hover and toasts may cover it: click from the page.
+    await this.waitFor("Run cell button", `e.getAttribute("aria-label") === "Run cell"`, 10_000);
+    await this.eval(`document.querySelector('button[aria-label="Run cell"]').click()`);
+    const want = "Python cells do not work in metis serve";
+    for (const deadline = Date.now() + 30_000; Date.now() < deadline; await sleep(250)) {
+      if ((await this.eval("document.body.innerText"))?.includes(want)) {
+        log("Python cell shows the metis message");
+        return;
+      }
+    }
+    throw new Error(`UI: the Python cell does not show "${want}"`);
+  }
+
+  // key presses and releases one key, e.g. key("Escape", 27).
+  async key(key, code) {
+    for (const type of ["rawKeyDown", "keyUp"]) {
+      await this.cdp.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code }, this.sid);
+    }
+  }
+
   // hints returns non-loopback preconnect, dns-prefetch, prefetch and
   // preload links: the browser may act on them without a CDP request.
   async hints() {
@@ -515,6 +578,7 @@ async function check(opts, env, rec, proxyHits, failures) {
   try {
     await ui.run(url);
     log("query result shown");
+    await ui.notebook();
   } catch (e) {
     failures.push(e.message);
     note("fail", e.message);

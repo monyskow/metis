@@ -1,0 +1,31 @@
+/*
+ * metis serve: overrides for Duck-UI, served at /metis/ui.css and loaded by
+ * the env.js metis writes.
+ *
+ * Duck-UI notebook Python cells load Pyodide from cdn.jsdelivr.net. metis
+ * serve is offline and its CSP allows same-origin loads only, so a Python
+ * cell can never run. These rules hide the ways to create one. They match
+ * Duck-UI v2.4.0; TestBundleOverrides in internal/uiserver fails when a
+ * Duck-UI bump drops the markup they rely on.
+ */
+
+/*
+ * "Add cell" menu: the Python item. Menu items carry no id, only a lucide
+ * icon (svg.lucide-<name>) and a label, and CSS cannot match text. So: the
+ * item with the square-terminal icon, only in a menu that also has the SQL
+ * (code) and Markdown (type) items, which leaves other menus alone.
+ */
+[role="menu"]:has(> [role="menuitem"] .lucide-code):has(> [role="menuitem"] .lucide-type)
+  > [role="menuitem"]:has(.lucide-square-terminal) {
+  display: none !important;
+}
+
+/*
+ * Cell type badge: a click cycles SQL -> Python -> Markdown -> SQL. On a SQL
+ * cell the next type is Python, so the badge takes no clicks there; it still
+ * shows the type. Markdown and Python cells keep it, so an old Python cell
+ * can still be turned into Markdown.
+ */
+button[title="Change cell type"][aria-label^="Cell type sql."] {
+  pointer-events: none;
+}

@@ -447,11 +447,39 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
      tarball: `window.env = {...}` with `DUCK_UI_EXTERNAL_CONNECTION_NAME =
      metis`, `DUCK_UI_EXTERNAL_HOST = http://<host>/api`,
      `DUCK_UI_EXTERNAL_PORT = <port>`, `DUCK_UI_EXTERNAL_API_KEY = <ui key>`,
-     `DUCK_UI_DUCKDB_WASM_USE_CDN = false`, `DUCK_UI_STUN_URLS = ""`. This is
+     `DUCK_UI_DUCKDB_WASM_USE_CDN = false`, `DUCK_UI_STUN_URLS = ""`,
+     `DUCK_UI_PYODIDE_BASE_URL = /metis/no-python/`. This is
      the file the Docker entrypoint (`inject-env.js`) writes. `<host>` is the
      Host header the browser sent, normally `127.0.0.1:<ui-port>`; through an
      SSH tunnel on another local port it is that port, so the tunnel works
-     without flags. `Cache-Control: no-store`.
+     without flags. `Cache-Control: no-store`. After `window.env` it adds
+     `<link rel="stylesheet" href="/metis/ui.css">` to the page (see below).
+   - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`
+     and `.mjs` only, `no-cache` with a content-hash ETag), which hide Duck-UI's notebook Python
+     cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
+     offline and under this CSP they always fail. Duck-UI v2.4.0 has no
+     setting to turn them off, and metis does not patch the bundle or ship
+     Pyodide (decision in #73). So:
+     - `ui.css` hides the Python item of the "add cell" menu (the menu item
+       with the `lucide-square-terminal` icon, in a menu that also has the
+       SQL and Markdown icons: items have no id, and CSS cannot match their
+       label) and makes the type badge of a SQL cell ignore clicks (a click
+       cycles SQL, Python, Markdown). Markdown and Python cells keep the
+       badge, so an old Python cell can become Markdown.
+     - `no-python/pyodide.mjs` is where the Pyodide base URL points: it
+       throws "Python cells do not work in metis serve: ...", which Duck-UI
+       shows as "Could not start Python: ..." in the cell. A notebook saved
+       with a Python cell opens as before, and no request leaves for the
+       CDN.
+
+     env.js loads the stylesheet because it is the one page script metis
+     writes; it runs before the app module, and the CSP stays as it is.
+     Limits: the hidden menu item is still reachable with the arrow keys,
+     and the SQL badge still takes Enter when focused with Tab; either
+     gives a Python cell that shows the message above. The selectors match
+     v2.4.0 markup; `TestBundleOverrides` (runs when the bundle is
+     embedded) and `scripts/check-offline-ui.mjs` fail when a Duck-UI bump
+     breaks them.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can

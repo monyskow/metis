@@ -309,6 +309,11 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   Without a terminal (a service, `nohup`), `metis serve` exits with 1.
 - `-port` picks the UI port; without it metis takes a free one. DuckDB's own
   port is internal.
+- Notebooks have SQL and Markdown cells only. Duck-UI's Python cells
+  download the Pyodide runtime from a CDN, which an offline UI cannot do,
+  so metis hides them. A notebook saved with a Python cell still opens;
+  running that cell shows a message, and its type badge turns it into
+  Markdown.
 - The UI loads the whole catalog before you can type: one request per table
   and view. How long that takes depends on the source: 1.4 s for 1000
   tables in a DuckDB file, 3.5 to 26 s for 1000 tables on SQL Server (warm
@@ -362,7 +367,9 @@ go test ./...
 `scripts/check-offline-ui.mjs` proves the UI makes no outbound request. It
 runs `metis serve -no-open` from a built folder on a fresh workspace, opens
 the UI in headless Chrome behind a proxy that refuses everything, creates a
-profile, runs a query through `/api/`, then stops serve with SIGTERM and
+profile, runs a query through `/api/`, checks that a notebook offers no
+Python cell (and that a Python cell shows metis's message), then stops
+serve with SIGTERM and
 expects exit code 0 (on Windows it kills the process tree instead and
 does not check the exit). It fails on any request or resource hint to a
 host other than 127.0.0.1, localhost or [::1], and on any CSP violation.
