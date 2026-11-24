@@ -10,7 +10,7 @@ To see which DuckDB your metis bundles, run `metis doctor` and look at the
 
 ## DuckDB 1.5 to 2.0
 
-Applies to the first metis release that bundles DuckDB 2.0.x (issue #58,
+Applies to the first metis release that bundles DuckDB 2.0.x (DuckDB 2.0.1,
 not released yet). Earlier releases bundle DuckDB 1.5.6.
 
 ### Database files
@@ -144,3 +144,72 @@ of them in `sources.sql` makes every script fail on an older metis.
 
 `metis run` uses `-bail`: a script stops at its first error anyway, so
 the transaction change matters mostly in the browser UI.
+
+### SQL Server connections
+
+The bundled `mssql` extension is v0.3.0 (before: v0.2.5). It checks the
+server's TLS certificate. A server with a self-signed certificate, or one
+issued for another name, now fails at `ATTACH`:
+
+```
+Invalid Input Error: MSSQL connection validation failed: TLS negotiation failed to <host>:1433 - check TLS configuration. Details: TLS handshake failed: certificate verification failed for <host>: self-signed certificate.
+```
+
+Fix it on the server (a certificate your machine trusts) or, if you
+accept the risk, in the secret:
+
+```sql
+CREATE SECRET erp_secret (
+    TYPE mssql,
+    HOST getenv('ERP_HOST'), PORT 1433, DATABASE 'erp',
+    USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS'),
+    TRUST_SERVER_CERTIFICATE true
+);
+```
+
+In a connection string it is `TrustServerCertificate=yes`. The older
+`mssql` (DuckDB 1.5) rejects `TRUST_SERVER_CERTIFICATE`, so a
+`sources.sql` with it works on one version only.
+
+### Browser UI
+
+Queries in Duck-UI can run in two engines: the browser's own (DuckDB-WASM
+1.5 in the bundled Duck-UI) or the metis engine through `/api/` (now
+DuckDB 2.0). The SQL changes above apply only to the second, so the same
+query can give a different answer depending on where it runs.
+
+The API also returns typed JSON now: numbers as JSON numbers, not
+strings, in every format.
+
+### `-unsigned` in the process list
+
+`metis serve` starts its engine as `duckdb ... -unsigned ...`, and
+`metis doctor` starts one that way for its `httpserver` check. That
+looks like it lets DuckDB load extensions nobody signed. It does not,
+after the first two lines of SQL:
+
+1. In DuckDB 2.0 the `httpserver` extension comes from the Query.Farm
+   extension repository. DuckDB trusts that repository only through a
+   trust file, which it reads from `extension_repository_directory`
+   (default `~/.duckdb/extension_repositories`). metis ships the file in
+   its own folder (`extension_repositories/`) and never writes to your
+   home folder.
+2. DuckDB has no command-line flag or environment variable for that
+   setting, and SQL may change it only while unsigned extensions are
+   allowed. So the engine starts with `-unsigned`, and its first SQL is:
+
+   ```sql
+   SET extension_repository_directory = '<metis folder>/extension_repositories';
+   SET allow_unsigned_extensions = false;
+   ```
+
+   plus a check that stops the engine if the second line did not take.
+   DuckDB does not let `allow_unsigned_extensions` go back on. No
+   extension loads before these lines.
+3. After `LOAD httpserver FROM query_farm`, metis runs `SET
+   allow_extension_repositories = 'forbidden'`, which also cannot be
+   undone. So no SQL, neither in `sources.sql` nor from the browser, can
+   add a repository with a key of its own.
+
+`metis run` never uses `-unsigned`. Run `metis doctor` to see the trust
+folder (`trust` line).

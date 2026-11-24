@@ -9,7 +9,7 @@ browser (127.0.0.1:<ui-port>)
    │ Duck-UI, static bundle served by metis
    │ queries go to the httpserver API with X-API-Key
    ▼
-duckdb CLI process  ───  LOAD httpserver; httpserve_start('127.0.0.1', <api-port>, '<token>')
+duckdb CLI process  ───  LOAD httpserver FROM query_farm; httpserve_start('127.0.0.1', <api-port>, '<token>')
    │ -init sources.sql: LOAD mssql/sqlite/...; ATTACH ...
    └─ reads data/**/*.parquet, csv, xlsx; writes with COPY TO
 
@@ -25,11 +25,11 @@ file server, workspace conventions and logging. All data work is DuckDB.
 | Component | Role | Notes |
 |---|---|---|
 | `metis` | CLI and supervisor, Go, static binary | Embeds the Duck-UI bundle with `embed` |
-| `bin/duckdb` | The engine | Pinned exact version, currently targeting DuckDB 1.5.x |
+| `bin/duckdb` | The engine | Pinned exact version, DuckDB 2.0.x (v2.0.1, #58) |
 | `extensions/` | Offline extension store | Layout `v<ver>/<platform>/<name>.duckdb_extension` |
 | Duck-UI | Web UI | MIT, pinned release `dist` tarball (version and SHA-256 in `versions.env`), embedded |
-| `httpserver` extension | HTTP API for the UI | Community extension, MIT, repo Query-farm/httpserver |
-| `mssql` extension | SQL Server over native TDS | Community extension, v0.2.x, hugr-lab |
+| `httpserver` extension | HTTP API for the UI | Query.Farm repository build (the community repository has only a stub for 2.x), MIT, repo Query-farm/httpserver; links OpenSSL statically |
+| `mssql` extension | SQL Server over native TDS | Community extension, v0.3.x, hugr-lab |
 | workspace | User's scripts and data | Plain folder, see below |
 
 ## Distribution layout
@@ -38,15 +38,20 @@ file server, workspace conventions and logging. All data work is DuckDB.
 metis-<version>-<os>-<arch>/
   metis(.exe)
   bin/duckdb(.exe)
-  extensions/v1.5.x/<platform>/
+  extensions/v2.0.x/<platform>/
     mssql.duckdb_extension
-    httpserver.duckdb_extension
+    mssql.duckdb_extension.info          # generated, see Offline extension loading
+    repositories/query_farm/
+      httpserver.duckdb_extension
+      httpserver.duckdb_extension.info
     sqlite_scanner.duckdb_extension
     postgres_scanner.duckdb_extension
     mysql_scanner.duckdb_extension
     excel.duckdb_extension
   README.md
-  LICENSES/            # DuckDB, Duck-UI, each extension
+  extension_repositories/
+    query_farm.duckdb_extension.repo.json   # trust file: Query.Farm's two public keys
+  LICENSES/            # DuckDB, Mbed TLS, OpenSSL, httpserver, Duck-UI, fonts
 ```
 
 The tool folder is read-only at runtime. Nothing is written into it.
@@ -96,7 +101,7 @@ duckdb -bail -batch -init <null device>      # cwd = workspace, in-memory db
 with stdin:
 
 ```
-SET extension_directory = '<tool>/extensions'; ...   -- offline settings, see below
+SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, see below
 .read 'sources.sql'
 .timer on
 .echo on
@@ -105,7 +110,7 @@ SET extension_directory = '<tool>/extensions'; ...   -- offline settings, see be
 
 - `-init` points at the null device so `~/.duckdbrc` is never read. It
   cannot be `sources.sql`: the init file runs before stdin, so `LOAD mssql`
-  would run before `extension_directory` is set.
+  would run before `extension_directories` is set.
 - `sources.sql` is read before `.echo on`, so connection strings and
   passwords never reach the log. The script itself is echoed, so the DuckDB
   output is the reload log: each statement, its timing, and the first error.
@@ -359,12 +364,20 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
 1. Generate a random token.
 2. Start the engine (package `internal/server`):
    ```
-   duckdb -bail -batch -init <null device> tmp/engine-<random>/metis   # cwd = workspace
+   duckdb -bail -batch -init <null device> -unsigned tmp/engine-<random>/metis   # cwd = workspace
    ```
-   with stdin (offline settings first, as in `metis run`):
+   with stdin (see [Offline extension loading](#offline-extension-loading)
+   for the first lines and `-unsigned`):
    ```sql
-   SET extension_directory = ...;
+   SET extension_repository_directory = '<tool>/extension_repositories';
+   SET allow_unsigned_extensions = false;
+   SET VARIABLE metis_unsigned_check = CASE WHEN ... THEN error(...) END;
+   RESET VARIABLE metis_unsigned_check;
+   SET extension_directories = [...];   -- offline settings, as in metis run
    .print metis: preamble done
+   LOAD httpserver FROM query_farm;
+   SET allow_extension_repositories = 'forbidden';
+   .print metis: httpserver loaded
    ATTACH ':memory:' AS metis_boot;
    USE metis_boot;
    DETACH metis;
@@ -376,7 +389,6 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    .print metis: database attached
    .read 'sources.sql'
    .print metis: sources done
-   LOAD httpserver;
    SELECT httpserve_start('127.0.0.1', <api-port>, '<token>') AS httpserver;
    ```
    The alias keeps the token out of the result header DuckDB prints, which
@@ -399,11 +411,11 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
      `current_database()` is `metis`, `SHOW DATABASES` lists `metis` and
      what `sources.sql` attaches, as before. This relies on how DuckDB
      picks the default database, which is not a documented interface: it
-     is verified on v1.5.6 only. DuckDB 2.0.1's source moves the default
-     to the oldest database left on `DETACH`, which would be
-     `metis.duckdb` here too, but that is not checked with httpserver.
-     When the DuckDB pin moves, run `TestRealDatabaseIsDefault`
-     (`internal/server`) on the new build before anything else.
+     is verified on v1.5.6 and on v2.0.1 with the Query.Farm httpserver
+     (#58). 2.0.1 moves the default to the oldest database left on
+     `DETACH`, which is `metis.duckdb` here too. When the DuckDB pin
+     moves, run `TestRealDatabaseIsDefault` (`internal/server`) on the
+     new build before anything else.
      Each engine gets its own boot folder, `tmp/engine-<random>/`, passed
      relative to the workspace, and removed when it exits. Folders left by
      a metis that was killed are removed by
@@ -417,7 +429,12 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    before DuckDB binds, metis retries with a new port. Auth is the
    `X-API-Key` header, which is what Duck-UI sends when an API key is
    configured. The token travels on stdin, never on the command line.
-   - `DUCKDB_HTTPSERVER_FOREGROUND` is removed from the environment: the
+   - Every `DUCKDB_*` variable is removed from the engine's environment
+     (`engine.Environ`), and `DUCKDB_AGENT_MODE=0` and
+     `QUERY_FARM_TELEMETRY_OPT_OUT=1` are set: the first keeps the 2.x CLI
+     out of its agent output mode, the second keeps httpserver from its
+     telemetry ping. Among the removed ones is
+     `DUCKDB_HTTPSERVER_FOREGROUND`: the
      server then runs on a background thread and the CLI keeps reading
      stdin. metis holds stdin open for the life of the engine. Closing it
      ends DuckDB, so a clean stop is "close stdin, kill after 5 s", and if
@@ -797,12 +814,12 @@ Recommendation:
 
 ## Offline extension loading
 
-DuckDB resolves `LOAD name` through `extension_directory`. metis sets, for
+DuckDB resolves `LOAD name` through `extension_directories`. metis sets, for
 every process it starts (the path must be absolute: macOS refuses to load
 an extension through a relative path):
 
 ```sql
-SET extension_directory = '<tool>/extensions';
+SET extension_directories = ['<tool>/extensions'];
 SET autoinstall_known_extensions = false;
 SET autoload_known_extensions = true;
 SET temp_directory = '<workspace>/tmp';
@@ -811,7 +828,50 @@ SET temp_directory = '<workspace>/tmp';
 Extensions are fetched once, at build time, for the pinned DuckDB version
 and each platform, and placed in the versioned layout DuckDB expects. The
 build fails if any required extension is missing for a target platform.
-Community extensions are signed, so `allow_unsigned_extensions` stays off.
+`extension_directory` (singular) still works on 2.x but prints a
+deprecation warning on stdout, which broke `metis doctor`.
+
+All extensions are signed, and signature checks stay on for every
+extension metis loads. DuckDB 2 adds two things the build takes care of:
+
+- A community extension (`mssql`) loads only with the
+  `<name>.duckdb_extension.info` file INSTALL writes next to it; it names
+  the repository whose keys check the signature. `scripts/build.sh`
+  writes it (`duckdb_write_info` in `scripts/lib/duckdb.sh`): the fields
+  INSTALL writes on 2.0.1 except the HTTP etag and the signing key's
+  fingerprint, which LOAD does not check; the extension version is read
+  from the extension's own metadata. The result is pinned in the checksum
+  file like the downloads.
+- `httpserver` comes from the Query.Farm repository. It sits under
+  `repositories/query_farm/` with its `.info`, and loads only with `LOAD
+  httpserver FROM query_farm` (a plain `LOAD` refuses it) and with the
+  repository's trust file in `extension_repository_directory`. `LOAD
+  '<absolute path>'` was tried as the simpler variant: with unsigned
+  extensions off it is checked against the core keys only and refused, so
+  it would need unsigned extensions on for good.
+
+The trust file is `trust/query_farm.duckdb_extension.repo.json` in the
+repository (what `CREATE EXTENSION REPOSITORY` writes; its SHA-256 is in
+`versions.env`, and `scripts/update-checksums.sh` compares its keys with
+`https://duckdb-extensions.query.farm/.well-known/duckdb-extension-repo.json`).
+It ships as `extension_repositories/` in the tool folder. DuckDB reads it
+only at `LOAD` and never writes there, so the folder may be read-only.
+
+`extension_repository_directory` defaults to `~/.duckdb`, has no CLI flag
+or environment variable, and SQL may set it only while unsigned extensions
+are allowed. So the serve engine, and doctor's `httpserver` check, start
+with `-unsigned` and begin with `engine.Repositories`: set the directory,
+turn unsigned extensions off (DuckDB lets it go off, never back on), and
+stop if it is still on. Nothing loads before that: the engine starts on an
+in-memory database or a boot file DuckDB creates itself, and the offline
+settings come next. After `LOAD httpserver FROM query_farm`, `SET
+allow_extension_repositories = 'forbidden'` (one-way too) stops SQL from
+`sources.sql` or the API from adding a repository with a key of its own
+(`CREATE EXTENSION REPOSITORY ... USING PUBLIC KEY`), which would make
+extensions signed with that key loadable. Other settings still work, so
+there is no `lock_configuration`. `metis run` never gets `-unsigned`.
+Tests: `TestRealLockedDown` and `TestRealReadOnlyTrustFolder`
+(`internal/server`) and the serve part of `scripts/smoke.sh`.
 
 ## Platform matrix
 
@@ -825,7 +885,9 @@ Community extensions are signed, so `allow_unsigned_extensions` stays off.
 | windows_arm64 | yes | yes | **no** | no (#18) |
 
 Source: community-extensions `description.yml` for `mssql` (v0.2.5) and
-`httpserver` (2026-07-07), checked 2026-10-16.
+`httpserver` (2026-07-07), checked 2026-10-16. On 2.0.1 `httpserver` comes
+from Query.Farm, which has builds for the four shipped platforms and none
+for osx_amd64 and windows_arm64 (checked 2026-11-23).
 
 ## Secrets
 
@@ -884,8 +946,10 @@ runs SQL with filesystem access.
   `same-site` are refused on `env.js` and `/api/`.
 - DNS rebinding: every request must carry a Host of `127.0.0.1`,
   `localhost` or `[::1]` (any port), else 403.
-- httpserver answers CORS with `*`; the proxy strips `Access-Control-*`
-  headers, so the UI origin allows no cross-origin reads.
+- The proxy strips `Access-Control-*` headers from engine answers, so
+  the UI origin allows no cross-origin reads. (The 1.5 httpserver answered
+  CORS with `*`; the 2.0.1 Query.Farm build sends no wildcard and refuses
+  cross-site requests itself.)
 - Attached databases `READ_ONLY` by default in generated examples; users
   opt in to writes.
 - httpserver authors recommend `-readonly`; metis cannot use it because
@@ -987,6 +1051,11 @@ Checked 2026-11-23 on osx_arm64 (#56): the pinned folder from
 release smoke job. Both engines were run with `CLAUDECODE` and `AI_AGENT`
 unset unless noted, because those variables switch on the 2.x CLI agent
 mode.
+
+Update 2026-11-24: implemented in #58 with plan (d) from that issue
+(`-unsigned` only until the first SQL lines, see
+[Offline extension loading](#offline-extension-loading)). The verdict below
+is the one of the spike.
 
 **Verdict: no-go for now. Stay on v1.5.6.** The engine, `mssql`, the core
 extensions, Parquet output and Duck-UI all work on 2.0.1 after small

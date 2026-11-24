@@ -145,9 +145,10 @@ ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
   value shows up there.
 - An unset variable is an empty string. The run fails with
   `Field 'host' cannot be empty` (or `'user'`, `'password'`).
-- The secret encrypts the connection by default (`USE_ENCRYPT true`). A
-  self-signed server certificate was accepted in testing; there is no
-  separate trust-certificate option on the secret.
+- The secret encrypts the connection by default (`USE_ENCRYPT true`) and
+  checks the server's certificate. For a server with a self-signed
+  certificate add `TRUST_SERVER_CERTIFICATE true` to the secret (see
+  [docs/upgrading.md](docs/upgrading.md#sql-server-connections)).
 - Postgres secrets (`TYPE postgres`) accept `getenv()` as well.
 - This keeps the password out of files, not out of reach: anyone who can
   run SQL in that DuckDB (a script, or the browser UI of `metis serve`)
