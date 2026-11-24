@@ -268,11 +268,12 @@ func (s *Server) launchLocked(ctx context.Context, port int) error {
 const (
 	markerPreamble = "metis: preamble done"
 	markerBoot     = "metis: boot database detached"
+	markerOpened   = "metis: database opened"
 	markerDatabase = "metis: database attached"
 	markerSources  = "metis: sources done"
 )
 
-var markers = []string{markerPreamble, markerBoot, markerDatabase, markerSources}
+var markers = []string{markerPreamble, markerBoot, markerOpened, markerDatabase, markerSources}
 
 var (
 	errBind         = errors.New("API port is taken")
@@ -309,6 +310,7 @@ func (s *Server) input(port int) string {
 		"DETACH " + DatabaseName + ";\n" +
 		".print " + markerBoot + "\n" +
 		"ATTACH " + engine.Quote(Database) + " AS " + DatabaseName + ";\n" +
+		".print " + markerOpened + "\n" +
 		"USE " + DatabaseName + ";\n" +
 		"DETACH " + bootDBName + ";\n" +
 		".print " + markerDatabase + "\n" +
@@ -341,7 +343,10 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	// The engine outlives ctx, which covers only the start. Its own context
 	// is cancelled by kill, which also arms the command's WaitDelay.
 	pctx, pcancel := context.WithCancel(context.Background())
-	cmd := s.eng.Command(pctx, s.root, filepath.Join(boot, DatabaseName))
+	// Relative to the workspace, the engine's working folder, like the old
+	// "metis.duckdb" argument: no long or non-ANSI absolute path on the
+	// command line on Windows.
+	cmd := s.eng.Command(pctx, s.root, filepath.Join(workspace.TempDir, filepath.Base(boot), DatabaseName))
 	cmd.Env = withoutForeground(cmd.Env)
 	if cmd.WaitDelay == 0 {
 		// A grandchild holding stdout (".shell cmd &" in sources.sql, or
@@ -486,6 +491,8 @@ func (s *Server) startError(p *process) error {
 		return p.exitError("engine failed to start the httpserver API")
 	case p.steps.seen(markerDatabase):
 		return p.exitError(s.sources + " failed")
+	case p.steps.seen(markerOpened):
+		return p.exitError("duckdb failed to make " + Database + " the default database")
 	case p.steps.seen(markerBoot):
 		return p.exitError("duckdb failed to open " + Database)
 	case p.steps.seen(markerPreamble):
@@ -504,8 +511,12 @@ const staleBootAge = 10 * time.Minute
 
 // removeStaleBootDirs removes boot folders an engine left behind because
 // metis did not outlive it (killed, crashed). A younger folder may belong to
-// a serve that is starting in the same workspace right now. Errors are
-// ignored: the folders are small and the next start tries again.
+// a serve that is starting in the same workspace right now. An older one may
+// still belong to a running engine, as mtime is all it checks; removing it is
+// safe because the engine detached the boot file within seconds of starting
+// and never opens it again (TestRealLiveEngineSurvivesBootCleanup). That
+// holds as long as input detaches the boot database before sources.sql.
+// Errors are ignored: the folders are small and the next start tries again.
 func removeStaleBootDirs(tmp string, now time.Time) {
 	dirs, _ := filepath.Glob(filepath.Join(tmp, bootDirPrefix+"*"))
 	for _, d := range dirs {

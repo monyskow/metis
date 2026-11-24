@@ -32,10 +32,10 @@ import (
 //	-- fake: pids <file>           (append the pid)
 //	-- fake: dumpstdin <file>      (append every stdin line)
 //
-// It must be started on the boot file (tmp/engine-*/metis, an existing
+// It must be started on the boot file (tmp/engine-*/metis, relative, an existing
 // folder). ATTACH of metis.duckdb fails like a locked file when
-// metis.duckdb holds "fake: locked", and DETACH of the boot file fails when
-// it holds "fake: nodetach".
+// metis.duckdb holds "fake: locked", DETACH of the boot file fails when it
+// holds "fake: nodetach", and USE metis fails when it holds "fake: nouse".
 //
 // The API answers POST with 200 when X-API-Key matches, 401 otherwise. A
 // "SELECT '<x>' AS metis_ready" query gets <x> back, like DuckDB would.
@@ -67,10 +67,10 @@ func runFake() int {
 		return 95
 	}
 	boot := os.Args[len(os.Args)-1]
-	if fi, err := os.Stat(filepath.Dir(boot)); err != nil || !fi.IsDir() ||
+	if fi, err := os.Stat(filepath.Dir(boot)); err != nil || !fi.IsDir() || filepath.IsAbs(boot) ||
 		filepath.Base(boot) != DatabaseName ||
 		!strings.HasPrefix(filepath.Base(filepath.Dir(boot)), bootDirPrefix) {
-		fmt.Fprintln(os.Stderr, "fake: expected tmp/engine-*/"+DatabaseName, "as last argument, got", os.Args)
+		fmt.Fprintln(os.Stderr, "fake: expected tmp/engine-*/"+DatabaseName, "(relative) as last argument, got", os.Args)
 		return 94
 	}
 	var (
@@ -138,6 +138,11 @@ func runFake() int {
 		case line == "DETACH "+DatabaseName+";":
 			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: nodetach") {
 				fmt.Fprintln(os.Stderr, "Binder Error: cannot detach")
+				return 1
+			}
+		case line == "USE "+DatabaseName+";":
+			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: nouse") {
+				fmt.Fprintln(os.Stderr, "Catalog Error: cannot use")
 				return 1
 			}
 		case line == "ATTACH '"+Database+"' AS "+DatabaseName+";":

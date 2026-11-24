@@ -370,6 +370,7 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    DETACH metis;
    .print metis: boot database detached
    ATTACH 'metis.duckdb' AS metis;
+   .print metis: database opened
    USE metis;
    DETACH metis_boot;
    .print metis: database attached
@@ -396,12 +397,20 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
      which DuckDB creates (opening it loads nothing), swaps it for
      `metis.duckdb` under the same name, and requests land there:
      `current_database()` is `metis`, `SHOW DATABASES` lists `metis` and
-     what `sources.sql` attaches, as before. (DuckDB 2.0.1's source moves
-     the default to the oldest database left on `DETACH`, which is
-     `metis.duckdb` here too; not yet checked with httpserver, see #58.)
-     Each engine gets its own boot folder, `tmp/engine-<random>/`, removed
-     when it exits. Folders left by a metis that was killed are removed by
-     the next `metis serve` once they are 10 minutes old.
+     what `sources.sql` attaches, as before. This relies on how DuckDB
+     picks the default database, which is not a documented interface: it
+     is verified on v1.5.6 only. DuckDB 2.0.1's source moves the default
+     to the oldest database left on `DETACH`, which would be
+     `metis.duckdb` here too, but that is not checked with httpserver.
+     When the DuckDB pin moves, run `TestRealDatabaseIsDefault`
+     (`internal/server`) on the new build before anything else.
+     Each engine gets its own boot folder, `tmp/engine-<random>/`, passed
+     relative to the workspace, and removed when it exits. Folders left by
+     a metis that was killed are removed by
+     the next `metis serve` once they are 10 minutes old. Age is all it
+     checks, so it may remove the folder of an engine still running; that
+     is harmless because the engine detached its boot file right after
+     starting and never opens it again.
    - WAL replay happens at the `ATTACH`, and DuckDB checkpoints attached
      databases on exit as it did the startup one.
    `<api-port>` is chosen free on loopback; if another program takes it
@@ -421,7 +430,7 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
      the `.print` markers tell which step broke: the swap from the boot
      database, attaching `metis.duckdb` (for example locked by another
      process: "duckdb failed to open metis.duckdb" with DuckDB's message),
-     `sources.sql` (reported with the file name and DuckDB's message), or
+     making it the default (`USE`, `DETACH metis_boot`), `sources.sql` (reported with the file name and DuckDB's message), or
      `LOAD httpserver`.
    - Restart (the only cancel, see limits) kills the process and starts it
      again with the same token and port; `sources.sql` runs again. If the

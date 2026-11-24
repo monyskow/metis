@@ -123,6 +123,50 @@ func TestRealDatabaseIsDefault(t *testing.T) {
 	assertEmptyDir(t, home)
 }
 
+// The stale-folder cleanup goes by age only, so a second serve removes a
+// long-running engine's boot folder before it fails on the lock. The first
+// engine must not care: it detached the boot file right after starting.
+func TestRealLiveEngineSurvivesBootCleanup(t *testing.T) {
+	eng := realEngine(t)
+	ws := realWS(t, "")
+	ctx := context.Background()
+	s, err := server.Start(ctx, eng, ws, server.Options{StopTimeout: realStopTimeout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Stop)
+	boots, _ := filepath.Glob(filepath.Join(ws.Root, workspace.TempDir, "engine-*"))
+	if len(boots) != 1 {
+		t.Fatalf("boot folders: %v, want one", boots)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(boots[0], old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Start(ctx, eng, ws, server.Options{}); err == nil ||
+		!strings.HasPrefix(err.Error(), "duckdb failed to open "+server.Database) {
+		t.Fatalf("second serve: %v, want the lock error", err)
+	}
+	if _, err := os.Stat(boots[0]); err == nil {
+		t.Fatalf("%s survived the cleanup; the test proves nothing", boots[0])
+	}
+	mustPost(t, s, "CREATE TABLE after_cleanup AS SELECT 1 AS x")
+	if body := mustPost(t, s, "SELECT database_name FROM duckdb_tables() WHERE table_name = 'after_cleanup'"); !strings.Contains(body, `"metis"`) {
+		t.Errorf("after cleanup: %s", body)
+	}
+	begin := time.Now()
+	s.Stop()
+	if d := time.Since(begin); d >= realCleanExit {
+		t.Errorf("Stop took %s: the engine did not exit cleanly without its boot folder", d)
+	}
+	got := engineSQL(t, eng, ws.Root, "ATTACH '"+server.Database+"' AS m (READ_ONLY);\n"+
+		"SELECT count(*) FROM duckdb_tables() WHERE database_name = 'm' AND table_name = 'after_cleanup';\n")
+	if strings.TrimSpace(got) != "1" {
+		t.Errorf("after_cleanup not in %s after stop: %q", server.Database, got)
+	}
+	assertNoBootDirs(t, ws)
+}
+
 // A metis.duckdb in SQLite format makes DuckDB load sqlite_scanner when it
 // opens the file. That must come from the tool folder, never ~/.duckdb or
 // the network (#65).

@@ -183,6 +183,7 @@ func TestStartErrors(t *testing.T) {
 		{"sources", "SELECT 1;\n-- fake: fail 1\n", "", []string{"sources.sql failed", "exit status 1", "Catalog Error: boom"}},
 		{"load", "-- fake: noload\n", "", []string{"httpserver API", "Extension httpserver not found"}},
 		{"database", "SELECT 1;\n", "fake: locked", []string{"duckdb failed to open " + Database, "exit status 1", "Conflicting lock"}},
+		{"default", "SELECT 1;\n", "fake: nouse", []string{"duckdb failed to make " + Database + " the default database", "cannot use"}},
 		{"boot", "SELECT 1;\n", "fake: nodetach", []string{"duckdb failed to switch from its boot database to " + Database, "cannot detach"}},
 	}
 	for _, tt := range tests {
