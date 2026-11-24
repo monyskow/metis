@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -149,19 +150,40 @@ func (e *Engine) command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// Environ returns env for an engine. Every DUCKDB_* variable is dropped, as
-// they change how the CLI behaves (agent mode, pager, the httpserver
-// foreground mode). DUCKDB_AGENT_MODE=0 keeps the DuckDB 2 CLI from
-// switching to agent output when it sees AI_AGENT or similar, and from
-// adding agent hints to errors. QUERY_FARM_TELEMETRY_OPT_OUT=1 keeps
+// EngineEnv lists the environment variables the bundled DuckDB 2.0.1 CLI and
+// extensions read, which metis takes away from every engine it starts. Any
+// other variable, also one named DUCKDB_* by the user for getenv() in
+// sources.sql, is passed on. The list comes from the names in the shipped
+// binaries (`grep -aoE 'DUCKDB_[A-Z0-9_]+'` on bin/duckdb and every
+// extension; the other matches are C type names) and the getenv calls in
+// github.com/Query-farm/httpserver at the pinned ref. Check it again when
+// the pin or the extension list changes; docs/upgrading.md lists it too.
+var EngineEnv = []string{
+	// The CLI (agent mode, pager, editor, startup file, history).
+	"DUCKDB_AGENT_MODE",
+	"DUCKDB_EDITOR",
+	"DUCKDB_FILE",
+	"DUCKDB_HISTORY",
+	"DUCKDB_PAGER",
+	// httpserver (URL prefix, logging, blocking httpserve_start, telemetry).
+	"DUCKDB_HTTPSERVER_BASEPATH",
+	"DUCKDB_HTTPSERVER_DEBUG",
+	"DUCKDB_HTTPSERVER_FOREGROUND",
+	"DUCKDB_HTTPSERVER_SYSLOG",
+	"QUERY_FARM_TELEMETRY_OPT_OUT",
+}
+
+// Environ returns env for an engine: without the variables in EngineEnv,
+// and with DUCKDB_AGENT_MODE=0, which keeps the DuckDB 2 CLI from switching
+// to agent output when it sees AI_AGENT or similar, and from adding agent
+// hints to errors, and QUERY_FARM_TELEMETRY_OPT_OUT=1, which keeps
 // httpserver from sending its telemetry ping. Names are compared without
 // case, as Windows does.
 func Environ(env []string) []string {
 	out := make([]string, 0, len(env)+2)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
-		upper := strings.ToUpper(name)
-		if strings.HasPrefix(upper, "DUCKDB_") || upper == "QUERY_FARM_TELEMETRY_OPT_OUT" {
+		if slices.ContainsFunc(EngineEnv, func(v string) bool { return strings.EqualFold(v, name) }) {
 			continue
 		}
 		out = append(out, kv)

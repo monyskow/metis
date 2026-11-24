@@ -191,8 +191,11 @@ func TestEnviron(t *testing.T) {
 		"Query_Farm_Telemetry_Opt_Out=",
 		"AI_AGENT=x",
 		"DUCKDBX=keep",
+		"DUCKDB_HTTPSERVER_BASEPATH=/x",
+		// A user's own variable, read with getenv() in sources.sql.
+		"DUCKDB_ERP_HOST=erp.local",
 	})
-	want := []string{"PATH=/bin", "AI_AGENT=x", "DUCKDBX=keep", "DUCKDB_AGENT_MODE=0", "QUERY_FARM_TELEMETRY_OPT_OUT=1"}
+	want := []string{"PATH=/bin", "AI_AGENT=x", "DUCKDBX=keep", "DUCKDB_ERP_HOST=erp.local", "DUCKDB_AGENT_MODE=0", "QUERY_FARM_TELEMETRY_OPT_OUT=1"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("Environ = %q, want %q", got, want)
 	}
