@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Assemble a metis distribution folder for one platform:
-#   dist/metis-<version>-<platform>/{metis, bin/duckdb, extensions/..., LICENSES/}
+#   dist/metis-<version>-<platform>/{metis, bin/duckdb, extensions/...,
+#     extension_repositories/, LICENSES/}
 # The pinned Duck-UI bundle is extracted into internal/ui/dist and embedded.
 # Usage: scripts/build.sh [platform]   (default: the host, e.g. osx_arm64)
 # Needs network for the downloads; they are cached in build/cache.
@@ -26,6 +27,12 @@ if [ -n "$DUCKDB_VERSION_ENV" ] && [ "$DUCKDB_VERSION_ENV" != "$DUCKDB_PIN" ]; t
 fi
 if [[ ! "$DUCKDB_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "DUCKDB_VERSION must look like v<major>.<minor>.<patch>, e.g. v2.0.1, got '$DUCKDB_VERSION'" >&2
+  exit 1
+fi
+# metis runs LOAD httpserver FROM query_farm, which DuckDB 1.x cannot parse.
+major="${DUCKDB_VERSION#v}"
+if [ "${major%%.*}" -lt 2 ]; then
+  echo "metis needs DuckDB 2 or later (httpserver comes from the Query.Farm repository), got $DUCKDB_VERSION" >&2
   exit 1
 fi
 
@@ -79,6 +86,7 @@ fetch() { # url dest [sha256]
   fi
   if [ ! -s "$2" ]; then
     echo "fetch $1"
+    mkdir -p "$(dirname "$2")"
     # A stalled download (under 1 KB/s for 60 s) aborts with exit 28, which --retry retries.
     curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
       -o "$2.part" "$1"
@@ -166,22 +174,46 @@ if [ ! -f "$SUMS" ]; then
   echo "WARNING: no $SUMS, so the DuckDB $DUCKDB_VERSION CLI and extensions are NOT verified." >&2
   echo "WARNING: run scripts/update-checksums.sh $DUCKDB_VERSION to pin them." >&2
 fi
+pinned() { # group file -> the pinned sha256, or nothing for an unverified trial build
+  [ "$VERIFY" = 1 ] || return 0
+  local want
+  want="$(duckdb_checksum "$SUMS" "$1" "$2")"
+  if [ -z "$want" ]; then
+    echo "no checksum for $1/$2 in $SUMS: run scripts/update-checksums.sh $DUCKDB_VERSION" >&2
+    exit 1
+  fi
+  echo "$want"
+}
+check() { # group file path: a generated file must match its pinned sha256
+  local want
+  want="$(pinned "$1" "$2")"
+  if [ -n "$want" ] && [ "$(sha256 "$3")" != "$want" ]; then
+    echo "$3 does not match $1/$2 in $SUMS: got $(sha256 "$3"), want $want" >&2
+    exit 1
+  fi
+}
 mkdir -p "$CACHE"
 downloads="$(duckdb_downloads "$DUCKDB_VERSION" "$PLATFORM")"
+# The assignments fail the build when pinned fails; inside an argument the
+# failure would be lost.
 while read -r file url; do
-  want=""
-  if [ "$VERIFY" = 1 ]; then
-    want="$(duckdb_checksum "$SUMS" "$PLATFORM" "$file")"
-    if [ -z "$want" ]; then
-      echo "no checksum for $PLATFORM/$file in $SUMS: run scripts/update-checksums.sh $DUCKDB_VERSION" >&2
-      exit 1
-    fi
-  fi
+  want="$(pinned "$PLATFORM" "$file")"
   fetch "$url" "$CACHE/$file" "$want"
 done <<<"$downloads"
+LICENSE_CACHE="build/cache/$DUCKDB_VERSION/licenses"
+licenses="$(duckdb_license_downloads "$DUCKDB_VERSION")"
+while read -r file url; do
+  want="$(pinned licenses "$file")"
+  fetch "$url" "$LICENSE_CACHE/$file" "$want"
+done <<<"$licenses"
+if [ "$(sha256 trust/query_farm.duckdb_extension.repo.json)" != "$QUERY_FARM_TRUST_SHA256" ]; then
+  echo "trust/query_farm.duckdb_extension.repo.json does not match QUERY_FARM_TRUST_SHA256 in versions.env" >&2
+  exit 1
+fi
 
 rm -rf "$OUT"
-mkdir -p "$OUT/bin" "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM"
+EXT="$OUT/extensions/$DUCKDB_VERSION/$PLATFORM"
+mkdir -p "$OUT/bin" "$EXT" "$OUT/extension_repositories"
 case "$CLI_ARCHIVE" in
   *.zip) unzip -q -o "$CACHE/$CLI_ARCHIVE" -d "$OUT/bin" ;;
   # Only the binary; tar's own error is shown, then the check below fails.
@@ -193,15 +225,41 @@ if [ ! -f "$OUT/bin/duckdb$EXE" ]; then
 fi
 chmod +x "$OUT/bin/duckdb$EXE"
 for e in $CORE_EXTENSIONS $COMMUNITY_EXTENSIONS; do
-  gunzip -c "$CACHE/$e.duckdb_extension.gz" > "$OUT/extensions/$DUCKDB_VERSION/$PLATFORM/$e.duckdb_extension"
+  gunzip -c "$CACHE/$e.duckdb_extension.gz" > "$EXT/$e.duckdb_extension"
 done
+# DuckDB 2 needs the .info file INSTALL would write (see duckdb_write_info).
+for e in $COMMUNITY_EXTENSIONS; do
+  duckdb_write_info "$EXT/$e.duckdb_extension" "$DUCKDB_VERSION" "$PLATFORM" "$e" community
+  check "$PLATFORM" "$e.duckdb_extension.info" "$EXT/$e.duckdb_extension.info"
+done
+# Where INSTALL ... FROM query_farm puts them; LOAD ... FROM query_farm
+# looks there. The trust file is what CREATE EXTENSION REPOSITORY writes;
+# the engine reads it from extension_repositories/ (engine.Repositories).
+mkdir -p "$EXT/repositories/query_farm"
+for e in $QUERY_FARM_EXTENSIONS; do
+  f="$EXT/repositories/query_farm/$e.duckdb_extension"
+  gunzip -c "$CACHE/query_farm/$e.duckdb_extension.gz" > "$f"
+  duckdb_write_info "$f" "$DUCKDB_VERSION" "$PLATFORM" "$e" query_farm
+  check "$PLATFORM" "query_farm/$e.duckdb_extension.info" "$f.info"
+done
+got="$(duckdb_extension_field "$EXT/repositories/query_farm/httpserver.duckdb_extension" 4)"
+if [ "$VERIFY" = 1 ] && [ "$got" != "$QUERY_FARM_HTTPSERVER_REF" ]; then
+  echo "httpserver is build $got, versions.env has QUERY_FARM_HTTPSERVER_REF=$QUERY_FARM_HTTPSERVER_REF" >&2
+  exit 1
+fi
+cp trust/query_farm.duckdb_extension.repo.json "$OUT/extension_repositories/"
 mkdir -p "$OUT/LICENSES"
+while read -r file _; do
+  cp "$LICENSE_CACHE/$file" "$OUT/LICENSES/$file"
+done <<<"$licenses"
 cp "$UI_CACHE/LICENSE.md" "$OUT/LICENSES/duck-ui-LICENSE.md"
 # Fonts bundled by Duck-UI.
 cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt" "$OUT/LICENSES/"
 
 LDFLAGS="-s -w -X main.version=$VERSION"
 LDFLAGS="$LDFLAGS -X github.com/monyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
+# metis doctor compares the shipped trust file with this.
+LDFLAGS="$LDFLAGS -X main.trustSHA256=$QUERY_FARM_TRUST_SHA256"
 CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$ARCH" \
   go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/metis$EXE" ./cmd/metis
 

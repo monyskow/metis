@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -106,7 +109,57 @@ func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v st
 		}
 		sub(name, "ok")
 	}
+	ok = doctorRepositories(eng, row, sub) && ok
 	return ok, true
+}
+
+// unsignedNote explains the -unsigned that metis serve's duckdb shows in the
+// process list (see engine.Repositories and docs/upgrading.md).
+const unsignedNote = "metis serve runs duckdb with -unsigned only to point it at this folder;" +
+	" its first SQL turns unsigned extensions off, before any extension loads"
+
+// trustSHA256 is QUERY_FARM_TRUST_SHA256 from versions.env, set by
+// scripts/build.sh. A plain go build leaves it empty and doctor then only
+// checks the file's contents.
+var trustSHA256 string
+
+// doctorRepositories reports the trust files of the user-provided
+// repositories. httpserver's LOAD check above already used them.
+func doctorRepositories(eng *engine.Engine, row, sub func(k, v string)) bool {
+	row("trust", eng.RepoDir)
+	file := filepath.Join(eng.RepoDir, engine.QueryFarm+".duckdb_extension.repo.json")
+	status, ok := trustStatus(file, trustSHA256)
+	sub(engine.QueryFarm, status)
+	sub("note", unsignedNote)
+	return ok
+}
+
+// trustStatus checks the Query.Farm trust file: it must be the file the
+// build pinned (when want is set), and in any case name query_farm and
+// hold at least one public key.
+func trustStatus(file, want string) (string, bool) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "MISSING: " + err.Error(), false
+	}
+	sum := sha256.Sum256(b)
+	if got := hex.EncodeToString(sum[:]); want != "" && got != want {
+		return "CHANGED: SHA-256 " + got + ", the build pinned " + want, false
+	}
+	var repo struct {
+		Name       string   `json:"name"`
+		PublicKeys []string `json:"public_keys"`
+	}
+	if err := json.Unmarshal(b, &repo); err != nil {
+		return "BROKEN: " + err.Error(), false
+	}
+	if repo.Name != engine.QueryFarm || len(repo.PublicKeys) == 0 {
+		return fmt.Sprintf("BROKEN: name %q, %d public keys", repo.Name, len(repo.PublicKeys)), false
+	}
+	if want == "" {
+		return fmt.Sprintf("ok, %d keys (SHA-256 not pinned in this build)", len(repo.PublicKeys)), true
+	}
+	return "ok", true
 }
 
 func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v string)) bool {

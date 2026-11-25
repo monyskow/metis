@@ -32,6 +32,7 @@ import (
 type Engine interface {
 	Command(ctx context.Context, dir string, args ...string) *exec.Cmd
 	Preamble(tempDir string) string
+	Repositories() (flag, sql string)
 }
 
 // Database is the file the engine opens in the workspace root.
@@ -267,13 +268,15 @@ func (s *Server) launchLocked(ctx context.Context, port int) error {
 // can be pinned to the step that broke.
 const (
 	markerPreamble = "metis: preamble done"
+	markerLoaded   = "metis: httpserver loaded"
+	markerLocked   = "metis: repositories forbidden"
 	markerBoot     = "metis: boot database detached"
 	markerOpened   = "metis: database opened"
 	markerDatabase = "metis: database attached"
 	markerSources  = "metis: sources done"
 )
 
-var markers = []string{markerPreamble, markerBoot, markerOpened, markerDatabase, markerSources}
+var markers = []string{markerPreamble, markerLoaded, markerLocked, markerBoot, markerOpened, markerDatabase, markerSources}
 
 var (
 	errBind         = errors.New("API port is taken")
@@ -290,21 +293,40 @@ const tokenVar = "metis_api_key"
 // Options.Log. httpserver keeps its own copy, so the variable is reset at
 // once.
 //
+// The engine runs with -unsigned (see engine.Repositories), so the order
+// matters:
+//
+//  1. engine.Repositories points extension_repository_directory at the tool
+//     folder and turns unsigned extensions off again, before anything loads.
+//  2. The preamble.
+//  3. LOAD httpserver FROM query_farm, which reads the trust file there.
+//  4. allow_extension_repositories = 'forbidden', which DuckDB does not let
+//     go back. Without it, SQL from sources.sql or the API could still run
+//     CREATE EXTENSION REPOSITORY with a key of its own, which writes a
+//     trust file and makes extensions signed with that key loadable.
+//  5. Database, sources.sql, httpserve_start.
+//
 // Database is attached only after the preamble: opening it is enough to make
 // DuckDB load extensions (a SQLite file loads sqlite_scanner), and before
-// the preamble that would come from ~/.duckdb or the network (#65). It must
-// still be the default database of every connection, not only of the CLI
-// one: httpserver runs each request on a new connection, and USE is per
-// connection. DuckDB 1.5 has no SQL to set the instance's default database;
-// new connections get the startup database's name, even after it is
-// detached. So the engine starts on an empty boot file named "metis" (see
-// startProcess), steps onto an in-memory database, detaches the boot file,
-// and attaches Database under the same name. (DuckDB 2.0.1's source instead
-// moves the default to the oldest database left on DETACH, which is Database
-// here too.)
+// the preamble that would come from ~/.duckdb or the network (#65), and
+// before step 1 even unsigned. It must still be the default database of
+// every connection, not only of the CLI one: httpserver runs each request on
+// a new connection, and USE is per connection. DuckDB has no SQL to set the
+// instance's default database. On 1.5, new connections get the startup
+// database's name, even after it is detached; 2.0.1 moves the default to the
+// oldest database left on DETACH, which is Database here (both checked by
+// TestRealDatabaseIsDefault). So the engine starts on an empty boot file
+// named "metis" (see startProcess), steps onto an in-memory database,
+// detaches the boot file, and attaches Database under the same name.
 func (s *Server) input(port int) string {
-	return s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
+	_, first := s.eng.Repositories()
+	return first +
+		s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
 		".print " + markerPreamble + "\n" +
+		engine.Load("httpserver") + "\n" +
+		".print " + markerLoaded + "\n" +
+		"SET allow_extension_repositories = 'forbidden';\n" +
+		".print " + markerLocked + "\n" +
 		"ATTACH ':memory:' AS " + bootDBName + ";\n" +
 		"USE " + bootDBName + ";\n" +
 		"DETACH " + DatabaseName + ";\n" +
@@ -316,7 +338,6 @@ func (s *Server) input(port int) string {
 		".print " + markerDatabase + "\n" +
 		".read " + engine.Quote(s.sources) + "\n" +
 		".print " + markerSources + "\n" +
-		"LOAD httpserver;\n" +
 		"SET VARIABLE " + tokenVar + " = " + engine.Quote(s.token) + ";\n" +
 		fmt.Sprintf("SELECT httpserve_start(%s, %d, getvariable('%s')) AS httpserver;\n", engine.Quote(Host), port, tokenVar) +
 		"RESET VARIABLE " + tokenVar + ";\n"
@@ -346,7 +367,8 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	// Relative to the workspace, the engine's working folder, like the old
 	// "metis.duckdb" argument: no long or non-ANSI absolute path on the
 	// command line on Windows.
-	cmd := s.eng.Command(pctx, s.root, filepath.Join(workspace.TempDir, filepath.Base(boot), DatabaseName))
+	flag, _ := s.eng.Repositories()
+	cmd := s.eng.Command(pctx, s.root, flag, filepath.Join(workspace.TempDir, filepath.Base(boot), DatabaseName))
 	cmd.Env = withoutForeground(cmd.Env)
 	if cmd.WaitDelay == 0 {
 		// A grandchild holding stdout (".shell cmd &" in sources.sql, or
@@ -495,8 +517,12 @@ func (s *Server) startError(p *process) error {
 		return p.exitError("duckdb failed to make " + Database + " the default database")
 	case p.steps.seen(markerBoot):
 		return p.exitError("duckdb failed to open " + Database)
-	case p.steps.seen(markerPreamble):
+	case p.steps.seen(markerLocked):
 		return p.exitError("duckdb failed to switch from its boot database to " + Database)
+	case p.steps.seen(markerLoaded):
+		return p.exitError("duckdb failed to forbid new extension repositories")
+	case p.steps.seen(markerPreamble):
+		return p.exitError("duckdb failed to load httpserver")
 	default:
 		return p.exitError("duckdb failed to start")
 	}

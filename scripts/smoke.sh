@@ -52,7 +52,7 @@ echo "== network is off"
 # HTTP error from a server) means a path out. The extension directory is a
 # throwaway one, so a download could not leak into the checks below.
 rc=0
-out="$("$duckdb" -c "SET extension_directory = '$(native "$work/probe")'; INSTALL httpfs;" 2>&1)" || rc=$?
+out="$(DUCKDB_AGENT_MODE=0 "$duckdb" -c "SET extension_directories = ['$(native "$work/probe")']; INSTALL httpfs;" 2>&1)" || rc=$?
 echo "$out"
 if [ "$rc" = 0 ] || ! grep -q 'Could not establish connection' <<<"$out"; then
   fail "duckdb reached the network (exit $rc), want a failed connection"
@@ -67,12 +67,24 @@ if [ -z "$windows" ]; then
   case "$rc" in 6 | 7) ;; *) fail "curl exit $rc, want 6 or 7" ;; esac
 fi
 
+echo "== read-only tool folder"
+# DuckDB must only read the extensions and the trust files (#58). They stay
+# read-only for the rest of the test, and must be unchanged at the end.
+if command -v sha256sum >/dev/null 2>&1; then sum=(sha256sum); else sum=(shasum -a 256); fi
+tree_sums() { find "$dist/extensions" "$dist/extension_repositories" -type f -exec "${sum[@]}" {} +; }
+tree_sums | sort >"$work/tool-before.txt"
+chmod -R a-w "$dist/extensions" "$dist/extension_repositories"
+trap 'chmod -R u+w "$dist/extensions" "$dist/extension_repositories"' EXIT
+
 echo "== metis doctor"
 ws="$work/shop"
 cp -R "$example" "$ws"
 "$metis" doctor -w "$(native "$ws")" | tee "$work/doctor.txt"
-# The zip is named after the platform it holds.
-"$here/check-doctor.sh" "$work/doctor.txt" "${dist##*-}"
+# The zip is named after the platform it holds; a trial build
+# (DUCKDB_VERSION override) adds -duckdb<version>.
+name="${dist##*/}"
+name="${name%-duckdbv*}"
+"$here/check-doctor.sh" "$work/doctor.txt" "${name##*-}"
 
 echo "== metis run"
 (cd "$ws" && "$metis" run)
@@ -93,8 +105,8 @@ echo "== metis serve on a SQLite-format metis.duckdb"
 sqlite_ws="$work/shop-sqlite"
 cp -R "$ws" "$sqlite_ws"
 rm -f "$sqlite_ws/metis.duckdb" "$sqlite_ws/metis.duckdb.wal"
-(cd "$sqlite_ws" && "$duckdb" -bail -batch <<SQL
-SET extension_directory = '$(native "$dist/extensions")';
+(cd "$sqlite_ws" && DUCKDB_AGENT_MODE=0 "$duckdb" -bail -batch <<SQL
+SET extension_directories = ['$(native "$dist/extensions")'];
 SET autoinstall_known_extensions = false;
 ATTACH 'metis.duckdb' AS m (TYPE sqlite);
 CREATE TABLE m.note AS SELECT 'sqlite' AS kind;
@@ -108,5 +120,7 @@ node "$here/smoke-serve.mjs" "$(native "$dist")" "$(native "$sqlite_ws")"
 left="$(find "$work/home" -type f)"
 [ -z "$left" ] || fail "files written to the home folder: $left"
 [ ! -e "$work/home/.duckdb" ] || fail "DuckDB wrote to the home folder: $(find "$work/home/.duckdb")"
+tree_sums | sort >"$work/tool-after.txt"
+diff "$work/tool-before.txt" "$work/tool-after.txt" || fail "the tool's extensions or trust files changed"
 
 echo "smoke test passed"

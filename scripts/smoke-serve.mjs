@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The serve part of scripts/smoke.sh: run `metis serve -no-open` from a
 // distribution on a workspace where examples/shop has run, load the UI page,
-// run a query through the HTTP API the UI uses, check that serve started no
+// run a query through the HTTP API the UI uses, check that SQL through it
+// cannot undo the extension lock-down (#58), check that serve started no
 // program other than the bundled duckdb, then stop serve. serve's output is
 // printed at the end, also when a check fails, and serve is always stopped.
 //
@@ -14,9 +15,9 @@
 // its exit code is not checked (#37).
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { SetupError } from "./lib/proc.mjs";
 import { findDist, startServe, stopServe } from "./lib/serve.mjs";
 
@@ -67,8 +68,65 @@ function children(pid) {
     .map((m) => m[1]);
 }
 
+// checkLockedDown runs the #58 checks through /api/: the engine started
+// with -unsigned, but its first SQL turned unsigned extensions off and,
+// after LOAD httpserver, forbade new extension repositories. SQL must not
+// undo that, a tampered extension must not load, and mssql still must.
+async function checkLockedDown(dist, ws, api) {
+  const sql = (s) => s.replaceAll("\\", "/");
+  const settings = await api(
+    "SELECT current_setting('allow_unsigned_extensions'), current_setting('allow_extension_repositories')",
+  );
+  console.log(`settings: ${settings.body}`);
+  let got;
+  try {
+    got = JSON.stringify(JSON.parse(settings.body).data[0]);
+  } catch {
+    got = settings.body;
+  }
+  check(got === '[false,"forbidden"]', `unsigned and repositories settings are ${got}, want [false,"forbidden"]`);
+
+  const ext = join(dist, "extensions");
+  const [ver] = readdirSync(ext);
+  const [plat] = readdirSync(join(ext, ver));
+  const mssql = join(ext, ver, plat, "mssql.duckdb_extension");
+  const root = join(ws, "tmp", "tampered");
+  const tampered = join(root, ver, plat, "mssql.duckdb_extension");
+  // Written, not copied: a copy would keep the read-only mode smoke.sh
+  // gives the tool folder.
+  rmSync(root, { recursive: true, force: true });
+  mkdirSync(dirname(tampered), { recursive: true });
+  const b = readFileSync(mssql);
+  b[b.length >> 1] ^= 0xff;
+  writeFileSync(tampered, b);
+  writeFileSync(`${tampered}.info`, readFileSync(`${mssql}.info`));
+
+  const key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmWRL7Nbf52fA+tthCdnEvkg3tZ3rbiGYbPp76W+sf+ys+hlIEaHKzs9Hu7l+OlDcmFQdtooFEmX836BV4cedEOQ0Y/8TuXOaGuDkpJiBfErQUn2M61kjDXw4nBXZqKeJwWK3remBUsSWdrgj3Dx654yQTzz/FthThtQWhAQ/izmkqPu4YgA58R9G0IFR7/n6UAWaIBmnvjH55fw43jOOUQtN/JsiI4Gs8pT6xUU0TzBnXB2+0AeR9jYZpnw6yFcrT+9RuDHMLAjcSXfCI+ftvCYZnZDqL9c719o58vBp6WsE/FKhxaZVjjxno1bdtEJYlKOLEtTmr3bfh5/QXrVfiQIDAQAA";
+  const refused = [
+    "SET allow_unsigned_extensions = true",
+    `SET extension_repository_directory = '${sql(join(ws, "tmp"))}'`,
+    "SET allow_extension_repositories = 'allowed'",
+    `CREATE EXTENSION REPOSITORY own WITH PREFIX 'http://127.0.0.1:9' USING PUBLIC KEY '${key}'`,
+    `LOAD '${sql(tampered)}'`,
+    `SET extension_directories = ['${sql(root)}']; LOAD mssql`,
+  ];
+  for (const s of refused) {
+    const r = await api(s);
+    console.log(`refused? ${s.slice(0, 60)}: ${r.status} ${r.body.split("\n")[0].slice(0, 160)}`);
+    check(r.status !== 200, `${s} ran through /api/`);
+  }
+  for (const s of [`SET extension_directories = ['${sql(ext)}']`, "LOAD mssql"]) {
+    const r = await api(s);
+    check(r.status === 200, `${s} failed through /api/: ${r.status} ${r.body}`);
+  }
+  const loaded = await api(
+    "SELECT count(*) FROM duckdb_extensions() WHERE loaded AND extension_name IN ('mssql', 'httpserver')",
+  );
+  check(/\[2\]/.test(loaded.body), `mssql and httpserver not both loaded: ${loaded.body}`);
+}
+
 async function main(distArg, ws) {
-  const { bin } = findDist(distArg);
+  const { bin, dist } = findDist(distArg);
   const serve = startServe(bin, ws);
   let stopped = false;
   try {
@@ -95,6 +153,14 @@ async function main(distArg, ws) {
       n = NaN;
     }
     check(n > 0, "query answer is not a row count");
+
+    await checkLockedDown(dist, ws, (sql) =>
+      request(`${url}api/`, {
+        method: "POST",
+        headers: { "X-API-Key": key, format: "JSONCompact" },
+        body: sql,
+      }),
+    );
 
     // Only the bundled duckdb is cut off on Windows (see release.yml), so
     // anything else serve starts would have the network. conhost.exe is the

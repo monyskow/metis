@@ -85,14 +85,14 @@ func TestRealDatabaseIsDefault(t *testing.T) {
 	// Every check is a request of its own, so a new connection.
 	checks := []struct{ sql, want string }{
 		{"SELECT current_database() AS db, current_schema() AS s", `{"db":"metis","s":"main"}`},
-		{"SELECT n FROM existing", `{"n":"7"}`},
-		{"CREATE TABLE made_here AS SELECT 1 AS x", `"Count":"1"`},
+		{"SELECT n FROM existing", `{"n":7}`},
+		{"CREATE TABLE made_here AS SELECT 1 AS x", `"Count":1`},
 		{"SELECT database_name FROM duckdb_tables() WHERE table_name = 'made_here'", `{"database_name":"metis"}`},
 		{"SELECT database_name FROM duckdb_tables() WHERE table_name = 'from_sources'", `{"database_name":"metis"}`},
 		{"SHOW TABLES", `{"name":"made_here"}`},
 		// Duck-UI's catalog: SHOW DATABASES, then information_schema per database.
 		{"SHOW DATABASES", `{"database_name":"metis"}`},
-		{"SELECT count(*) AS n FROM (SHOW DATABASES)", `{"n":"1"}`},
+		{"SELECT count(*) AS n FROM (SHOW DATABASES)", `{"n":1}`},
 		{"SELECT string_agg(table_name, ',' ORDER BY table_name) AS t FROM information_schema.tables WHERE table_catalog = 'metis'", `{"t":"existing,from_sources,made_here"}`},
 	}
 	for _, c := range checks {
@@ -105,7 +105,7 @@ func TestRealDatabaseIsDefault(t *testing.T) {
 	if err := s.Restart(ctx); err != nil { // kills the engine: no checkpoint
 		t.Fatal(err)
 	}
-	if body := mustPost(t, s, "SELECT y FROM before_kill"); !strings.Contains(body, `"y":"2"`) {
+	if body := mustPost(t, s, "SELECT y FROM before_kill"); !strings.Contains(body, `"y":2`) {
 		t.Errorf("table lost across a kill: %s", body)
 	}
 	mustPost(t, s, "CREATE TABLE before_stop AS SELECT 3 AS z")
@@ -189,7 +189,7 @@ func TestRealSQLiteDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Stop)
-	if body := mustPost(t, s, "SELECT a FROM s"); !strings.Contains(body, `"a":"7"`) {
+	if body := mustPost(t, s, "SELECT a FROM s"); !strings.Contains(body, `"a":7`) {
 		t.Errorf("SELECT a FROM s: %s", body)
 	}
 	if body := mustPost(t, s, "SELECT current_database() AS db"); !strings.Contains(body, `"db":"metis"`) {

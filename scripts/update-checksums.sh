@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Download the DuckDB CLI archive and every extension for all shipped
 # platforms and write their SHA-256 values to checksums/duckdb-<version>.sha256,
-# which scripts/build.sh checks the downloads against.
-# Usage: scripts/update-checksums.sh [--no-gh] <version>   e.g. v1.5.6
+# which scripts/build.sh checks the downloads against. The .info files
+# build.sh generates for the community and Query.Farm extensions, and the
+# licence texts, are listed there too.
+# It also checks that trust/query_farm.duckdb_extension.repo.json holds the
+# keys the Query.Farm repository publishes, and that its httpserver build
+# links the OpenSSL named in versions.env.
+# Usage: scripts/update-checksums.sh [--no-gh] <version>   e.g. v2.0.1
 # The CLI archives are also compared with the SHA-256 digests GitHub lists
 # for the release assets, through gh. --no-gh skips that comparison.
 # Downloads go to a fresh temporary folder, not build/cache, so the values
@@ -50,18 +55,64 @@ else
   echo "--no-gh: CLI archives are not compared with the GitHub release digests" >&2
 fi
 
+get() { # url dest
+  echo "fetch $1" >&2
+  mkdir -p "$(dirname "$2")"
+  # A stalled download (under 1 KB/s for 60 s) aborts with exit 28, which --retry retries.
+  curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$2" "$1"
+}
+
+# The trust file must hold exactly the keys the repository publishes (PEM
+# there, the base64 body in the trust file).
+get "$QUERY_FARM_URL/.well-known/duckdb-extension-repo.json" "$TMP/repo.json"
+published="$(grep -o '"-----BEGIN PUBLIC KEY-----[^"]*"' "$TMP/repo.json" |
+  sed -e 's/-----[A-Z ]*-----//g' -e 's/\\n//g' -e 's/"//g' | sort)"
+pinned="$(grep -oE '"MII[A-Za-z0-9+/=]+"' trust/query_farm.duckdb_extension.repo.json | tr -d '"' | sort)"
+if [ -z "$published" ] || [ "$published" != "$pinned" ]; then
+  echo "the keys in trust/query_farm.duckdb_extension.repo.json differ from $QUERY_FARM_URL/.well-known/duckdb-extension-repo.json" >&2
+  echo "published:" >&2
+  echo "$published" >&2
+  exit 1
+fi
+echo "trust file matches the keys the Query.Farm repository publishes" >&2
+
 : >"$TMP/sums"
 for platform in $PLATFORMS; do
   mkdir -p "$TMP/$platform"
   list="$(duckdb_downloads "$VERSION" "$platform")"
   while read -r file url; do
-    echo "fetch $url" >&2
-    # A stalled download (under 1 KB/s for 60 s) aborts with exit 28, which --retry retries.
-    curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
-      -o "$TMP/$platform/$file" "$url"
+    get "$url" "$TMP/$platform/$file"
     echo "$(sha256 "$TMP/$platform/$file")  $platform/$file" >>"$TMP/sums"
   done <<<"$list"
+  # The .info files build.sh writes, from the same extension files.
+  for e in $COMMUNITY_EXTENSIONS; do
+    gunzip -c "$TMP/$platform/$e.duckdb_extension.gz" >"$TMP/$platform/$e.duckdb_extension"
+    duckdb_write_info "$TMP/$platform/$e.duckdb_extension" "$VERSION" "$platform" "$e" community
+    echo "$(sha256 "$TMP/$platform/$e.duckdb_extension.info")  $platform/$e.duckdb_extension.info" >>"$TMP/sums"
+  done
+  for e in $QUERY_FARM_EXTENSIONS; do
+    f="$TMP/$platform/query_farm/$e.duckdb_extension"
+    gunzip -c "$f.gz" >"$f"
+    duckdb_write_info "$f" "$VERSION" "$platform" "$e" query_farm
+    echo "$(sha256 "$f.info")  $platform/query_farm/$e.duckdb_extension.info" >>"$TMP/sums"
+  done
+  f="$TMP/$platform/query_farm/httpserver.duckdb_extension"
+  got="$(duckdb_extension_field "$f" 4)"
+  if [ "$got" != "$QUERY_FARM_HTTPSERVER_REF" ]; then
+    echo "$platform httpserver is build $got, versions.env has QUERY_FARM_HTTPSERVER_REF=$QUERY_FARM_HTTPSERVER_REF" >&2
+    exit 1
+  fi
+  if ! LC_ALL=C grep -aq "OpenSSL $OPENSSL_VERSION " "$f"; then
+    echo "$platform httpserver does not link OpenSSL $OPENSSL_VERSION; found:" >&2
+    LC_ALL=C grep -aoE 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+ ' "$f" | sort -u >&2 || true
+    exit 1
+  fi
 done
+
+while read -r file url; do
+  get "$url" "$TMP/licenses/$file"
+  echo "$(sha256 "$TMP/licenses/$file")  licenses/$file" >>"$TMP/sums"
+done <<<"$(duckdb_license_downloads "$VERSION")"
 
 if [ "$USE_GH" = 1 ]; then
   failed=0

@@ -123,7 +123,6 @@ func TestStartServesAPI(t *testing.T) {
 
 	got, _ := os.ReadFile(dump)
 	want := ".print " + markerSources + "\n" +
-		"LOAD httpserver;\n" +
 		"SET VARIABLE metis_api_key = '" + s.Token() + "';\n" +
 		"SELECT httpserve_start('127.0.0.1', " + strconv.Itoa(s.Port()) + ", getvariable('metis_api_key')) AS httpserver;\n" +
 		"RESET VARIABLE metis_api_key;\n"
@@ -181,13 +180,20 @@ func TestStartErrors(t *testing.T) {
 		want              []string
 	}{
 		{"sources", "SELECT 1;\n-- fake: fail 1\n", "", []string{"sources.sql failed", "exit status 1", "Catalog Error: boom"}},
-		{"load", "-- fake: noload\n", "", []string{"httpserver API", "Extension httpserver not found"}},
+		{"load", "SELECT 1;\n", "", []string{"duckdb failed to load httpserver", "Extension httpserver not found"}},
+		{"forbid", "SELECT 1;\n", "", []string{"duckdb failed to forbid new extension repositories", "cannot forbid"}},
 		{"database", "SELECT 1;\n", "fake: locked", []string{"duckdb failed to open " + Database, "exit status 1", "Conflicting lock"}},
 		{"default", "SELECT 1;\n", "fake: nouse", []string{"duckdb failed to make " + Database + " the default database", "cannot use"}},
 		{"boot", "SELECT 1;\n", "fake: nodetach", []string{"duckdb failed to switch from its boot database to " + Database, "cannot detach"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			switch tt.name {
+			case "load":
+				t.Setenv(fakeNoLoadEnv, "1")
+			case "forbid":
+				t.Setenv(fakeNoForbidEnv, "1")
+			}
 			ws := testWS(t, tt.sources)
 			if tt.db != "" {
 				if err := os.WriteFile(filepath.Join(ws.Root, Database), []byte(tt.db), 0o644); err != nil {
@@ -256,6 +262,39 @@ func TestStartAttachesDatabaseAfterPreamble(t *testing.T) {
 	sources := strings.Index(in, ".read ")
 	if preamble < 0 || attach < preamble || use < attach || sources < use {
 		t.Errorf("want preamble, ATTACH, USE, .read in that order:\n%s", in)
+	}
+}
+
+// The serve engine's stdin (#58): the Repositories lines first, then the
+// preamble, LOAD httpserver from its repository, repositories forbidden,
+// and only then the database, sources.sql and the API.
+func TestInputOrder(t *testing.T) {
+	ws := testWS(t, "SELECT 1;\n")
+	s := &Server{eng: fakeEngine{}, root: ws.Root, sources: "sources.sql", token: "tok"}
+	in := s.input(1234)
+	steps := []string{
+		fakeFirst,
+		"SET temp_directory = ", // the fake preamble
+		".print " + markerPreamble,
+		"LOAD httpserver FROM query_farm;",
+		".print " + markerLoaded,
+		"SET allow_extension_repositories = 'forbidden';",
+		".print " + markerLocked,
+		"DETACH " + DatabaseName + ";",
+		"ATTACH '" + Database + "' AS " + DatabaseName + ";",
+		".read ",
+		"httpserve_start(",
+	}
+	if !strings.HasPrefix(in, fakeFirst+"\n") {
+		t.Errorf("stdin does not start with the Repositories lines:\n%s", in)
+	}
+	last := -1
+	for _, step := range steps {
+		i := strings.Index(in, step)
+		if i <= last {
+			t.Fatalf("%q missing or out of order:\n%s", step, in)
+		}
+		last = i
 	}
 }
 

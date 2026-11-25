@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -43,6 +45,78 @@ func wantLine(t *testing.T, out, want string) {
 	t.Helper()
 	if !strings.Contains(out, want) {
 		t.Errorf("output has no %q:\n%s", want, out)
+	}
+}
+
+func TestDoctorRepositories(t *testing.T) {
+	repo := t.TempDir()
+	eng := &engine.Engine{RepoDir: repo}
+	run := func() (bool, string) {
+		var out strings.Builder
+		row := func(k, v string) { fmt.Fprintf(&out, "%-12s %s\n", k, v) }
+		sub := func(k, v string) { fmt.Fprintf(&out, "  %-18s %s\n", k, v) }
+		ok := doctorRepositories(eng, row, sub)
+		return ok, out.String()
+	}
+	ok, out := run()
+	if ok {
+		t.Errorf("ok without the trust file:\n%s", out)
+	}
+	wantLine(t, out, "query_farm         MISSING")
+	wantLine(t, out, "-unsigned")
+
+	// The real trust file, as the build pins it.
+	real, err := os.ReadFile(filepath.Join("..", "..", "trust", "query_farm.duckdb_extension.repo.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(repo, "query_farm.duckdb_extension.repo.json")
+	if err := os.WriteFile(file, real, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(real)
+	pinned := hex.EncodeToString(sum[:])
+	t.Cleanup(func() { trustSHA256 = "" })
+	trustSHA256 = pinned
+	ok, out = run()
+	if !ok {
+		t.Errorf("not ok with the pinned trust file:\n%s", out)
+	}
+	wantLine(t, out, "trust        "+repo)
+	wantLine(t, out, "query_farm         ok\n")
+
+	// A dev build has no pin: the contents are still checked.
+	trustSHA256 = ""
+	if ok, out = run(); !ok {
+		t.Errorf("not ok without a pin:\n%s", out)
+	}
+	wantLine(t, out, "query_farm         ok, 2 keys (SHA-256 not pinned in this build)")
+
+	for name, body := range map[string]string{
+		"changed": strings.Replace(string(real), "MIIB", "MIIC", 1),
+		"no keys": `{"name": "query_farm", "public_keys": []}`,
+		"other":   `{"name": "other", "public_keys": ["MIIB"]}`,
+		"no json": "not json",
+	} {
+		if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, pin := range []string{pinned, ""} {
+			trustSHA256 = pin
+			ok, out = run()
+			if name == "changed" && pin == "" {
+				// Still valid JSON with two keys: only the pin catches it.
+				continue
+			}
+			if ok {
+				t.Errorf("%s, pin %q: ok:\n%s", name, pin, out)
+			}
+			if pin != "" {
+				wantLine(t, out, "query_farm         CHANGED: SHA-256 ")
+			} else {
+				wantLine(t, out, "query_farm         BROKEN: ")
+			}
+		}
 	}
 }
 
