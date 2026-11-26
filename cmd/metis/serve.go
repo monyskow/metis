@@ -78,6 +78,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	port := fs.Int("port", 0, "UI port on 127.0.0.1; 0 = a free one")
 	noOpen := fs.Bool("no-open", false, "do not open the browser")
 	db := fs.String("db", "", "open database `file` (relative to the current folder; created when missing) instead of an in-memory database")
+	maxRows := fs.Int64("max-rows", uiserver.DefaultMaxRows, "most rows a UI query may return; 0 = no limit")
 	var sqlFiles stringList
 	fs.Var(&sqlFiles, "sql", "run `file` after the sources file, at every start (relative to the current folder; repeatable, in order)")
 	fs.Usage = func() {
@@ -94,6 +95,13 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if *port < 0 || *port > 65535 {
 		fmt.Fprintf(stderr, "metis: bad -port %d, want 1 to 65535 or 0 for a free port\n", *port)
 		return exitUsage
+	}
+	if *maxRows < 0 || *maxRows > uiserver.MaxMaxRows {
+		fmt.Fprintf(stderr, "metis: bad -max-rows %d, want a row count up to %d or 0 for no limit\n", *maxRows, uiserver.MaxMaxRows)
+		return exitUsage
+	}
+	if *maxRows == 0 {
+		*maxRows = -1 // uiserver: negative = no limit
 	}
 
 	ws, err := workspace.Open(*dir)
@@ -123,7 +131,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	// A new UI key on every start: a tab opened before needs a reload.
 	ref := &engineRef{}
-	h, err := uiserver.New(uiFS(), ref, uiserver.Options{Log: stderr})
+	h, err := uiserver.New(uiFS(), ref, uiserver.Options{Log: stderr, MaxRows: *maxRows})
 	if err != nil {
 		// A binary without the UI bundle is an install problem.
 		fmt.Fprintf(stderr, "metis: %v\n", err)

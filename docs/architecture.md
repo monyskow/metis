@@ -213,7 +213,7 @@ The same for every command.
 |---|---|---|
 | 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
 | 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/` or the sources file cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file or a `-sql` file, or a `-db` file DuckDB cannot open), the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created |
-| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter` or `-port`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
+| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port` or `-max-rows`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
 | 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
 Rule of thumb: 2 means changing the command line (or the workspace files
@@ -398,7 +398,7 @@ Compatibility rules:
 ## `metis serve`
 
 ```
-metis serve [-w <dir>] [-env <name>] [-db <file>] [-sql <file>]... [-port <ui-port>] [-no-open]
+metis serve [-w <dir>] [-env <name>] [-db <file>] [-sql <file>]... [-port <ui-port>] [-max-rows <n>] [-no-open]
 metis [flags]     # the same: no command, or a flag first, is serve
 ```
 
@@ -625,6 +625,44 @@ Scheduler or with redirected stdin it never waits.
      (checked in headless Chrome). A response without `Content-Length` is
      counted while it streams and the connection is cut at the cap, so the
      browser sees a failed request, never a silently truncated result.
+   - A row limit on `/api/`, 100000 rows by default (`-max-rows`, 0 = off).
+     The byte cap alone comes too late: httpserver builds the whole result
+     in memory, outside `memory_limit`, before the first byte (about 1.5 GB
+     of engine RSS per 1M rows of 20 text columns), and an aborted query
+     keeps running. Duck-UI's table preview is `SELECT * FROM
+     "db"."schema"."table"` with no `LIMIT`. So for every `POST` with
+     `format: JSONCompact` (all Duck-UI queries) of up to 1 MB of SQL, the
+     proxy strips trailing blanks and `;` and first asks the engine, in a
+     request of its own (same token, 5 s timeout):
+     `json_serialize_sql(<sql>)` and `json_serialize_sql(<wrapped>)` must
+     both have `error = false` and exactly one statement, where `<wrapped>`
+     is `SELECT * FROM (\n<sql>\n) LIMIT <n+1>` (the line breaks stop a
+     trailing `-- comment` from eating the parenthesis). `json_serialize_sql`
+     only parses, it neither binds nor runs, and refuses every statement but
+     SELECT. Checked on 2.0.1: `SELECT`, `FROM t`, `WITH`, `VALUES`,
+     `UNION`, `DESCRIBE`, `SHOW`, `SUMMARIZE` and `UNPIVOT` are wrapped and
+     give the same result; `PIVOT`, `EXPLAIN`, `CALL`, `PRAGMA`, DDL, DML,
+     `SET`, several statements, `SELECT 1; -- c` and syntax errors pass
+     unchanged. When the check says yes, the wrapped query goes to the
+     engine instead, and a 200 answer is read whole (still under the byte
+     cap): its `rows` field above n gives status 500, `text/plain`,
+     "metis: the result has more than 100000 rows, the limit for the UI.
+     Add LIMIT to the query, write the result to a file with COPY TO, or
+     start metis serve with a higher -max-rows." Any other check answer, an
+     error or a timeout lets the query pass unchanged, with only the byte
+     cap. Side effects of the subquery: duplicate column names come back
+     as `a`, `a_1`; an inner `ORDER BY` keeps its order; a DuckDB error
+     (binder, catalog, conversion) says `LINE 2:` for the user's line 1,
+     one higher because of the added `SELECT * FROM (` line, with the same
+     line text and caret column (checked on 2.0.1). The proxy holds each
+     limited answer in memory, up to the byte cap (256 MB by default):
+     `rows` comes at the end of the JSONCompact body, so it must see the end
+     before it picks 200 or 500. Concurrent queries from several tabs each
+     hold their own. 100M rows, narrow
+     or wide, now fail in under a second, and the engine answers at once
+     after. The check costs one more round trip, about 0.6 ms: 510
+     `DESCRIBE`s at catalog load went from 0.3 to 0.6 s in
+     `scripts/bench-catalog.mjs -generate duckdb:500`.
    - Engine down or restarting: 502 with "metis: the DuckDB engine does not
      answer (it may be restarting or stopped). Try again in a moment."
    - Static files with SPA fallback: a path without a file extension that
@@ -801,18 +839,24 @@ what Go and Windows document, not a measurement.
 
 ### Limits of this mode
 
-- One DuckDB process serves all UI requests, one at a time (measured in M0:
-  four parallel requests take four times as long as one). Session state
-  (`SET`, temp tables) is shared across requests.
+- One DuckDB process serves all UI requests. On v1.5.6 httpserver served
+  them one at a time (measured in M0: four parallel requests took four
+  times as long as one); on 2.0.1 with the Query.Farm build they run
+  concurrently (`SELECT 1` answers in under 1 ms while a 12 s query runs).
+  Session state (`SET`, temp tables) is shared across requests.
 - Closing a tab or pressing cancel in the UI aborts the HTTP request only.
-  The query keeps running and blocks every other request until it ends.
-  The only real cancel is restarting the engine process (`r` and Enter in
-  the terminal of `metis serve`).
-- Duck-UI sends the query text unchanged, with no `LIMIT`. A result above
-  roughly 500 MB of JSON cannot be held by the browser, and Duck-UI then
-  reports "0 rows returned" instead of an error. The `/api/` proxy cuts
-  responses above a cap (default 256 MB) and returns an error that says to
-  add `LIMIT` or use `COPY TO`.
+  The query keeps running in the engine, and aborted queries pile up. The
+  only real cancel is restarting the engine process (`r` and Enter in the
+  terminal of `metis serve`).
+- httpserver holds the whole result in memory before it answers, outside
+  `memory_limit`: no error, no spill. Duck-UI sends the query text
+  unchanged, with no `LIMIT`, and a result above roughly 500 MB of JSON
+  cannot be held by the browser either (Duck-UI then reports "0 rows
+  returned" instead of an error). The `/api/` proxy runs a single SELECT
+  with a row limit (default 100000) and cuts responses above a byte cap
+  (default 256 MB); both return an error that says to add `LIMIT` or use
+  `COPY TO`. Other statements (`PIVOT`, `EXPLAIN`, several statements)
+  have only the byte cap.
 - Reload with a live log is a `metis run` feature, not a UI feature. Duck-UI
   is for querying, browsing results and exporting.
 - The UI's file features operate on its in-browser WASM engine, not on the
@@ -1114,14 +1158,17 @@ strict CSP and the response cap described under `metis serve`.
    building from source.
 3. **httpserver.** Several statements per request work; the result is the
    last statement's. State persists across requests. Requests are
-   serialized. Cancel does not exist (see limits). No size limit on the
+   serialized (on v1.5.6; on 2.0.1 they run concurrently, see
+   [Limits of this mode](#limits-of-this-mode)). Cancel does not exist:
+   an aborted query keeps running (see limits). No size limit on the
    server: 10M rows came back as 553 MB of JSON in 8.4 s, engine RSS grew
-   to 2.4 GB. CORS answers `*`, so the token is the only guard against
+   to 2.4 GB. On 2.0.1 the result is still built whole before the first
+   byte and outside `memory_limit`; metis limits rows in the proxy. CORS answers `*`, so the token is the only guard against
    other pages on the same machine. Missing or wrong key: 401.
 4. **Catalog.** Duck-UI shows attached mssql schemas and tables. It runs
    `SHOW DATABASES`, then `information_schema.tables` per database, then
    one `DESCRIBE` per table. On a database with thousands of tables this
-   is thousands of serialized requests at UI start. Measured in #11, see
+   is thousands of requests, one after another, at UI start. Measured in #11, see
    [Catalog load time](#catalog-load-time).
 5. **mssql types**, all read correctly:
 
@@ -1707,7 +1754,7 @@ editor's SQL then runs as on the engine, `sources.sql` catalogs included.
 
 ### Concurrency and cancel
 
-- Not serialized like httpserver: on 2.0.1 a small query from a second
+- Not serialized like httpserver on v1.5.6: on 2.0.1 a small query from a second
   client answered in about 0.2 s (CLI start included) while a 4 s query
   ran. One long query no longer blocks the UI.
 - Cancel from the page does not work: the WASM worker waits in one
