@@ -82,6 +82,8 @@ func TestServeArgs(t *testing.T) {
 		{name: "port not a number", args: []string{"-port", "x"}, wantCode: exitUsage, wantStderr: "-port"},
 		{name: "port negative", args: []string{"-w", ws, "-port", "-1"}, wantCode: exitUsage, wantStderr: "bad -port -1"},
 		{name: "port too big", args: []string{"-w", ws, "-port", "70000"}, wantCode: exitUsage, wantStderr: "bad -port 70000"},
+		{name: "max rows negative", args: []string{"-w", ws, "-max-rows", "-5"}, wantCode: exitUsage, wantStderr: "bad -max-rows -5"},
+		{name: "max rows not a number", args: []string{"-w", ws, "-max-rows", "lots"}, wantCode: exitUsage, wantStderr: "-max-rows"},
 		{name: "workspace missing", args: []string{"-w", missing}, wantCode: exitUsage, wantStderr: "does not exist"},
 		{name: "workspace is a file", args: []string{"-w", file}, wantCode: exitUsage, wantStderr: "is not a folder"},
 		{name: "missing env", args: []string{"-w", ws, "-env", "prod"}, wantCode: exitUsage, wantStderr: "sources.prod.sql"},
