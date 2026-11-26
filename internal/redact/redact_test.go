@@ -94,6 +94,34 @@ func TestWriterKeepsNonCaretLineAfterLine(t *testing.T) {
 	}
 }
 
+// Two files whose labels clean to the same word ("a b.sql" and "a_b.sql")
+// keep both sets of literals; a later one must not drop the first's. Each
+// other file keeps its own.
+func TestNewSharedLabelAndSeveralFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, sql string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(sql), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	h := New(
+		File{Label: "sources.sql", Path: write("sources.sql", "SET VARIABLE a = 'firstsecret';\n")},
+		File{Label: "a b.sql", Path: write("a b.sql", "SET VARIABLE b = 'secondsecret';\n")},
+		File{Label: "a_b.sql", Path: write("a_b.sql", "SET VARIABLE c = 'thirdsecret';\n")},
+	)
+	in := "metis: hide begin a_b.sql\n" +
+		"Error: 'secondsecret' 'thirdsecret' 'firstsecret'\n" +
+		"LINE 2: x\n" +
+		"metis: hide end\n"
+	want := "Error: '<hidden>' '<hidden>' 'firstsecret'\n" +
+		"LINE 2: <a_b.sql text hidden>\n"
+	if got := feed(h, in, 4); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+}
+
 func TestWriterUnreadableFile(t *testing.T) {
 	h := New(File{Label: "sources.sql", Path: filepath.Join(t.TempDir(), "missing.sql")})
 	in := "metis: hide begin sources.sql\nLINE 1: secret\n       ^\n"
