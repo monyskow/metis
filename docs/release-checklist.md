@@ -64,14 +64,19 @@ draft release, check by hand:
 - Every zip has `LICENSES/sources/` with `README.md`, the
   `mariadb-connector-c-<version>.tar.gz` of the version in `versions.env`
   and `vcpkg_ports/libmariadb/` with the `.diff` patches.
-- The release has the asset `metis-<version>-mysql_scanner-sources.tar.gz`,
-  it is in `SHA256SUMS`, and its own `SHA256SUMS` checks
+- The release has the asset `metis-<version>-mysql_scanner-sources.tar.gz`
+  (the connector, duckdb-mysql, database-connector, extension-ci-tools and
+  DuckDB source tarballs, a README and `SHA256SUMS`). It is in the
+  release's `SHA256SUMS`, and its own `SHA256SUMS` checks
   (`sha256sum -c SHA256SUMS` after unpacking).
-- The `THIRD_PARTY_NOTICES.md` in the zip names that asset.
-- If `MYSQL_SCANNER_REF`, `DATABASE_CONNECTOR_REF` or
-  `MARIADB_CONNECTOR_C_VERSION` changed, the header of
-  `scripts/lib/sources.sh` (where the inputs come from) still holds for the
-  new DuckDB tag, and `scripts/update-checksums.sh` pinned the new tarballs.
+- The `THIRD_PARTY_NOTICES.md` and `LICENSES/sources/README.md` in the zip
+  name that asset.
+- If the DuckDB pin, `MYSQL_SCANNER_REF` or `MARIADB_CONNECTOR_C_VERSION`
+  changed, the header of `scripts/lib/sources.sh` (where the inputs come
+  from) still holds for the new DuckDB tag. Update `DATABASE_CONNECTOR_REF`,
+  `EXTENSION_CI_TOOLS_REF`, `VCPKG_BASELINE` and
+  `VCPKG_DUCKDB_PORTS_BASELINE` in `versions.env`, then run
+  `scripts/update-checksums.sh`: it checks them and pins the new tarballs.
 
 Blockers. Do not publish a release while any of these is open (label
 `release-blocker`):
