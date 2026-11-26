@@ -55,6 +55,11 @@ func main() {
 	}()
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	stop()
+	if len(os.Args) == 1 && code != exitOK && code != exitCancelled {
+		// "metis" alone is what a double click on metis.exe runs: keep the
+		// window open so the error can be read (Windows only).
+		pauseIfOwnConsole()
+	}
 	os.Exit(code)
 }
 
