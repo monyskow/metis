@@ -179,13 +179,14 @@ notices_go_texts() { # module-path version module-dir
 
 # Writes the notices file from the downloaded texts in <dir> (the list
 # notices_downloads printed), the Go licence file and the Go module cache.
-# GOOS and GOARCH pick the Go packages.
-notices_write() { # out dir goos goarch list go-license
+# GOOS and GOARCH pick the Go packages. <sources-asset> is the release
+# asset with the mysql_scanner sources (scripts/lib/sources.sh).
+notices_write() { # out dir goos goarch list go-license sources-asset
   local out="$1" dir="$2" file url rest comp lic where go_lines path ver mdir texts t
   go_lines="$(CGO_ENABLED=0 GOOS="$3" GOARCH="$4" go list -deps \
     -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/metis | sort -u)"
   {
-    sed "s/@SQLITE_VERSION@/$SQLITE_VERSION/" <<'EOF'
+    sed -e "s/@SQLITE_VERSION@/$SQLITE_VERSION/" -e "s/@SOURCES_ASSET@/$7/" <<'EOF'
 # Third-party notices
 
 The metis zip ships `metis`, the DuckDB CLI (`bin/duckdb`), DuckDB
@@ -222,6 +223,16 @@ of https://github.com/duckdb/duckdb-mysql. That repository publishes the
 mysql_scanner source under MIT and the mysql_scanner binary under the
 LGPL v2.1 (the License section of its README, below). The version and the
 commit are in the MariaDB Connector/C and mysql_scanner sections below.
+
+The corresponding source of mysql_scanner ships with it:
+
+- `LICENSES/sources/` in this folder: the MariaDB Connector/C source (the
+  tarball the vcpkg port downloads, unchanged), the port with its patches,
+  and a README on how they map to the binary and how to rebuild it.
+- The release asset `@SOURCES_ASSET@` next to this zip on
+  https://github.com/monyskow/metis/releases: the same, plus the
+  duckdb-mysql source at the pinned commit and its database-connector
+  submodule.
 
 This product includes PHP software, freely available from
 <http://www.php.net/software/>

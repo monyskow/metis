@@ -15,6 +15,10 @@
 # dependency of an extension or a Go module changes, review that list and
 # the versions in versions.env by hand: these checks only catch the
 # version strings the binaries show, not a new library.
+# The mysql_scanner sources (scripts/lib/sources.sh) are pinned under
+# "sources/", after checking that the duckdb-mysql vcpkg port pins the same
+# connector tarball. Review that list too when MYSQL_SCANNER_REF or
+# MARIADB_CONNECTOR_C_VERSION changes.
 # Usage: scripts/update-checksums.sh [--no-gh] <version>   e.g. v2.0.1
 # The CLI archives are also compared with the SHA-256 digests GitHub lists
 # for the release assets, through gh. --no-gh skips that comparison.
@@ -42,6 +46,8 @@ source versions.env
 source scripts/lib/duckdb.sh
 # shellcheck source=scripts/lib/notices.sh
 source scripts/lib/notices.sh
+# shellcheck source=scripts/lib/sources.sh
+source scripts/lib/sources.sh
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -153,6 +159,12 @@ while read -r file url _; do
   get "$url" "$TMP/notices/$file"
   echo "$(sha256 "$TMP/notices/$file")  notices/$file" >>"$TMP/sums"
 done <<<"$(notices_downloads "$VERSION")"
+while read -r file url; do
+  get "$url" "$TMP/sources/$file"
+  echo "$(sha256 "$TMP/sources/$file")  sources/$file" >>"$TMP/sums"
+done <<<"$(sources_downloads)"
+sources_check_port "$TMP/sources"
+echo "the duckdb-mysql vcpkg port pins the MariaDB Connector/C tarball in sources/" >&2
 
 if [ "$USE_GH" = 1 ]; then
   failed=0
