@@ -55,14 +55,32 @@ or a linked library version no longer matches `versions.env`, but it
 cannot notice a newly added library. Check that the notices file is in the
 zip and flag any licence that is not permissive.
 
+`mysql_scanner` links MariaDB Connector/C (LGPL-2.1-or-later) statically,
+and upstream publishes that binary under LGPL-2.1, so its corresponding
+source ships with it (`scripts/lib/sources.sh`). The `release` job fails
+when a zip ships `mysql_scanner` without it or the asset is missing. On the
+draft release, check by hand:
+
+- Every zip has `LICENSES/sources/` with `README.md`, the
+  `mariadb-connector-c-<version>.tar.gz` of the version in `versions.env`
+  and `vcpkg_ports/libmariadb/` with the `.diff` patches.
+- The release has the asset `metis-<version>-mysql_scanner-sources.tar.gz`
+  (the connector, duckdb-mysql, database-connector, extension-ci-tools and
+  DuckDB source tarballs, a README and `SHA256SUMS`). It is in the
+  release's `SHA256SUMS`, and its own `SHA256SUMS` checks
+  (`sha256sum -c SHA256SUMS` after unpacking).
+- The `THIRD_PARTY_NOTICES.md` and `LICENSES/sources/README.md` in the zip
+  name that asset.
+- If the DuckDB pin, `MYSQL_SCANNER_REF` or `MARIADB_CONNECTOR_C_VERSION`
+  changed, the header of `scripts/lib/sources.sh` (where the inputs come
+  from) still holds for the new DuckDB tag. Update `DATABASE_CONNECTOR_REF`,
+  `EXTENSION_CI_TOOLS_REF`, `VCPKG_BASELINE` and
+  `VCPKG_DUCKDB_PORTS_BASELINE` in `versions.env`, then run
+  `scripts/update-checksums.sh`: it checks them and pins the new tarballs.
+
 Blockers. Do not publish a release while any of these is open (label
 `release-blocker`):
 
-- The release ships `mysql_scanner` but not its corresponding sources.
-  Upstream publishes that binary under LGPL-2.1 because it links MariaDB
-  Connector/C statically. The release must carry the connector source with
-  DuckDB's vcpkg port and patches, and the duckdb-mysql source at the
-  pinned ref (#80). Otherwise drop `mysql_scanner` from the zip.
 - The npm packages bundled in the Duck-UI build (among them duckdb-wasm)
   have no notices yet (`THIRD_PARTY_NOTICES.md` says so, #81).
 - metis itself has no licence yet (#82).

@@ -15,6 +15,12 @@
 # dependency of an extension or a Go module changes, review that list and
 # the versions in versions.env by hand: these checks only catch the
 # version strings the binaries show, not a new library.
+# The mysql_scanner sources (scripts/lib/sources.sh) are pinned under
+# "sources/", after checking that the duckdb-mysql vcpkg port pins the same
+# connector tarball, and that VCPKG_BASELINE, VCPKG_DUCKDB_PORTS_BASELINE
+# and the zlib and OpenSSL versions match DuckDB and vcpkg. Through gh it
+# also checks EXTENSION_CI_TOOLS_REF. Review that list too when the DuckDB
+# pin, MYSQL_SCANNER_REF or MARIADB_CONNECTOR_C_VERSION changes.
 # Usage: scripts/update-checksums.sh [--no-gh] <version>   e.g. v2.0.1
 # The CLI archives are also compared with the SHA-256 digests GitHub lists
 # for the release assets, through gh. --no-gh skips that comparison.
@@ -42,6 +48,8 @@ source versions.env
 source scripts/lib/duckdb.sh
 # shellcheck source=scripts/lib/notices.sh
 source scripts/lib/notices.sh
+# shellcheck source=scripts/lib/sources.sh
+source scripts/lib/sources.sh
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -74,14 +82,19 @@ if [ "$USE_GH" = 1 ]; then
       exit 1
     fi
   done
+  got="$(gh api "repos/duckdb/duckdb-mysql/contents/extension-ci-tools?ref=$MYSQL_SCANNER_REF" --jq .sha)"
+  if [ "$got" != "$EXTENSION_CI_TOOLS_REF" ]; then
+    echo "duckdb/duckdb-mysql at $MYSQL_SCANNER_REF uses extension-ci-tools $got, versions.env has EXTENSION_CI_TOOLS_REF=$EXTENSION_CI_TOOLS_REF" >&2
+    exit 1
+  fi
   got="$(gh api "repos/hugr-lab/mssql-extension/commits/$MSSQL_VERSION" --jq .sha)"
   if [ "$got" != "$MSSQL_REF" ]; then
     echo "hugr-lab/mssql-extension $MSSQL_VERSION is $got, versions.env has MSSQL_REF=$MSSQL_REF" >&2
     exit 1
   fi
-  echo "DATABASE_CONNECTOR_REF and MSSQL_REF match GitHub" >&2
+  echo "DATABASE_CONNECTOR_REF, EXTENSION_CI_TOOLS_REF and MSSQL_REF match GitHub" >&2
 else
-  echo "--no-gh: DATABASE_CONNECTOR_REF and MSSQL_REF are not checked" >&2
+  echo "--no-gh: DATABASE_CONNECTOR_REF, EXTENSION_CI_TOOLS_REF and MSSQL_REF are not checked" >&2
 fi
 
 get() { # url dest
@@ -153,6 +166,17 @@ while read -r file url _; do
   get "$url" "$TMP/notices/$file"
   echo "$(sha256 "$TMP/notices/$file")  notices/$file" >>"$TMP/sums"
 done <<<"$(notices_downloads "$VERSION")"
+while read -r file url; do
+  get "$url" "$TMP/sources/$file"
+  echo "$(sha256 "$TMP/sources/$file")  sources/$file" >>"$TMP/sums"
+done <<<"$(sources_downloads "$VERSION")"
+sources_check_port "$TMP/sources"
+echo "the duckdb-mysql vcpkg port pins the MariaDB Connector/C tarball in sources/" >&2
+while read -r file url; do
+  get "$url" "$TMP/vcpkg/$file"
+done <<<"$(sources_vcpkg_downloads "$VERSION")"
+sources_check_vcpkg "$TMP/vcpkg"
+echo "VCPKG_BASELINE, VCPKG_DUCKDB_PORTS_BASELINE and the vcpkg zlib and openssl versions match" >&2
 
 if [ "$USE_GH" = 1 ]; then
   failed=0

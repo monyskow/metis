@@ -2,6 +2,9 @@
 # Assemble a metis distribution folder for one platform:
 #   dist/metis-<version>-<platform>/{metis, bin/duckdb, extensions/...,
 #     extension_repositories/, LICENSES/}
+# and, when mysql_scanner is shipped, its corresponding source as the
+# release asset dist/metis-<version>-mysql_scanner-sources.tar.gz
+# (scripts/lib/sources.sh).
 # The pinned Duck-UI bundle is extracted into internal/ui/dist and embedded.
 # Usage: scripts/build.sh [platform]   (default: the host, e.g. osx_arm64)
 # Needs network for the downloads; they are cached in build/cache.
@@ -22,6 +25,8 @@ source versions.env
 source scripts/lib/duckdb.sh
 # shellcheck source=scripts/lib/notices.sh
 source scripts/lib/notices.sh
+# shellcheck source=scripts/lib/sources.sh
+source scripts/lib/sources.sh
 DUCKDB_PIN="$DUCKDB_VERSION"
 if [ -n "$DUCKDB_VERSION_ENV" ] && [ "$DUCKDB_VERSION_ENV" != "$DUCKDB_PIN" ]; then
   DUCKDB_VERSION="$DUCKDB_VERSION_ENV"
@@ -78,6 +83,11 @@ VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
 CACHE="build/cache/$DUCKDB_VERSION/$PLATFORM"
 OUT="dist/metis-$VERSION-$PLATFORM"
 [ "$DUCKDB_VERSION" = "$DUCKDB_PIN" ] || OUT="$OUT-duckdb$DUCKDB_VERSION"
+SOURCES_NAME="metis-$VERSION-mysql_scanner-sources"
+[ "$DUCKDB_VERSION" = "$DUCKDB_PIN" ] || SOURCES_NAME="$SOURCES_NAME-duckdb$DUCKDB_VERSION"
+SOURCES_ARCHIVE="dist/$SOURCES_NAME.tar.gz"
+SHIP_SOURCES=0
+case " $CORE_EXTENSIONS " in *" mysql_scanner "*) SHIP_SOURCES=1 ;; esac
 
 # With a sha256, a cached file that does not match is fetched again, and a
 # download that does not match never enters the cache.
@@ -223,6 +233,21 @@ while read -r file url _; do
   fi
   fetch "$url" "$NOTICES_CACHE/$file" "$want"
 done <<<"$notices"
+# The mysql_scanner sources, like the notices texts: always verified, and
+# a trial build takes the pinned DuckDB's list and values.
+SOURCES_CACHE="build/cache/$NOTICES_VERSION/sources"
+if [ "$SHIP_SOURCES" = 1 ]; then
+  sources="$(sources_downloads "$NOTICES_VERSION")"
+  while read -r file url; do
+    want="$(duckdb_checksum "$NOTICES_SUMS" sources "$file")"
+    if [ -z "$want" ]; then
+      echo "no checksum for sources/$file in $NOTICES_SUMS: run scripts/update-checksums.sh $NOTICES_VERSION" >&2
+      exit 1
+    fi
+    fetch "$url" "$SOURCES_CACHE/$file" "$want"
+  done <<<"$sources"
+  sources_check_port "$SOURCES_CACHE"
+fi
 GO_LICENSE="build/cache/go/$GO_LICENSE_TAG/LICENSE"
 fetch "$(notices_go_license_url)" "$GO_LICENSE" "$GO_LICENSE_SHA256"
 if [ "$(sha256 trust/query_farm.duckdb_extension.repo.json)" != "$QUERY_FARM_TRUST_SHA256" ]; then
@@ -272,6 +297,10 @@ if [ "$VERIFY" = 1 ]; then
   notices_check_refs "$EXT" "$PLATFORM"
 else
   echo "WARNING: LICENSES/THIRD_PARTY_NOTICES.md lists the builds of DuckDB $DUCKDB_PIN, not reviewed for $DUCKDB_VERSION" >&2
+  got="$(duckdb_extension_field "$EXT/mysql_scanner.duckdb_extension" 4 2>/dev/null || true)"
+  if [ "$SHIP_SOURCES" = 1 ] && [ "$got" != "${MYSQL_SCANNER_REF:0:10}" ]; then
+    echo "WARNING: LICENSES/sources holds the sources of mysql_scanner ${MYSQL_SCANNER_REF:0:10} (DuckDB $DUCKDB_PIN), this mysql_scanner is build '$got'" >&2
+  fi
 fi
 cp trust/query_farm.duckdb_extension.repo.json "$OUT/extension_repositories/"
 mkdir -p "$OUT/LICENSES"
@@ -282,7 +311,16 @@ cp "$UI_CACHE/LICENSE.md" "$OUT/LICENSES/duck-ui-LICENSE.md"
 # Fonts bundled by Duck-UI.
 cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt" "$OUT/LICENSES/"
 # Everything else linked into metis, bin/duckdb and the extensions.
-notices_write "$OUT/LICENSES/THIRD_PARTY_NOTICES.md" "$NOTICES_CACHE" "$GOOS" "$ARCH" "$notices" "$GO_LICENSE"
+# Without mysql_scanner no sources ship, and the notices do not name them.
+sources_asset=""
+[ "$SHIP_SOURCES" = 0 ] || sources_asset="$SOURCES_NAME.tar.gz"
+notices_write "$OUT/LICENSES/THIRD_PARTY_NOTICES.md" "$NOTICES_CACHE" "$GOOS" "$ARCH" "$notices" "$GO_LICENSE" \
+  "$sources_asset"
+# The corresponding source of mysql_scanner (LGPL-2.1, see the notices).
+if [ "$SHIP_SOURCES" = 1 ]; then
+  sources_write_folder "$SOURCES_CACHE" "$OUT/LICENSES/sources" "$NOTICES_VERSION" "$DUCKDB_VERSION" "$SOURCES_NAME.tar.gz"
+  sources_write_archive "$SOURCES_CACHE" "$SOURCES_ARCHIVE" "$NOTICES_VERSION" "$DUCKDB_VERSION"
+fi
 
 LDFLAGS="-s -w -X main.version=$VERSION"
 LDFLAGS="$LDFLAGS -X github.com/monyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
@@ -292,3 +330,4 @@ CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$ARCH" \
   go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/metis$EXE" ./cmd/metis
 
 echo "built $OUT"
+if [ "$SHIP_SOURCES" = 1 ]; then echo "built $SOURCES_ARCHIVE"; fi

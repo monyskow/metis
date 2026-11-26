@@ -179,8 +179,10 @@ notices_go_texts() { # module-path version module-dir
 
 # Writes the notices file from the downloaded texts in <dir> (the list
 # notices_downloads printed), the Go licence file and the Go module cache.
-# GOOS and GOARCH pick the Go packages.
-notices_write() { # out dir goos goarch list go-license
+# GOOS and GOARCH pick the Go packages. <sources-asset> is the release
+# asset with the mysql_scanner sources (scripts/lib/sources.sh), empty
+# when they do not ship; then the paragraph on them is left out.
+notices_write() { # out dir goos goarch list go-license sources-asset
   local out="$1" dir="$2" file url rest comp lic where go_lines path ver mdir texts t
   go_lines="$(CGO_ENABLED=0 GOOS="$3" GOARCH="$4" go list -deps \
     -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/metis | sort -u)"
@@ -223,6 +225,24 @@ mysql_scanner source under MIT and the mysql_scanner binary under the
 LGPL v2.1 (the License section of its README, below). The version and the
 commit are in the MariaDB Connector/C and mysql_scanner sections below.
 
+EOF
+    # printf, not sed: the asset name holds the metis version, which may
+    # contain characters sed would treat as special. No asset, no paragraph.
+    if [ -n "$7" ]; then
+      # shellcheck disable=SC2016 # the backticks are Markdown
+      printf '%s\n' \
+        'The corresponding source of mysql_scanner ships with it:' \
+        '' \
+        '- `LICENSES/sources/` in this folder: the MariaDB Connector/C source (the' \
+        '  tarball the vcpkg port downloads, unchanged), the port with its patches,' \
+        '  and a README on how they map to the binary and how to rebuild it.' \
+        "- The release asset \`$7\` next to this zip on" \
+        '  https://github.com/monyskow/metis/releases: the connector, the' \
+        '  duckdb-mysql source at the pinned commit with its database-connector' \
+        '  and extension-ci-tools submodules, and the DuckDB source.' \
+        ''
+    fi
+    cat <<'EOF'
 This product includes PHP software, freely available from
 <http://www.php.net/software/>
 
