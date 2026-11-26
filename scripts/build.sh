@@ -237,7 +237,7 @@ done <<<"$notices"
 # a trial build takes the pinned DuckDB's list and values.
 SOURCES_CACHE="build/cache/$NOTICES_VERSION/sources"
 if [ "$SHIP_SOURCES" = 1 ]; then
-  sources="$(sources_downloads)"
+  sources="$(sources_downloads "$NOTICES_VERSION")"
   while read -r file url; do
     want="$(duckdb_checksum "$NOTICES_SUMS" sources "$file")"
     if [ -z "$want" ]; then
@@ -311,12 +311,15 @@ cp "$UI_CACHE/LICENSE.md" "$OUT/LICENSES/duck-ui-LICENSE.md"
 # Fonts bundled by Duck-UI.
 cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt" "$OUT/LICENSES/"
 # Everything else linked into metis, bin/duckdb and the extensions.
+# Without mysql_scanner no sources ship, and the notices do not name them.
+sources_asset=""
+[ "$SHIP_SOURCES" = 0 ] || sources_asset="$SOURCES_NAME.tar.gz"
 notices_write "$OUT/LICENSES/THIRD_PARTY_NOTICES.md" "$NOTICES_CACHE" "$GOOS" "$ARCH" "$notices" "$GO_LICENSE" \
-  "$SOURCES_NAME.tar.gz"
+  "$sources_asset"
 # The corresponding source of mysql_scanner (LGPL-2.1, see the notices).
 if [ "$SHIP_SOURCES" = 1 ]; then
-  sources_write_folder "$SOURCES_CACHE" "$OUT/LICENSES/sources" "$NOTICES_VERSION" "$SOURCES_NAME.tar.gz"
-  sources_write_archive "$SOURCES_CACHE" "$SOURCES_ARCHIVE" "$NOTICES_VERSION"
+  sources_write_folder "$SOURCES_CACHE" "$OUT/LICENSES/sources" "$NOTICES_VERSION" "$DUCKDB_VERSION" "$SOURCES_NAME.tar.gz"
+  sources_write_archive "$SOURCES_CACHE" "$SOURCES_ARCHIVE" "$NOTICES_VERSION" "$DUCKDB_VERSION"
 fi
 
 LDFLAGS="-s -w -X main.version=$VERSION"

@@ -6,31 +6,73 @@
 #   - LICENSES/sources/ in the tool folder: the connector source tarball and
 #     the vcpkg port with its patches (sources_write_folder);
 #   - the release asset metis-<version>-mysql_scanner-sources.tar.gz: the
-#     same, plus the duckdb-mysql and database-connector sources
-#     (sources_write_archive).
+#     connector, duckdb-mysql with its database-connector and
+#     extension-ci-tools submodules, and DuckDB itself (sources_write_archive).
 # Source it after versions.env and scripts/lib/duckdb.sh.
 #
 # Where the inputs come from, for DuckDB v2.0.1 (check again when the
 # DuckDB pin, MYSQL_SCANNER_REF or MARIADB_CONNECTOR_C_VERSION changes):
 #   - DuckDB builds mysql_scanner from .github/config/extensions/
 #     mysql_scanner.cmake at its tag: duckdb-mysql at MYSQL_SCANNER_REF with
-#     only the database-connector submodule, no patches of its own.
+#     only the database-connector submodule, no patches of its own. The
+#     extension-ci-tools submodule (EXTENSION_CI_TOOLS_REF) is not used by
+#     that build, but duckdb-mysql's Makefile needs it for a build of its own.
 #   - DuckDB's scripts/merge_vcpkg_deps.py merges the extensions' vcpkg.json
-#     files. duckdb-mysql's vcpkg.json names its overlay port
-#     vcpkg_ports/libmariadb, which takes precedence over vcpkg's own port.
+#     files and sets the vcpkg baseline (VCPKG_BASELINE) and the
+#     duckdb/vcpkg-duckdb-ports registry (VCPKG_DUCKDB_PORTS_BASELINE).
+#     duckdb-mysql's vcpkg.json names its overlay port vcpkg_ports/libmariadb,
+#     which takes precedence over vcpkg's own port.
 #   - That port downloads the GitHub archive of mariadb-connector-c at
 #     v<version> and pins it by SHA-512; sources_check_port compares that
 #     value with the tarball shipped here.
-# The three downloads are pinned under "sources/" in the checksum file.
+#   - zlib and OpenSSL come from vcpkg at that baseline; sources_check_vcpkg
+#     compares the baselines and those port versions with versions.env.
+# The downloads are pinned under "sources/" in the checksum file. vcpkg
+# itself is not shipped.
 # shellcheck shell=bash
 
 # Prints "<file> <url>" per source tarball. The file names are the ones
-# GitHub gives the archives.
-sources_downloads() {
+# GitHub gives the archives. The connector comes first.
+sources_downloads() { # duckdb-version
   local gh=https://github.com
   echo "mariadb-connector-c-$MARIADB_CONNECTOR_C_VERSION.tar.gz $gh/mariadb-corporation/mariadb-connector-c/archive/v$MARIADB_CONNECTOR_C_VERSION.tar.gz"
   echo "duckdb-mysql-$MYSQL_SCANNER_REF.tar.gz $gh/duckdb/duckdb-mysql/archive/$MYSQL_SCANNER_REF.tar.gz"
   echo "database-connector-$DATABASE_CONNECTOR_REF.tar.gz $gh/duckdb/database-connector/archive/$DATABASE_CONNECTOR_REF.tar.gz"
+  echo "extension-ci-tools-$EXTENSION_CI_TOOLS_REF.tar.gz $gh/duckdb/extension-ci-tools/archive/$EXTENSION_CI_TOOLS_REF.tar.gz"
+  echo "duckdb-${1#v}.tar.gz $gh/duckdb/duckdb/archive/refs/tags/$1.tar.gz"
+}
+
+# Prints "<file> <url>" for what sources_check_vcpkg reads (not shipped).
+sources_vcpkg_downloads() { # duckdb-version
+  local raw=https://raw.githubusercontent.com
+  echo "merge_vcpkg_deps.py $raw/duckdb/duckdb/$1/scripts/merge_vcpkg_deps.py"
+  echo "vcpkg-zlib.json $raw/microsoft/vcpkg/$VCPKG_BASELINE/ports/zlib/vcpkg.json"
+  echo "vcpkg-openssl.json $raw/microsoft/vcpkg/$VCPKG_BASELINE/ports/openssl/vcpkg.json"
+}
+
+# Fails unless DuckDB's merge_vcpkg_deps.py sets VCPKG_BASELINE and
+# VCPKG_DUCKDB_PORTS_BASELINE, and vcpkg's zlib and openssl ports at that
+# baseline are MYSQL_ZLIB_VERSION and OPENSSL_VERSION.
+sources_check_vcpkg() { # dir (files of sources_vcpkg_downloads)
+  local got
+  got="$(grep -oE '"builtin-baseline": "[0-9a-f]+"' "$1/merge_vcpkg_deps.py" | grep -oE '[0-9a-f]{40}' || true)"
+  if [ "$got" != "$VCPKG_BASELINE" ]; then
+    echo "DuckDB's merge_vcpkg_deps.py has builtin-baseline '$got', versions.env has VCPKG_BASELINE=$VCPKG_BASELINE" >&2
+    return 1
+  fi
+  got="$(grep -oE "^REGISTRY_BASELINE = '[0-9a-f]+'" "$1/merge_vcpkg_deps.py" | grep -oE '[0-9a-f]{40}' || true)"
+  if [ "$got" != "$VCPKG_DUCKDB_PORTS_BASELINE" ]; then
+    echo "DuckDB's merge_vcpkg_deps.py has REGISTRY_BASELINE '$got', versions.env has VCPKG_DUCKDB_PORTS_BASELINE=$VCPKG_DUCKDB_PORTS_BASELINE" >&2
+    return 1
+  fi
+  if ! grep -q "\"version\": \"$MYSQL_ZLIB_VERSION\"" "$1/vcpkg-zlib.json"; then
+    echo "vcpkg's zlib port at $VCPKG_BASELINE is not $MYSQL_ZLIB_VERSION (MYSQL_ZLIB_VERSION)" >&2
+    return 1
+  fi
+  if ! grep -q "\"version\": \"$OPENSSL_VERSION\"" "$1/vcpkg-openssl.json"; then
+    echo "vcpkg's openssl port at $VCPKG_BASELINE is not $OPENSSL_VERSION (OPENSSL_VERSION)" >&2
+    return 1
+  fi
 }
 
 _sources_sha512() {
@@ -94,21 +136,33 @@ sources_check_port() { # dir
   fi
 }
 
-# The README of both the folder and the archive. <kind> is folder or archive.
-_sources_readme() { # kind duckdb-version archive-name
+# The README of both the folder and the archive. <kind> is folder or
+# archive, <pin> the DuckDB version the sources are for, <shipped> the
+# DuckDB version of the build (they differ in a trial build).
+_sources_readme() { # kind pin shipped archive-name
   local mcc="mariadb-connector-c-$MARIADB_CONNECTOR_C_VERSION.tar.gz"
   local short="${MYSQL_SCANNER_REF:0:10}"
   cat <<EOF
 # mysql_scanner corresponding source
 
 The DuckDB extension \`mysql_scanner\` shipped with metis
-(\`extensions/$2/<platform>/mysql_scanner.duckdb_extension\`) links MariaDB
+(\`extensions/$3/<platform>/mysql_scanner.duckdb_extension\`) links MariaDB
 Connector/C $MARIADB_CONNECTOR_C_VERSION statically. MariaDB Connector/C is under the GNU
 Lesser General Public License 2.1 or later (\`COPYING.LIB\` in its source).
 duckdb-mysql, the source of the extension, is MIT, and its README
 (section License) says the \`mysql_scanner\` binary is published under the
-LGPL v2.1. This is the source that binary was built from, as far as it is
-not DuckDB itself.
+LGPL v2.1. This is the source that binary was built from.
+EOF
+  if [ "$2" != "$3" ]; then
+    cat <<EOF
+
+**Trial build.** This metis build uses DuckDB $3, but these are the
+sources of the mysql_scanner of DuckDB $2 (duckdb-mysql $short). They
+were not checked against the mysql_scanner in this folder, which may be a
+different build. Do not distribute this build.
+EOF
+  fi
+  cat <<EOF
 
 ## Contents
 
@@ -122,14 +176,16 @@ EOF
 | vcpkg_ports/libmariadb/ | the vcpkg port that built it: \`portfile.cmake\` (download, build options), \`vcpkg.json\` and the patches (\`*.diff\`), from duckdb-mysql $short |
 
 The release on https://github.com/monyskow/metis/releases that this zip
-comes from also has the asset \`$3\`: the same files plus the
-duckdb-mysql and database-connector sources.
+comes from also has the asset \`$4\`: the connector, the
+duckdb-mysql source with its submodules, and the DuckDB $2 source.
 EOF
   else
     cat <<EOF
 | duckdb-mysql-$MYSQL_SCANNER_REF.tar.gz | duckdb-mysql at $MYSQL_SCANNER_REF, the GitHub archive of https://github.com/duckdb/duckdb-mysql at that commit, unchanged. The port with its patches is in \`vcpkg_ports/libmariadb/\`. The submodule folders are empty in a GitHub archive. |
 | database-connector-$DATABASE_CONNECTOR_REF.tar.gz | the \`database-connector\` submodule of duckdb-mysql at that commit, the GitHub archive of https://github.com/duckdb/database-connector, unchanged |
-| SHA256SUMS | SHA-256 of the three tarballs |
+| extension-ci-tools-$EXTENSION_CI_TOOLS_REF.tar.gz | the \`extension-ci-tools\` submodule of duckdb-mysql at that commit (build makefiles and toolchains), the GitHub archive of https://github.com/duckdb/extension-ci-tools, unchanged |
+| duckdb-${2#v}.tar.gz | DuckDB $2 (MIT), the GitHub archive of the tag $2 of https://github.com/duckdb/duckdb, unchanged. The rest of the extension is compiled from it. |
+| SHA256SUMS | SHA-256 of the tarballs |
 
 The zips of the same release carry the connector tarball and the port in
 \`LICENSES/sources/\`.
@@ -137,32 +193,52 @@ EOF
   fi
   cat <<EOF
 
-## How this maps to the shipped binary
+## How this maps to the binary of DuckDB $2
 
+EOF
+  if [ "$2" = "$3" ]; then
+    cat <<EOF
 - The binary is the build DuckDB publishes at
   \`https://extensions.duckdb.org/$2/<platform>/mysql_scanner.duckdb_extension.gz\`.
   metis pins its SHA-256 per platform in \`checksums/duckdb-$2.sha256\`
   of https://github.com/monyskow/metis, and its build checks that the
   extension's metadata version is \`$short\`, the first 10 characters of
   the duckdb-mysql commit $MYSQL_SCANNER_REF.
+EOF
+  else
+    cat <<EOF
+- For DuckDB $2, the binary is the build DuckDB publishes at
+  \`https://extensions.duckdb.org/$2/<platform>/mysql_scanner.duckdb_extension.gz\`,
+  pinned by SHA-256 in \`checksums/duckdb-$2.sha256\` of
+  https://github.com/monyskow/metis, with the metadata version \`$short\`.
+  This trial build checked none of that for its DuckDB $3 binary.
+EOF
+  fi
+  cat <<EOF
 - DuckDB builds it from \`.github/config/extensions/mysql_scanner.cmake\`
   of https://github.com/duckdb/duckdb at the tag $2: duckdb-mysql at that
   commit with the \`database-connector\` submodule ($DATABASE_CONNECTOR_REF).
-  The rest of the extension is compiled from DuckDB $2 itself (MIT,
-  https://github.com/duckdb/duckdb/tree/$2), which is not included here.
+  The rest of the extension is compiled from DuckDB $2 itself.
 - vcpkg builds the connector. DuckDB's \`scripts/merge_vcpkg_deps.py\` at
-  the same tag merges the extensions' \`vcpkg.json\` files and sets the vcpkg
-  baseline. duckdb-mysql's \`vcpkg.json\` names \`vcpkg_ports\` as an
-  overlay port, so \`vcpkg_ports/libmariadb\` is used instead of vcpkg's
-  own port. It downloads
+  the same tag merges the extensions' \`vcpkg.json\` files. It sets the
+  vcpkg baseline $VCPKG_BASELINE
+  (https://github.com/microsoft/vcpkg at that commit, not included here)
+  and the registry https://github.com/duckdb/vcpkg-duckdb-ports at
+  $VCPKG_DUCKDB_PORTS_BASELINE, which provides the \`vcpkg-cmake\` helper.
+- duckdb-mysql's \`vcpkg.json\` names \`vcpkg_ports\` as an overlay port, so
+  \`vcpkg_ports/libmariadb\` is used instead of vcpkg's own port. It
+  downloads
   https://github.com/mariadb-corporation/mariadb-connector-c/archive/v$MARIADB_CONNECTOR_C_VERSION.tar.gz,
   pins it by SHA-512 in \`portfile.cmake\` and applies the patches listed
   there. The metis build checks that this SHA-512 is the one of
   \`$mcc\`.
 - The Linux and macOS binaries contain the vcpkg build path
   \`libmariadb/src/v$MARIADB_CONNECTOR_C_VERSION\`; metis' \`scripts/update-checksums.sh\` checks it.
-- The connector's other dependencies (zlib, and OpenSSL except on Windows,
-  where it uses Schannel) come from vcpkg; their licences are in
+- The connector's other dependencies come from vcpkg at that baseline:
+  zlib $MYSQL_ZLIB_VERSION, and OpenSSL $OPENSSL_VERSION except on Windows, where the
+  connector uses Schannel. \`scripts/update-checksums.sh\` checks these
+  versions against vcpkg's ports at the baseline and against the version
+  strings in the binaries. Their licences are in
   \`LICENSES/THIRD_PARTY_NOTICES.md\`.
 
 ## Rebuilding
@@ -171,10 +247,11 @@ To build \`mysql_scanner\` with a changed connector, change the source or
 the port and build duckdb-mysql at $short as its README (sections
 Development and Building & Loading the Extension) and DuckDB's build
 documentation (https://duckdb.org/docs/stable/dev/building/overview)
-describe. Its Makefile also needs the \`duckdb\` and \`extension-ci-tools\`
-submodules, which a git clone of duckdb-mysql fetches with
-\`git submodule update --init\`; to match the shipped binary, check out the
-\`duckdb\` submodule at the tag $2. A build of your own is not signed by
+describe. Its Makefile needs the \`duckdb\` and \`extension-ci-tools\`
+submodules: unpack \`duckdb-${2#v}.tar.gz\` and the extension-ci-tools
+tarball into those folders of duckdb-mysql (a git clone fetches them with
+\`git submodule update --init\`; check out the \`duckdb\` submodule at the
+tag $2 to match the shipped binary). A build of your own is not signed by
 DuckDB, so DuckDB loads it only with unsigned extensions allowed. metis
 has not tested such a rebuild.
 EOF
@@ -182,16 +259,16 @@ EOF
 
 # Writes the connector tarball, the port and the README into <dest>
 # (LICENSES/sources of a tool folder).
-sources_write_folder() { # dir dest duckdb-version archive-name
+sources_write_folder() { # dir dest pin shipped archive-name
   mkdir -p "$2"
   cp "$1/mariadb-connector-c-$MARIADB_CONNECTOR_C_VERSION.tar.gz" "$2/"
   _sources_extract_port "$1" "$2/vcpkg_ports/libmariadb"
-  _sources_readme folder "$3" "$4" >"$2/README.md"
+  _sources_readme folder "$3" "$4" "$5" >"$2/README.md"
 }
 
 # Writes the release asset <out>, a .tar.gz with one folder named like it:
-# the three tarballs, SHA256SUMS and the README.
-sources_write_archive() { # dir out duckdb-version
+# the tarballs, SHA256SUMS and the README.
+sources_write_archive() { # dir out pin shipped
   local name tmp file
   name="$(basename "$2" .tar.gz)"
   tmp="$(mktemp -d)"
@@ -200,8 +277,8 @@ sources_write_archive() { # dir out duckdb-version
   while read -r file _; do
     cp "$1/$file" "$tmp/$name/"
     echo "$(sha256 "$1/$file")  $file" >>"$tmp/$name/SHA256SUMS"
-  done <<<"$(sources_downloads)"
-  _sources_readme archive "$3" "$(basename "$2")" >"$tmp/$name/README.md"
+  done <<<"$(sources_downloads "$3")"
+  _sources_readme archive "$3" "$4" "$(basename "$2")" >"$tmp/$name/README.md"
   mkdir -p "$(dirname "$2")"
   # Plain ustar without owners or extended attributes (macOS adds some to
   # downloads), so any tar reads it without warnings. COPYFILE_DISABLE
