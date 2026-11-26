@@ -6,9 +6,11 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,7 +18,7 @@ import (
 	"time"
 
 	"github.com/monyskow/metis/internal/engine"
-	"github.com/monyskow/metis/internal/uiserver"
+	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/workspace"
 )
 
@@ -52,8 +54,20 @@ func freePort(t *testing.T) int {
 
 func TestServeArgs(t *testing.T) {
 	withUI(t, fakeUI)
-	notWS := t.TempDir()
 	ws := newWorkspace(t)
+	file := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	envOnly := t.TempDir()
+	if err := os.WriteFile(filepath.Join(envOnly, "sources.prod.sql"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sqlFile := filepath.Join(t.TempDir(), "setup.sql")
+	if err := os.WriteFile(sqlFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "nope")
 	tests := []struct {
 		name       string
 		args       []string
@@ -67,8 +81,18 @@ func TestServeArgs(t *testing.T) {
 		{name: "port not a number", args: []string{"-port", "x"}, wantCode: exitUsage, wantStderr: "-port"},
 		{name: "port negative", args: []string{"-w", ws, "-port", "-1"}, wantCode: exitUsage, wantStderr: "bad -port -1"},
 		{name: "port too big", args: []string{"-w", ws, "-port", "70000"}, wantCode: exitUsage, wantStderr: "bad -port 70000"},
-		{name: "not a workspace", args: []string{"-w", notWS}, wantCode: exitUsage, wantStderr: "not a workspace"},
+		{name: "workspace missing", args: []string{"-w", missing}, wantCode: exitUsage, wantStderr: "does not exist"},
+		{name: "workspace is a file", args: []string{"-w", file}, wantCode: exitUsage, wantStderr: "is not a folder"},
 		{name: "missing env", args: []string{"-w", ws, "-env", "prod"}, wantCode: exitUsage, wantStderr: "sources.prod.sql"},
+		{name: "only env files", args: []string{"-w", envOnly}, wantCode: exitUsage, wantStderr: "only sources.prod.sql: pick one with -env"},
+		{name: "db folder missing", args: []string{"-w", ws, "-db", filepath.Join(missing, "x.duckdb")}, wantCode: exitUsage, wantStderr: "folder " + missing + " does not exist"},
+		{name: "db is a folder", args: []string{"-w", ws, "-db", ws}, wantCode: exitUsage, wantStderr: "is a folder, want a database file"},
+		{name: "db parent is a file", args: []string{"-w", ws, "-db", filepath.Join(file, "x.duckdb")}, wantCode: exitUsage, wantStderr: "is not a folder"},
+		{name: "db with a line break", args: []string{"-w", ws, "-db", "a\nb.duckdb"}, wantCode: exitUsage, wantStderr: "must not contain a line break"},
+		{name: "sql with a quote", args: []string{"-w", ws, "-sql", "it's.sql"}, wantCode: exitUsage, wantStderr: "must not contain a quote"},
+		{name: "sql missing", args: []string{"-w", ws, "-sql", sqlFile, "-sql", missing}, wantCode: exitUsage, wantStderr: "-sql " + missing + " not found"},
+		{name: "sql is a folder", args: []string{"-w", ws, "-sql", ws}, wantCode: exitUsage, wantStderr: "is a folder, want a SQL file"},
+		{name: "sql with a line break", args: []string{"-w", ws, "-sql", "a\nb.sql"}, wantCode: exitUsage, wantStderr: "line break"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -81,6 +105,88 @@ func TestServeArgs(t *testing.T) {
 				t.Errorf("stderr = %q, want containing %q", &stderr, tt.wantStderr)
 			}
 		})
+	}
+}
+
+// What passes the argument checks gets as far as the engine: with no
+// engine in METIS_HOME, exit 1 with "duckdb not found" proves serve
+// accepted it.
+func TestServeAcceptedArgs(t *testing.T) {
+	withUI(t, fakeUI)
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	empty := t.TempDir()
+	withDB := t.TempDir()
+	if err := os.WriteFile(filepath.Join(withDB, server.Database), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sqlFile := filepath.Join(t.TempDir(), "setup.sql")
+	if err := os.WriteFile(sqlFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newDB := filepath.Join(t.TempDir(), "new.duckdb")
+	const hint = "found metis.duckdb, not opened; use -db metis.duckdb"
+	tests := []struct {
+		name     string
+		dir      string // current folder
+		args     []string
+		wantHint bool
+	}{
+		{name: "no args", dir: empty},
+		{name: "flag first", dir: empty, args: []string{"-no-open", "-port", "0"}},
+		{name: "serve without sources.sql", dir: empty, args: []string{"serve"}},
+		{name: "initialized workspace", dir: empty, args: []string{"serve", "-w", newWorkspace(t)}},
+		{name: "new -db file and -sql", dir: empty, args: []string{"-db", newDB, "-sql", sqlFile, "-sql", sqlFile}},
+		{name: "relative -db", dir: withDB, args: []string{"-db", server.Database}},
+		{name: "metis.duckdb without -db", dir: withDB, wantHint: true},
+		{name: "metis.duckdb in -w", dir: empty, args: []string{"-w", withDB}, wantHint: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Chdir(tt.dir)
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), tt.args, &stdout, &stderr)
+			if code != exitFailed || !strings.Contains(stderr.String(), "duckdb not found") {
+				t.Errorf("code = %d, want %d and no engine (stderr: %s)", code, exitFailed, &stderr)
+			}
+			if got := strings.Contains(stderr.String(), hint); got != tt.wantHint {
+				t.Errorf("hint shown = %v, want %v (stderr: %s)", got, tt.wantHint, &stderr)
+			}
+		})
+	}
+	if _, err := os.Stat(newDB); err == nil {
+		t.Errorf("%s created before the engine started", newDB)
+	}
+	if names, _ := os.ReadDir(empty); len(names) > 0 {
+		t.Errorf("serve wrote into the current folder: %v", names)
+	}
+}
+
+func TestWarnToolFolder(t *testing.T) {
+	tool, other := t.TempDir(), t.TempDir()
+	var out bytes.Buffer
+	warnToolFolder(other, tool, &out)
+	if out.Len() > 0 {
+		t.Errorf("warning for another folder: %s", &out)
+	}
+	// The same folder through another path still counts.
+	warnToolFolder(filepath.Join(tool, "."), tool+string(filepath.Separator), &out)
+	if !strings.Contains(out.String(), "is the metis tool folder") {
+		t.Errorf("no warning for the tool folder: %q", &out)
+	}
+}
+
+func TestBanner(t *testing.T) {
+	got := banner("/ws", "", "", nil, "/tmp/metis-serve-1", "http://127.0.0.1:1/")
+	want := "workspace  /ws\nsources    none\ndatabase   in memory\ntemp       /tmp/metis-serve-1\nui         http://127.0.0.1:1/\n"
+	if got != want {
+		t.Errorf("banner:\n%s\nwant:\n%s", got, want)
+	}
+	abs, _ := filepath.Abs("x.duckdb")
+	got = banner("/ws", "sources.sql", "x.duckdb", []string{"a.sql", "b.sql"}, "/t", "u")
+	for _, w := range []string{"sources    sources.sql\n", "sql        a.sql\nsql        b.sql\n", "database   " + abs + "\n"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("banner lacks %q:\n%s", w, got)
+		}
 	}
 }
 
@@ -136,15 +242,23 @@ func TestServeNoEngineFreesPort(t *testing.T) {
 	_ = ln.Close()
 }
 
-func TestServeKeyFile(t *testing.T) {
-	withUI(t, fakeUI)
-	t.Setenv(engine.HomeEnv, t.TempDir())
-	ws := newWorkspace(t)
-	var stdout, stderr bytes.Buffer
-	run(context.Background(), []string{"serve", "-w", ws}, &stdout, &stderr)
-	if _, err := os.Stat(filepath.Join(ws, uiserver.KeyFile)); err != nil {
-		t.Errorf("UI key not stored: %v", err)
+var keyRE = regexp.MustCompile(`"DUCK_UI_EXTERNAL_API_KEY":\s*"([^"]+)"`)
+
+// uiKey returns the UI key the browser gets from env.js of the UI at url.
+// The key is new on every start and stored nowhere.
+func uiKey(t *testing.T, url string) string {
+	t.Helper()
+	resp, err := http.Get(url + "env.js")
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	m := keyRE.FindSubmatch(b)
+	if resp.StatusCode != http.StatusOK || m == nil {
+		t.Fatalf("GET /env.js: %d %.300s", resp.StatusCode, b)
+	}
+	return string(m[1])
 }
 
 func TestBrowserCommand(t *testing.T) {

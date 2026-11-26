@@ -58,14 +58,24 @@ func TestOpen(t *testing.T) {
 		}
 	})
 	t.Run("no sources.sql", func(t *testing.T) {
-		_, err := Open(t.TempDir())
-		if err == nil || !strings.Contains(err.Error(), "not a workspace") {
-			t.Errorf("err = %v, want 'not a workspace'", err)
+		root := t.TempDir()
+		ws, err := Open(root)
+		if err != nil || ws.Root != root {
+			t.Errorf("Open = %v, %v; any folder is a workspace", ws, err)
 		}
 	})
 	t.Run("missing dir", func(t *testing.T) {
-		if _, err := Open(filepath.Join(t.TempDir(), "nope")); err == nil {
-			t.Error("want error")
+		_, err := Open(filepath.Join(t.TempDir(), "nope"))
+		if err == nil || !strings.Contains(err.Error(), "does not exist") || IsIOError(err) {
+			t.Errorf("err = %v, want a usage error saying it does not exist", err)
+		}
+	})
+	t.Run("not a folder", func(t *testing.T) {
+		root := t.TempDir()
+		writeFiles(t, root, "file.txt")
+		_, err := Open(filepath.Join(root, "file.txt"))
+		if err == nil || !strings.Contains(err.Error(), "is not a folder") || IsIOError(err) {
+			t.Errorf("err = %v, want a usage error saying it is not a folder", err)
 		}
 	})
 }
@@ -102,6 +112,36 @@ func TestSourcesFile(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// Without sources.sql there is no init file, unless only
+// sources.<env>.sql files are there: then -env is likely missing.
+func TestSourcesFileOptional(t *testing.T) {
+	ws, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ws.SourcesFile(""); got != "" || err != nil {
+		t.Errorf("empty folder: %q, %v; want no file and no error", got, err)
+	}
+	if _, err := ws.SourcesFile("prod"); err == nil || !strings.Contains(err.Error(), "sources.prod.sql not found") {
+		t.Errorf("-env prod without the file: %v", err)
+	}
+	// A folder named like an env file does not count.
+	if err := os.Mkdir(filepath.Join(ws.Root, "sources.x.sql"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ws.SourcesFile(""); got != "" || err != nil {
+		t.Errorf("with a folder sources.x.sql: %q, %v", got, err)
+	}
+	writeFiles(t, ws.Root, "sources.prod.sql", "sources.dev.sql")
+	_, err = ws.SourcesFile("")
+	if err == nil || IsIOError(err) || !strings.Contains(err.Error(), "only sources.dev.sql, sources.prod.sql: pick one with -env") {
+		t.Errorf("only env files: %v", err)
+	}
+	if got, err := ws.SourcesFile("prod"); got != "sources.prod.sql" || err != nil {
+		t.Errorf("-env prod: %q, %v", got, err)
 	}
 }
 

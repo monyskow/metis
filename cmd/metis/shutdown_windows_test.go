@@ -24,7 +24,6 @@ import (
 	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/ui"
-	"github.com/monyskow/metis/internal/uiserver"
 	"golang.org/x/sys/windows"
 )
 
@@ -67,12 +66,9 @@ func TestWindowsShutdown(t *testing.T) {
 			t.Fatalf("no URL in output\n%s", m.stderr())
 		}
 
-		key, err := os.ReadFile(filepath.Join(ws, uiserver.KeyFile))
-		if err != nil {
-			t.Fatal(err)
-		}
+		key := uiKey(t, url)
 		req, _ := http.NewRequest(http.MethodPost, url+"api/", strings.NewReader("SELECT 6 * 7 AS answer"))
-		req.Header.Set(server.APIKeyHeader, strings.TrimSpace(string(key)))
+		req.Header.Set(server.APIKeyHeader, key)
 		req.Header.Set("format", "JSONCompact")
 		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 		if err != nil {

@@ -30,7 +30,7 @@ type Engine interface {
 
 // Options configure one run.
 type Options struct {
-	Env      string   // picks sources.<env>.sql
+	Env      string   // picks sources.<env>.sql; sources.sql is optional without it
 	Parallel int      // max scripts at once inside a stage; 0 = default
 	Stages   []int    // only these stages; empty = all
 	Paths    []string // only these scripts; empty = scripts/*.sql
@@ -67,7 +67,7 @@ type Report struct {
 	DuckDBVersion string        `json:"duckdb_version"`
 	Platform      string        `json:"platform"`
 	Workspace     string        `json:"workspace"`
-	Sources       string        `json:"sources"`
+	Sources       string        `json:"sources"` // "" when there is no sources file
 	Status        string        `json:"status"`
 	Start         time.Time     `json:"start"`
 	End           time.Time     `json:"end"`
@@ -210,8 +210,12 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 	if r.walk == nil {
 		r.walk = (*workspace.Workspace).SnapshotData
 	}
+	shown := sources
+	if shown == "" {
+		shown = "none"
+	}
 	r.sink.logf("run %s in %s, sources %s, %d stage(s), parallel %d",
-		base, ws.Root, sources, len(stages), opt.Parallel)
+		base, ws.Root, shown, len(stages), opt.Parallel)
 
 	// The snapshot after one stage is the snapshot before the next one:
 	// nothing runs in between, so data/ is walked once per stage boundary.
@@ -324,7 +328,11 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	// as each engine reads it again and it may have changed during the run.
 	// One writer for both streams: exec then gives the engine one pipe for
 	// stdout and stderr, so errors stay in order with the markers.
-	hide := redact.New(redact.File{Label: r.sources, Path: filepath.Join(r.ws.Root, r.sources)}).Writer(out)
+	var files []redact.File
+	if r.sources != "" {
+		files = append(files, redact.File{Label: r.sources, Path: filepath.Join(r.ws.Root, r.sources)})
+	}
+	hide := redact.New(files...).Writer(out)
 	cmd := r.eng.Command(ctx, r.ws.Root)
 	cmd.Stdin = strings.NewReader(r.input(s))
 	cmd.Stdout, cmd.Stderr = hide, hide
@@ -351,13 +359,17 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	return res
 }
 
-// input is what the DuckDB process reads on stdin. sources.sql is read
-// before .echo is turned on, so connection strings never reach the log, and
-// between redact markers, so DuckDB errors that quote it are hidden too.
+// input is what the DuckDB process reads on stdin. sources.sql, when there
+// is one, is read before .echo is turned on, so connection strings never
+// reach the log, and between redact markers, so DuckDB errors that quote it
+// are hidden too.
 func (r *run) input(s workspace.Script) string {
 	tmp := filepath.Join(r.ws.Root, workspace.TempDir)
-	return r.eng.Preamble(tmp) +
-		redact.Wrap(r.sources, ".read '"+r.sources+"'\n") +
+	in := r.eng.Preamble(tmp)
+	if r.sources != "" {
+		in += redact.Wrap(r.sources, ".read '"+r.sources+"'\n")
+	}
+	return in +
 		".timer on\n" +
 		".echo on\n" +
 		".read '" + s.Path + "'\n"

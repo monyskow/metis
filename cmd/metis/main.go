@@ -29,17 +29,17 @@ var version = "dev"
 const (
 	exitOK        = 0
 	exitFailed    = 1   // a script failed, the command could not start (engine or UI missing, I/O error), or doctor found a problem
-	exitUsage     = 2   // bad arguments: unknown command or flag, not a workspace, missing sources file, unknown script
+	exitUsage     = 2   // bad arguments: unknown command or flag, workspace folder missing, missing sources.<env>.sql, unknown script
 	exitCancelled = 130 // interrupted (CTRL+C, SIGTERM) before the work was done
 )
 
 const usage = `metis: portable SQL workbench and ETL runner on DuckDB
 
 Usage:
-  metis init <dir>              create a workspace
+  metis [serve] [flags]         open the SQL UI in the browser (the default)
   metis run [flags] [scripts]   run scripts stage by stage
-  metis serve [flags]           open the SQL UI in the browser
   metis doctor [flags]          check the tool folder and the workspace
+  metis init <dir>              create a workspace with examples (optional)
   metis version                 print versions
 
 Run "metis <command> -h" for flags.
@@ -59,9 +59,10 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	// No command, or a flag first, is serve: "metis" alone, or a double
+	// click on metis.exe, opens the UI in the current folder.
 	if len(args) == 0 {
-		fmt.Fprint(stderr, usage)
-		return exitUsage
+		return cmdServe(ctx, nil, stdout, stderr)
 	}
 	switch args[0] {
 	case "init":
@@ -77,10 +78,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
-	default:
-		fmt.Fprintf(stderr, "metis: unknown command %q\n\n%s", args[0], usage)
-		return exitUsage
 	}
+	if strings.HasPrefix(args[0], "-") {
+		return cmdServe(ctx, args, stdout, stderr)
+	}
+	fmt.Fprintf(stderr, "metis: unknown command %q\n\n%s", args[0], usage)
+	return exitUsage
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) int {
@@ -162,6 +165,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	plat, _ := eng.Platform(ctx)
 	opt.ToolVersion, opt.DuckDBVersion, opt.Platform = version, ver, plat
+	warnToolFolder(ws.Root, eng.Home, stderr)
 
 	rep, err := runner.Run(ctx, eng, ws, opt)
 	if err != nil {

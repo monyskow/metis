@@ -43,6 +43,8 @@ func TestBadArgsBeforeEngine(t *testing.T) {
 		{"run unknown script", []string{"run", "-w", ws, "scripts/99_nope.sql"}, "not found"},
 		{"run no stage match", []string{"run", "-w", ws, "-stage-filter", "50"}, "stage filter"},
 		{"serve unknown env", []string{"serve", "-w", ws, "-env", "prdo"}, "sources.prdo.sql"},
+		{"serve missing -sql", []string{"serve", "-w", ws, "-sql", filepath.Join(ws, "nope.sql")}, "nope.sql not found"},
+		{"serve -db folder missing", []string{"-w", ws, "-db", filepath.Join(ws, "nope", "x.duckdb")}, "does not exist"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

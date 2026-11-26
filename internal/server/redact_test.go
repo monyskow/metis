@@ -33,12 +33,19 @@ const leakySources = "ATTACH 'host=db password=TOPSECRET' AS db;\n" +
 
 func assertHidden(t *testing.T, name, s string) {
 	t.Helper()
+	assertHiddenAs(t, name, s, "sources.sql")
+}
+
+// assertHiddenAs checks that the text of leakySources, run as the file
+// label, is hidden in s.
+func assertHiddenAs(t *testing.T, name, s, label string) {
+	t.Helper()
 	for _, secret := range []string{"TOPSECRET", "hunter2", "^^^", "metis: hide"} {
 		if strings.Contains(s, secret) {
 			t.Errorf("%s shows %q:\n%s", name, secret, s)
 		}
 	}
-	for _, want := range []string{"Parser Error: syntax error", "LINE 4: <sources.sql text hidden>", `IO Error: Unable to connect at "<hidden>"`} {
+	for _, want := range []string{"Parser Error: syntax error", "LINE 4: <" + label + " text hidden>", `IO Error: Unable to connect at "<hidden>"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("%s lacks %q:\n%s", name, want, s)
 		}
@@ -57,6 +64,41 @@ func TestStartHidesSourcesText(t *testing.T) {
 	}
 	assertHidden(t, "error", err.Error())
 	assertHidden(t, "log", log.String())
+}
+
+// A failing -sql file is reported like a failing sources file, with its
+// text hidden the same way, at start and at restart.
+func TestStartHidesSQLFileText(t *testing.T) {
+	ws := testWS(t, "SELECT 1;\n")
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("setup.sql", []byte(leakySources), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var log syncBuffer
+	_, err := Start(context.Background(), fakeEngine{}, ws, Options{Log: &log, SQL: []string{"setup.sql"}})
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if !strings.HasPrefix(err.Error(), "setup.sql failed") {
+		t.Errorf("error %q does not blame setup.sql", err)
+	}
+	assertHiddenAs(t, "error", err.Error(), "setup.sql")
+	assertHiddenAs(t, "log", log.String(), "setup.sql")
+
+	if err := os.WriteFile("setup.sql", []byte("SELECT 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var relog syncBuffer
+	s := start(t, ws, Options{Log: &relog, SQL: []string{"setup.sql"}})
+	if err := os.WriteFile("setup.sql", []byte(leakySources), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Restart(context.Background())
+	if err == nil || !strings.HasPrefix(err.Error(), "setup.sql failed") {
+		t.Fatalf("restart: %v", err)
+	}
+	assertHiddenAs(t, "restart error", err.Error(), "setup.sql")
+	assertHiddenAs(t, "restart log", relog.String(), "setup.sql")
 }
 
 func TestRestartHidesSourcesText(t *testing.T) {

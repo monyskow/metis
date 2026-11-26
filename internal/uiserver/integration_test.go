@@ -123,15 +123,8 @@ func TestRealHoldUI(t *testing.T) {
 	}
 	s := realServer(t)
 	maxBytes, _ := strconv.ParseInt(os.Getenv("METIS_UI_MAX_BYTES"), 10, 64)
-	var key string
-	if p := os.Getenv("METIS_UI_KEY_FILE"); p != "" { // stable across runs
-		k, err := LoadOrCreateKey(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		key = k
-	}
-	h, err := New(ui.FS(), s, Options{Log: os.Stderr, MaxResponseBytes: maxBytes, Key: key})
+	// METIS_UI_KEY keeps the UI key stable across runs; "" = a random one.
+	h, err := New(ui.FS(), s, Options{Log: os.Stderr, MaxResponseBytes: maxBytes, Key: os.Getenv("METIS_UI_KEY")})
 	if err != nil {
 		t.Fatal(err)
 	}
