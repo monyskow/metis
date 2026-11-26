@@ -326,30 +326,58 @@ jobs:
         with:
           name: SHA256SUMS
       - run: sha256sum -c SHA256SUMS
-      # A zip that ships mysql_scanner must carry LICENSES/sources/, and the
-      # release the source archive (LGPL-2.1, see
-      # LICENSES/THIRD_PARTY_NOTICES.md). 7-Zip may store \ in paths.
+      # A zip that ships mysql_scanner must carry LICENSES/sources/ and name
+      # the uploaded source archive in its notices, and the archive must be
+      # complete (LGPL-2.1, see LICENSES/THIRD_PARTY_NOTICES.md and
+      # scripts/lib/sources.sh). "?" in the unzip patterns and [/\\] in the
+      # greps also match a zip that stores \ in paths.
       - name: Check the mysql_scanner sources
         run: |
+          src=(metis-*-mysql_scanner-sources.tar.gz)
+          asset=""
+          if [ -e "${src[0]}" ]; then asset="${src[0]}"; fi
+          if [ "${#src[@]}" -gt 1 ]; then
+            echo "::error::several source archives: ${src[*]}"; exit 1
+          fi
           need=0
           for z in metis-*.zip; do
             list="$(zipinfo -1 "$z")"
+            named="$(unzip -p "$z" '*LICENSES?THIRD_PARTY_NOTICES.md' |
+              grep -oE 'metis-[^`/ ]*-mysql_scanner-sources[^`/ ]*\.tar\.gz' | sort -u || true)"
             if grep -Eq '(^|[/\\])mysql_scanner\.duckdb_extension$' <<<"$list"; then
               need=1
-              grep -Eq '[/\\]LICENSES[/\\]sources[/\\]mariadb-connector-c-[^/\\]+\.tar\.gz$' <<<"$list" ||
-                { echo "::error::$z ships mysql_scanner without LICENSES/sources"; exit 1; }
+              for f in "mariadb-connector-c-[^/\\]+\.tar\.gz" README\.md \
+                "vcpkg_ports[/\\]libmariadb[/\\]portfile\.cmake"; do
+                grep -Eq "[/\\]LICENSES[/\\]sources[/\\]$f\$" <<<"$list" ||
+                  { echo "::error::$z ships mysql_scanner without LICENSES/sources/ matching $f"; exit 1; }
+              done
+              if [ -z "$asset" ] || [ "$named" != "$asset" ]; then
+                echo "::error::$z notices name '${named//$'\n'/ }', the uploaded source archive is '$asset'"; exit 1
+              fi
+              unzip -p "$z" '*LICENSES?sources?README.md' | grep -qF "\`$asset\`" ||
+                { echo "::error::$z LICENSES/sources/README.md does not name $asset"; exit 1; }
+            elif [ -n "$named" ]; then
+              echo "::error::$z ships no mysql_scanner but its notices name $named"; exit 1
             fi
           done
-          src=(metis-*-mysql_scanner-sources.tar.gz)
-          if [ "$need" = 1 ] && { [ "${#src[@]}" != 1 ] || [ ! -s "${src[0]}" ]; }; then
-            echo "::error::the zips ship mysql_scanner, but there is not exactly one metis-*-mysql_scanner-sources.tar.gz"
+          if [ "$need" = 1 ] && { [ -z "$asset" ] || [ ! -s "$asset" ]; }; then
+            echo "::error::the zips ship mysql_scanner, but there is no metis-*-mysql_scanner-sources.tar.gz"
             exit 1
           fi
-          if [ -e "${src[0]}" ]; then
-            tar -tzf "${src[0]}" | grep -q '/mariadb-connector-c-[^/]*\.tar\.gz$' ||
-              { echo "::error::${src[0]} has no MariaDB Connector/C source"; exit 1; }
-            grep -q "  ${src[0]}\$" SHA256SUMS ||
-              { echo "::error::${src[0]} is not in SHA256SUMS"; exit 1; }
+          if [ -n "$asset" ]; then
+            top="${asset%.tar.gz}"
+            list="$(tar -tzf "$asset")"
+            for f in README\.md SHA256SUMS 'mariadb-connector-c-[0-9.]+\.tar\.gz' \
+              'duckdb-mysql-[0-9a-f]{40}\.tar\.gz' 'database-connector-[0-9a-f]{40}\.tar\.gz' \
+              'extension-ci-tools-[0-9a-f]{40}\.tar\.gz' 'duckdb-[0-9.]+\.tar\.gz'; do
+              grep -Eq "^$top/$f\$" <<<"$list" ||
+                { echo "::error::$asset has no $top/$f"; exit 1; }
+            done
+            mkdir -p "$RUNNER_TEMP/sources"
+            tar -xzf "$asset" -C "$RUNNER_TEMP/sources"
+            (cd "$RUNNER_TEMP/sources/$top" && sha256sum -c SHA256SUMS)
+            grep -q "  $asset\$" SHA256SUMS ||
+              { echo "::error::$asset is not in SHA256SUMS"; exit 1; }
           fi
       - name: Draft release
         env:
