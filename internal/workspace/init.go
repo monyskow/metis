@@ -46,7 +46,7 @@ SELECT count(*) AS rows FROM 'data/raw/example.parquet';
 logs/
 tmp/
 sources*.sql
-secrets.json
+secrets.json*
 *.duckdb
 *.duckdb.wal
 `,

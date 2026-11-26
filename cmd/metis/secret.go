@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/monyskow/metis/internal/secret"
@@ -34,10 +36,37 @@ var secretIn = os.Stdin
 // them.
 var (
 	isTerminal   = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
-	readPassword = func(f *os.File) ([]byte, error) { return term.ReadPassword(int(f.Fd())) }
+	readPassword = readPasswordCtx
 )
 
-func cmdSecret(args []string, stdout, stderr io.Writer) int {
+// readPasswordCtx reads a line without echo. When ctx ends first (CTRL+C)
+// it turns echo back on and returns ctx's error: a second CTRL+C would
+// otherwise kill metis with echo still off.
+func readPasswordCtx(ctx context.Context, f *os.File) ([]byte, error) {
+	fd := int(f.Fd())
+	state, err := term.GetState(fd)
+	if err != nil {
+		return nil, err
+	}
+	type result struct {
+		b   []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		b, err := term.ReadPassword(fd)
+		done <- result{b, err}
+	}()
+	select {
+	case r := <-done:
+		return r.b, r.err
+	case <-ctx.Done():
+		_ = term.Restore(fd, state)
+		return nil, ctx.Err()
+	}
+}
+
+func cmdSecret(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, secretUsage)
 		return exitUsage
@@ -78,31 +107,42 @@ func cmdSecret(args []string, stdout, stderr io.Writer) int {
 	}
 	switch sub {
 	case "set":
-		return secretSet(ws.Root, pos[0], stdout, stderr)
+		return secretSet(ctx, ws.Root, pos[0], stdout, stderr)
 	case "rm":
 		return secretRm(ws.Root, pos[0], stdout, stderr)
 	}
 	return secretList(ws.Root, stdout, stderr)
 }
 
-func secretSet(root, name string, stdout, stderr io.Writer) int {
+func secretSet(ctx context.Context, root, name string, stdout, stderr io.Writer) int {
 	if err := secret.ValidName(name); err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return exitUsage
 	}
-	st, err := secret.Load(root)
-	if err != nil {
+	// A broken file fails before the value is asked for.
+	if _, err := secret.Load(root); err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return secretsExit(err)
 	}
-	value, err := readSecret(name, stderr)
-	if err != nil {
+	value, err := readSecret(ctx, name, stderr)
+	switch {
+	case ctx.Err() != nil:
+		fmt.Fprintln(stderr, "metis: cancelled, nothing stored")
+		return exitCancelled
+	case err != nil:
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return exitUsage
 	}
 	if err := secret.ValidValue(value); err != nil {
 		fmt.Fprintf(stderr, "metis: secret %s: %v, nothing stored\n", name, err)
 		return exitUsage
+	}
+	// Loaded again: typing the value may have taken a while, and another
+	// metis secret may have changed the file meanwhile.
+	st, err := secret.Load(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return secretsExit(err)
 	}
 	// The value is fine: an error now comes from the system's store, for
 	// example a locked Keychain.
@@ -123,21 +163,35 @@ func secretSet(root, name string, stdout, stderr io.Writer) int {
 	if secret.InEnv(os.Environ(), name) {
 		fmt.Fprintf(stderr, "metis: warning: %s is also set in the environment, which wins over %s\n", name, secret.FileName)
 	}
+	if gitTracks(root) {
+		fmt.Fprintf(stderr, "metis: warning: %s is in a git repository and not ignored; add %s* to .gitignore\n",
+			secret.FileName, secret.FileName)
+	}
 	return exitOK
+}
+
+// gitTracks reports whether git would pick up secrets.json in root: root
+// is inside a git work tree and no .gitignore rule covers the file. Without
+// git, or outside a repository, it is false.
+func gitTracks(root string) bool {
+	cmd := exec.Command("git", "-C", root, "check-ignore", "-q", secret.FileName)
+	err := cmd.Run()
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 1
 }
 
 // readSecret reads the value of name: twice without echo on a terminal,
 // otherwise all of stdin without one trailing line break.
-func readSecret(name string, stderr io.Writer) (string, error) {
+func readSecret(ctx context.Context, name string, stderr io.Writer) (string, error) {
 	if isTerminal(secretIn) {
 		fmt.Fprintf(stderr, "value for %s: ", name)
-		a, err := readPassword(secretIn)
+		a, err := readPassword(ctx, secretIn)
 		fmt.Fprintln(stderr)
 		if err != nil {
 			return "", err
 		}
 		fmt.Fprintf(stderr, "again: ")
-		b, err := readPassword(secretIn)
+		b, err := readPassword(ctx, secretIn)
 		fmt.Fprintln(stderr)
 		if err != nil {
 			return "", err
@@ -243,10 +297,16 @@ func engineSecrets(root string, stderr io.Writer) (env, hide []string, code int)
 	base := os.Environ()
 	vals, probs := st.Decrypt(func(n string) bool { return secret.InEnv(base, n) })
 	if len(probs) > 0 {
+		// A value set elsewhere is fixed by setting it again, like a bad
+		// argument; a failing system store (a locked Keychain) is not.
+		code = exitUsage
 		for _, p := range probs {
 			fmt.Fprintf(stderr, "metis: %v\n", p)
+			if p.Store {
+				code = exitFailed
+			}
 		}
-		return nil, nil, exitUsage
+		return nil, nil, code
 	}
 	for _, v := range vals {
 		hide = append(hide, v)

@@ -497,9 +497,9 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	// text of the sources and SQL files reaches neither Log nor the tails
 	// exitError quotes. They are read again on every start, as they may
 	// have changed since the last one. The values in Options.Hide are
-	// hidden in all of it. The step markers are looked for in the output
-	// before it is hidden, so a short value cannot cut one apart; steps
-	// prints nothing.
+	// hidden in all of it, but not in the step marker lines: a short value
+	// (such as "done") must not cut them apart, neither for steps, which
+	// reads the output before it is hidden, nor for stripMarkers.
 	var files []redact.File
 	if s.sources != "" {
 		files = append(files, redact.File{Label: s.sources, Path: filepath.Join(s.root, s.sources)})
@@ -507,7 +507,7 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	for _, f := range s.sql {
 		files = append(files, redact.File{Label: f.label, Path: f.path})
 	}
-	hide := redact.New(files...).WithValues(s.opt.Hide...)
+	hide := redact.New(files...).WithValues(s.opt.Hide...).Keep(s.markers()...)
 	hideOut := hide.Writer(io.MultiWriter(p.stdout, out))
 	hideErr := hide.Writer(io.MultiWriter(p.stderr, out))
 	cmd.Stdout, cmd.Stderr = io.MultiWriter(p.steps, hideOut), hideErr

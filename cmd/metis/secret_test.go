@@ -156,7 +156,7 @@ func TestSecretSetTerminal(t *testing.T) {
 	t.Cleanup(func() { isTerminal, readPassword = oldTerm, oldRead })
 	isTerminal = func(*os.File) bool { return true }
 	answers := []string{"one", "two"}
-	readPassword = func(*os.File) ([]byte, error) {
+	readPassword = func(context.Context, *os.File) ([]byte, error) {
 		a := answers[0]
 		answers = answers[1:]
 		return []byte(a), nil
@@ -168,6 +168,51 @@ func TestSecretSetTerminal(t *testing.T) {
 	answers = []string{"same", "same"}
 	if code, _, errs := metis(t, "secret", "set", "ERP_PASS", "-w", dir); code != exitOK {
 		t.Errorf("same values: code %d, stderr %q", code, errs)
+	}
+}
+
+// CTRL+C at the prompt stores nothing and exits 130.
+func TestSecretSetCancelled(t *testing.T) {
+	dir := t.TempDir()
+	oldTerm, oldRead := isTerminal, readPassword
+	t.Cleanup(func() { isTerminal, readPassword = oldTerm, oldRead })
+	isTerminal = func(*os.File) bool { return true }
+	readPassword = func(ctx context.Context, _ *os.File) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out, errb strings.Builder
+	if code := run(ctx, []string{"secret", "set", "ERP_PASS", "-w", dir}, &out, &errb); code != exitCancelled {
+		t.Errorf("code %d, stderr %q", code, &errb)
+	}
+	if _, err := os.Stat(secret.Path(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("cancelled set wrote secrets.json: %v", err)
+	}
+}
+
+// In a git repository that does not ignore secrets.json, set warns.
+func TestSecretSetGitWarning(t *testing.T) {
+	testKeychain(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir := t.TempDir()
+	if err := exec.Command("git", "init", "-q", dir).Run(); err != nil {
+		t.Skipf("git init: %v", err)
+	}
+	withInput(t, "x")
+	_, _, errs := metis(t, "secret", "set", "ERP_PASS", "-w", dir)
+	if !strings.Contains(errs, "secrets.json is in a git repository and not ignored") {
+		t.Errorf("no warning: %q", errs)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("secrets.json*\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	withInput(t, "x")
+	if _, _, errs := metis(t, "secret", "set", "ERP_PASS", "-w", dir); strings.Contains(errs, "git") {
+		t.Errorf("warning with the file ignored: %q", errs)
 	}
 }
 

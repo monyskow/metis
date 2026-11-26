@@ -188,7 +188,9 @@ func (s *Store) Save() error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), "."+FileName+".*.tmp")
+	// Named secrets.json.*.tmp, so the .gitignore line of metis init
+	// (secrets.json*) covers one a killed metis leaves behind.
+	tmp, err := os.CreateTemp(filepath.Dir(s.path), FileName+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -216,6 +218,9 @@ func (s *Store) Save() error {
 type Problem struct {
 	Name   string
 	Reason string
+	// Store is set when the system store failed (for example a locked
+	// Keychain), not the value: setting it again would not help.
+	Store bool
 }
 
 func (p Problem) Error() string {
@@ -247,25 +252,25 @@ func (s *Store) Decrypt(skip func(name string) bool) (map[string]string, []Probl
 	var probs []Problem
 	if s.Foreign() {
 		for _, n := range names {
-			probs = append(probs, Problem{n, fmt.Sprintf(foreignReason, s.scheme, n)})
+			probs = append(probs, Problem{Name: n, Reason: fmt.Sprintf(foreignReason, s.scheme, n)})
 		}
 		return vals, probs
 	}
 	c, err := newCipher(false)
 	if err != nil {
 		for _, n := range names {
-			reason := fmt.Sprintf(wrongKeyReason, n)
+			p := Problem{Name: n, Reason: fmt.Sprintf(wrongKeyReason, n)}
 			if !errors.Is(err, errNoKey) {
-				reason = err.Error()
+				p.Reason, p.Store = err.Error(), true
 			}
-			probs = append(probs, Problem{n, reason})
+			probs = append(probs, p)
 		}
 		return vals, probs
 	}
 	for _, n := range names {
 		v, err := c.open(n, s.entries[n])
 		if err != nil || ValidValue(string(v)) != nil {
-			probs = append(probs, Problem{n, fmt.Sprintf(wrongKeyReason, n)})
+			probs = append(probs, Problem{Name: n, Reason: fmt.Sprintf(wrongKeyReason, n)})
 			continue
 		}
 		vals[n] = string(v)

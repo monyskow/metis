@@ -80,7 +80,7 @@ needs it: `metis` alone serves the current folder.
   tmp/                   # metis run only: DuckDB spill files
   metis.duckdb           # optional cache, opened by metis serve -db metis.duckdb; safe to delete
   secrets.json           # optional: passwords stored by metis secret, see Secrets
-  .gitignore             # data/, logs/, tmp/, sources*.sql, secrets.json, *.duckdb
+  .gitignore             # data/, logs/, tmp/, sources*.sql, secrets.json*, *.duckdb
 ```
 
 Rules:
@@ -213,7 +213,7 @@ The same for every command.
 | Code | Meaning | When |
 |---|---|---|
 | 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `secret`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
-| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file or a `-sql` file, or a `-db` file DuckDB cannot open), the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain) |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file or a `-sql` file, or a `-db` file DuckDB cannot open), the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
 | 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port` or `-max-rows`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `run` and `serve`: a stored secret that cannot be decrypted (set by another user, on another machine or another system), a `secrets.json` that is not a valid secrets file. `secret`: a bad name, an empty value, two different values typed, `rm` of a name not stored. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
 | 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
@@ -1068,8 +1068,13 @@ for osx_amd64 and windows_arm64 (checked 2026-11-23).
   restarts and the doctor checks all get the same). metis does not parse
   or rewrite SQL. `serve` reads the file once at start.
   - File: `{"version": 1, "scheme": "...", "entries": {"NAME": "<base64>"}}`,
-    mode 0600, written atomically (temporary file renamed over it).
-    `metis init` git-ignores it.
+    mode 0600, written atomically (a temporary `secrets.json.*.tmp`
+    renamed over it). `metis init` git-ignores `secrets.json*`, which
+    covers a temporary file a killed metis leaves; `secret set` warns
+    when `git check-ignore` says the file would be picked up. `secret set`
+    loads the file again after the value is typed, so a set or rm in
+    between is kept. CTRL+C at the prompt turns echo back on and exits
+    130.
   - Schemes, picked by build tags, all without cgo:
     `dpapi` on Windows (`CryptProtectData`, current user scope,
     `CRYPTPROTECT_UI_FORBIDDEN`, entropy `"metis secret v1\0" + NAME`);
@@ -1095,14 +1100,16 @@ for osx_amd64 and windows_arm64 (checked 2026-11-23).
     scheme, a damaged entry, no key in the Keychain) stops `run` and
     `serve` with exit 2, before the engine is looked for. The message
     names the secret, never the value, and says to run
-    `metis secret set NAME` on this machine. A locked
+    `metis secret set NAME` on this machine. A failing system store is
+    exit 1 instead, as setting the value again would not help: a locked
     Keychain (over SSH) says to run `security unlock-keychain`.
   - Values are hidden as `<hidden>` in all engine output, in and outside
     the redact markers (`redact.Hider.WithValues`): the run log and
     stdout, the serve terminal and the start errors. Unlike file
-    literals, they are hidden inside words and however short. serve
-    looks for its step markers before the output is hidden, so a value
-    such as `done` cannot hide one. The values of the environment for
+    literals, they are hidden inside words and however short. serve's
+    step marker lines pass unchanged (`redact.Hider.Keep`) and are looked
+    for before the output is hidden, so a value such as `done` cannot cut
+    one apart. The values of the environment for
     stored names are hidden too. The JSON report holds no engine output.
   - Not checked yet: Windows Task Scheduler with "Run whether user is
     logged on or not" (stored password, expected to work) and "Do not

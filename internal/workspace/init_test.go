@@ -48,7 +48,7 @@ func TestInit(t *testing.T) {
 	if !strings.Contains(string(gi), "sources*.sql") {
 		t.Errorf(".gitignore should ignore sources files:\n%s", gi)
 	}
-	if !strings.Contains(string(gi), "\nsecrets.json\n") {
+	if !strings.Contains(string(gi), "\nsecrets.json*\n") {
 		t.Errorf(".gitignore should ignore secrets.json:\n%s", gi)
 	}
 }

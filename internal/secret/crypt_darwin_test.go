@@ -39,6 +39,23 @@ func TestKeychainOtherKey(t *testing.T) {
 	}
 }
 
+// A failing security tool is a problem of the store, not of the value.
+func TestKeychainToolFails(t *testing.T) {
+	keychainTest(t)
+	root := t.TempDir()
+	s, _ := Load(root)
+	if _, err := s.Set("ERP_PASS", "x"); err != nil {
+		t.Fatal(err)
+	}
+	old := securityTool
+	securityTool = "/nonexistent/security"
+	t.Cleanup(func() { securityTool = old })
+	_, probs := s.Decrypt(nil)
+	if len(probs) != 1 || !probs[0].Store || !strings.Contains(probs[0].Reason, "keychain:") {
+		t.Errorf("problems = %+v", probs)
+	}
+}
+
 func TestKeychainKeyStable(t *testing.T) {
 	keychainTest(t)
 	a, err := addKey()

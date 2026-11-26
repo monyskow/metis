@@ -263,7 +263,7 @@ func TestSaveMode(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("mode = %v, want 0600", fi.Mode().Perm())
 	}
-	left, _ := filepath.Glob(filepath.Join(root, ".*.tmp"))
+	left, _ := filepath.Glob(filepath.Join(root, FileName+".*.tmp"))
 	if len(left) != 0 {
 		t.Errorf("temporary files left: %v", left)
 	}

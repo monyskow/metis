@@ -85,6 +85,21 @@ func clean(label string) string {
 type Hider struct {
 	literals map[string][]string // label -> literals, longest first
 	values   []pattern           // WithValues, longest first
+	keep     map[string]bool     // Keep
+}
+
+// Keep makes lines equal to one of lines pass unchanged outside the
+// markers, even when a value of WithValues is part of them: a caller's
+// own marker lines, fixed text that a short value must not cut apart. It
+// returns h.
+func (h *Hider) Keep(lines ...string) *Hider {
+	if h.keep == nil {
+		h.keep = map[string]bool{}
+	}
+	for _, l := range lines {
+		h.keep[l] = true
+	}
+	return h
 }
 
 // pattern is a string to hide. A word pattern is hidden only as a whole
@@ -250,6 +265,9 @@ func (r *Writer) line(b []byte) {
 		return
 	case strings.HasPrefix(text, beginPrefix):
 		r.active, r.label = true, strings.TrimPrefix(text, beginPrefix)
+		return
+	case !r.active && r.h.keep[text]:
+		r.write(b)
 		return
 	case !r.active:
 		out, _ := hide(text, r.pats(), 0, true)

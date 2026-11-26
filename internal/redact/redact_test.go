@@ -255,6 +255,15 @@ func TestWriterValues(t *testing.T) {
 	}
 }
 
+func TestWriterKeep(t *testing.T) {
+	h := New().WithValues("done").Keep("metis: sources done")
+	in := "metis: sources done\nmetis: sources done!\nmetis: hide begin x\nmetis: sources done\nmetis: hide end\n"
+	want := "metis: sources done\nmetis: sources <hidden>!\nmetis: sources <hidden>\n"
+	if got := feed(h, in, 3); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+}
+
 func TestWriterLongLineValue(t *testing.T) {
 	secret := "TOPSECRET-VALUE"
 	h := New().WithValues(secret)

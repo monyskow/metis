@@ -198,8 +198,9 @@ metis secret rm ERP_PASS -w /srv/etl/shop
 printf '%s\n' "$PASS" | metis secret set ERP_PASS   # not a terminal: reads stdin
 ```
 
-- The values live in `secrets.json` in the workspace, which `metis init`
-  adds to `.gitignore`. How they are kept depends on the system:
+- The values live in `secrets.json` in the workspace. `metis init` adds
+  `secrets.json*` to `.gitignore`; in a git repository that does not
+  ignore it, `secret set` warns. How they are kept depends on the system:
 
   | System | Stored as |
   |---|---|
@@ -225,11 +226,13 @@ printf '%s\n' "$PASS" | metis secret set ERP_PASS   # not a terminal: reads stdi
   `METIS_*` and the variables metis takes away from the engine
   (`DUCKDB_PAGER` and the like) are refused.
 - Over SSH on macOS the login Keychain may be locked: run
-  `security unlock-keychain` first.
+  `security unlock-keychain` first. A locked Keychain is exit code 1, not
+  2: setting the value again does not help.
 - Windows Task Scheduler: set the secret while logged on as the account
   the task runs as. A task with "Run whether user is logged on or not"
-  and a stored password can decrypt. "Do not store password" (S4U) most
-  likely cannot, as DPAPI then has no key for the user (not yet tested).
+  and a stored password should be able to decrypt. "Do not store
+  password" (S4U) most likely cannot, as DPAPI then has no key for the
+  user. Neither is tested yet.
 - Same limit as above: SQL in that engine can still
   `SELECT getenv('ERP_PASS')`. This protects the value on disk, not from
   SQL.

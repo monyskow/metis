@@ -78,7 +78,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "serve":
 		return cmdServe(ctx, args[1:], stdout, stderr)
 	case "secret":
-		return cmdSecret(args[1:], stdout, stderr)
+		return cmdSecret(ctx, args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(ctx, args[1:], stdout, stderr)
 	case "version", "-version", "--version":

@@ -137,7 +137,7 @@ func TestStartHidesSecretValues(t *testing.T) {
 	}
 	s.Stop()
 	got := log.String()
-	if strings.Contains(got, "s3cr3t") || strings.Contains(got, "done") {
+	if strings.Contains(got, "s3cr3t") || strings.Contains(got, "=done") {
 		t.Errorf("log shows a value:\n%s", got)
 	}
 	// Both starts, stdout and stderr each.
@@ -147,6 +147,9 @@ func TestStartHidesSecretValues(t *testing.T) {
 	if !strings.Contains(got, "SHORT=<hidden>\n") {
 		t.Errorf("log lacks SHORT=<hidden>:\n%s", got)
 	}
+	if !strings.Contains(got, markerSources+"\n") {
+		t.Errorf("a step marker was cut apart:\n%s", got)
+	}
 
 	// "metis: sources done" must be seen for the error to blame setup.sql.
 	t.Chdir(t.TempDir())
@@ -154,7 +157,7 @@ func TestStartHidesSecretValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = Start(context.Background(), eng, ws, Options{Hide: []string{"done"}, SQL: []string{"setup.sql"}})
-	if err == nil || !strings.HasPrefix(err.Error(), "setup.sql failed") || strings.Contains(err.Error(), "done") {
+	if err == nil || !strings.HasPrefix(err.Error(), "setup.sql failed") || strings.Contains(err.Error(), "=done") {
 		t.Errorf("failed start: %v", err)
 	}
 }
