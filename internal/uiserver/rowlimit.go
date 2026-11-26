@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -20,6 +21,10 @@ import (
 // builds the whole result in memory, outside memory_limit, before it sends
 // a byte, so a table preview of a big table could take all the RAM.
 const DefaultMaxRows int64 = 100000
+
+// MaxMaxRows is the highest row limit: the query runs with LIMIT n+1,
+// which must not overflow.
+const MaxMaxRows int64 = math.MaxInt64 - 1
 
 // maxCheckedSQL is the longest query the row limit applies to. Longer ones
 // pass unchanged; nobody types a 1 MB SELECT.

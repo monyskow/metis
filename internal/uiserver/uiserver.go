@@ -144,6 +144,7 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 	if opt.MaxRows == 0 {
 		opt.MaxRows = DefaultMaxRows
 	}
+	opt.MaxRows = min(opt.MaxRows, MaxMaxRows)
 	if opt.Key == "" {
 		k, err := server.NewToken()
 		if err != nil {

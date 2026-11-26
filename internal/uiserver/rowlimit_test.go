@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -116,6 +117,18 @@ func TestRowLimitDefault(t *testing.T) {
 	f := setupRows(t, Options{}, e)
 	f.do(t, "POST", "/api/", "FROM t", withKey("k"), jsonCompact())
 	if q, _ := f.up.queries(); len(q) != 1 || !strings.HasSuffix(q[0], ") LIMIT 100001") {
+		t.Errorf("queries %q", q)
+	}
+}
+
+func TestRowLimitHuge(t *testing.T) {
+	// LIMIT n+1 must not overflow to a negative LIMIT.
+	e := &rowEngine{check: answer(true), rows: 1}
+	f := setupRows(t, Options{MaxRows: math.MaxInt64}, e)
+	if resp, _ := f.do(t, "POST", "/api/", "FROM t", withKey("k"), jsonCompact()); resp.StatusCode != 200 {
+		t.Errorf("status %d", resp.StatusCode)
+	}
+	if q, _ := f.up.queries(); len(q) != 1 || !strings.HasSuffix(q[0], ") LIMIT 9223372036854775807") {
 		t.Errorf("queries %q", q)
 	}
 }

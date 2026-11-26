@@ -96,8 +96,8 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "metis: bad -port %d, want 1 to 65535 or 0 for a free port\n", *port)
 		return exitUsage
 	}
-	if *maxRows < 0 {
-		fmt.Fprintf(stderr, "metis: bad -max-rows %d, want a row count or 0 for no limit\n", *maxRows)
+	if *maxRows < 0 || *maxRows > uiserver.MaxMaxRows {
+		fmt.Fprintf(stderr, "metis: bad -max-rows %d, want a row count up to %d or 0 for no limit\n", *maxRows, uiserver.MaxMaxRows)
 		return exitUsage
 	}
 	if *maxRows == 0 {
