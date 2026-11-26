@@ -20,6 +20,8 @@ DUCKDB_VERSION_ENV="${DUCKDB_VERSION:-}"
 source versions.env
 # shellcheck source=scripts/lib/duckdb.sh
 source scripts/lib/duckdb.sh
+# shellcheck source=scripts/lib/notices.sh
+source scripts/lib/notices.sh
 DUCKDB_PIN="$DUCKDB_VERSION"
 if [ -n "$DUCKDB_VERSION_ENV" ] && [ "$DUCKDB_VERSION_ENV" != "$DUCKDB_PIN" ]; then
   DUCKDB_VERSION="$DUCKDB_VERSION_ENV"
@@ -206,6 +208,12 @@ while read -r file url; do
   want="$(pinned licenses "$file")"
   fetch "$url" "$LICENSE_CACHE/$file" "$want"
 done <<<"$licenses"
+NOTICES_CACHE="build/cache/$DUCKDB_VERSION/notices"
+notices="$(notices_downloads "$DUCKDB_VERSION")"
+while read -r file url _; do
+  want="$(pinned notices "$file")"
+  fetch "$url" "$NOTICES_CACHE/$file" "$want"
+done <<<"$notices"
 if [ "$(sha256 trust/query_farm.duckdb_extension.repo.json)" != "$QUERY_FARM_TRUST_SHA256" ]; then
   echo "trust/query_farm.duckdb_extension.repo.json does not match QUERY_FARM_TRUST_SHA256 in versions.env" >&2
   exit 1
@@ -247,6 +255,13 @@ if [ "$VERIFY" = 1 ] && [ "$got" != "$QUERY_FARM_HTTPSERVER_REF" ]; then
   echo "httpserver is build $got, versions.env has QUERY_FARM_HTTPSERVER_REF=$QUERY_FARM_HTTPSERVER_REF" >&2
   exit 1
 fi
+# The notices list is for these builds; another build must fail until it
+# was reviewed.
+if [ "$VERIFY" = 1 ]; then
+  notices_check_refs "$EXT" "$PLATFORM"
+else
+  echo "WARNING: LICENSES/THIRD_PARTY_NOTICES.md lists the builds pinned in versions.env, not reviewed for $DUCKDB_VERSION" >&2
+fi
 cp trust/query_farm.duckdb_extension.repo.json "$OUT/extension_repositories/"
 mkdir -p "$OUT/LICENSES"
 while read -r file _; do
@@ -255,6 +270,8 @@ done <<<"$licenses"
 cp "$UI_CACHE/LICENSE.md" "$OUT/LICENSES/duck-ui-LICENSE.md"
 # Fonts bundled by Duck-UI.
 cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt" "$OUT/LICENSES/"
+# Everything else linked into metis, bin/duckdb and the extensions.
+notices_write "$OUT/LICENSES/THIRD_PARTY_NOTICES.md" "$NOTICES_CACHE" "$GOOS" "$ARCH" "$notices"
 
 LDFLAGS="-s -w -X main.version=$VERSION"
 LDFLAGS="$LDFLAGS -X github.com/monyskow/metis/internal/ui.Version=$DUCKUI_VERSION"

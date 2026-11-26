@@ -51,7 +51,7 @@ metis-<version>-<os>-<arch>/
   README.md
   extension_repositories/
     query_farm.duckdb_extension.repo.json   # trust file: Query.Farm's two public keys
-  LICENSES/            # DuckDB, Mbed TLS, OpenSSL, httpserver, Duck-UI, fonts
+  LICENSES/            # DuckDB, Mbed TLS, OpenSSL, httpserver, Duck-UI, fonts, THIRD_PARTY_NOTICES.md
 ```
 
 The tool folder is read-only at runtime. Nothing is written into it.

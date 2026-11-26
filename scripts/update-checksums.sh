@@ -5,8 +5,14 @@
 # build.sh generates for the community and Query.Farm extensions, and the
 # licence texts, are listed there too.
 # It also checks that trust/query_farm.duckdb_extension.repo.json holds the
-# keys the Query.Farm repository publishes, and that its httpserver build
-# links the OpenSSL named in versions.env.
+# keys the Query.Farm repository publishes, that the extensions are the
+# builds versions.env names, and that they link the library versions
+# scripts/lib/notices.sh lists (notices_linked).
+# The texts for LICENSES/THIRD_PARTY_NOTICES.md (notices_downloads) are
+# pinned under "notices/". When the DuckDB pin, an extension, a vcpkg
+# dependency of an extension or a Go module changes, review that list and
+# the versions in versions.env by hand: these checks only catch the
+# version strings the binaries show, not a new library.
 # Usage: scripts/update-checksums.sh [--no-gh] <version>   e.g. v2.0.1
 # The CLI archives are also compared with the SHA-256 digests GitHub lists
 # for the release assets, through gh. --no-gh skips that comparison.
@@ -32,6 +38,8 @@ fi
 source versions.env
 # shellcheck source=scripts/lib/duckdb.sh
 source scripts/lib/duckdb.sh
+# shellcheck source=scripts/lib/notices.sh
+source scripts/lib/notices.sh
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -102,17 +110,28 @@ for platform in $PLATFORMS; do
     echo "$platform httpserver is build $got, versions.env has QUERY_FARM_HTTPSERVER_REF=$QUERY_FARM_HTTPSERVER_REF" >&2
     exit 1
   fi
-  if ! LC_ALL=C grep -aq "OpenSSL $OPENSSL_VERSION " "$f"; then
-    echo "$platform httpserver does not link OpenSSL $OPENSSL_VERSION; found:" >&2
-    LC_ALL=C grep -aoE 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+ ' "$f" | sort -u >&2 || true
-    exit 1
-  fi
+  for e in $CORE_EXTENSIONS; do
+    gunzip -c "$TMP/$platform/$e.duckdb_extension.gz" >"$TMP/$platform/$e.duckdb_extension"
+  done
+  notices_check_refs "$TMP/$platform" "$platform"
+  for e in $CORE_EXTENSIONS $COMMUNITY_EXTENSIONS query_farm/httpserver; do
+    f="$TMP/$platform/$e.duckdb_extension"
+    if ! notices_check_linked "$f" "$e" "$platform"; then
+      echo "found:" >&2
+      LC_ALL=C grep -aoE 'OpenSSL [0-9]+\.[0-9]+\.[0-9]+ |libmariadb/src/v[0-9.]+|inflate [0-9.]+ Copyright|expat_[0-9.]+' "$f" | sort -u >&2 || true
+      exit 1
+    fi
+  done
 done
 
 while read -r file url; do
   get "$url" "$TMP/licenses/$file"
   echo "$(sha256 "$TMP/licenses/$file")  licenses/$file" >>"$TMP/sums"
 done <<<"$(duckdb_license_downloads "$VERSION")"
+while read -r file url _; do
+  get "$url" "$TMP/notices/$file"
+  echo "$(sha256 "$TMP/notices/$file")  notices/$file" >>"$TMP/sums"
+done <<<"$(notices_downloads "$VERSION")"
 
 if [ "$USE_GH" = 1 ]; then
   failed=0

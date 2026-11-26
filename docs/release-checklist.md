@@ -42,3 +42,16 @@ a user that never ran metis.
 
 Note the VM image, the release version and any deviation in the release
 notes or an issue.
+
+## Third-party notices
+
+`LICENSES/THIRD_PARTY_NOTICES.md` lists the third-party code linked into
+`metis`, `bin/duckdb` and the extensions. If the DuckDB pin, an extension,
+a vcpkg dependency of an extension or a Go module changed since the last
+release, review the list in `scripts/lib/notices.sh` and the versions in
+`versions.env` (the comments there say where each comes from), then run
+`scripts/update-checksums.sh <version>`. It fails when an extension build
+or a linked library version no longer matches `versions.env`, but it
+cannot notice a newly added library. Check that the notices file is in the
+zip and flag any licence that is not permissive (mysql_scanner links
+MariaDB Connector/C under LGPL-2.1-or-later).
