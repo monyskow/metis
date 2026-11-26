@@ -124,6 +124,11 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			return workspaceExit(err)
 		}
 	}
+	// Read once: a changed secret needs a new metis serve.
+	secretEnv, hide, code := engineSecrets(ws.Root, stderr)
+	if code != exitOK {
+		return code
+	}
 	if *db == "" {
 		if p, ok := oldDatabase(ws.Root); ok {
 			fmt.Fprintf(stderr, "metis: found %s, not opened; use -db %s\n", p, p)
@@ -158,6 +163,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return exitFailed
 	}
+	eng.Env = secretEnv
 	warnToolFolder(ws.Root, eng.Home, stderr)
 
 	died := make(chan error, 1)
@@ -173,6 +179,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Database:    *db,
 		SQL:         sqlFiles,
 		Log:         engineLog,
+		Hide:        hide,
 		StopTimeout: engineStopTimeout,
 		OnExit: func(err error) {
 			select {
@@ -215,7 +222,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}()
 	}
 
-	code := supervise(ctx, srv, served, died, keys, errw)
+	code = supervise(ctx, srv, served, died, keys, errw)
 
 	// The engine goes first, or at the same time: a long query in flight then
 	// ends at once instead of holding the UI server's shutdown.

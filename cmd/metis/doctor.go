@@ -14,10 +14,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/secret"
 	"github.com/monyskow/metis/internal/ui"
 	"github.com/monyskow/metis/internal/workspace"
 )
@@ -65,6 +67,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		row("workspace", "NONE: "+err.Error())
 	} else {
 		ok = doctorWorkspace(ws, *env, row, sub) && ok
+		ok = doctorSecrets(ws.Root, sub) && ok
 		if *db == "" {
 			sub("database", databaseNote(ws.Root))
 		} else {
@@ -196,6 +199,37 @@ func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v str
 			names[i] = s.Path
 		}
 		sub(fmt.Sprintf("stage %d", st.Num), strings.Join(names, ", "))
+	}
+	return ok
+}
+
+// doctorSecrets reports the workspace's secrets file: how values are kept,
+// and per name whether it can be used, never a value. A value that cannot
+// be decrypted is a problem, as metis run and serve stop on it; one the
+// environment overrides is not.
+func doctorSecrets(root string, sub func(k, v string)) bool {
+	st, err := secret.Load(root)
+	switch {
+	case err != nil:
+		sub("secrets", "BROKEN: "+err.Error())
+		return false
+	case st.Len() == 0:
+		sub("secrets", "none")
+		return true
+	}
+	ok := true
+	how := secret.Describe()
+	if st.Foreign() {
+		how = "written on another system (scheme " + st.Scheme() + ")"
+	}
+	if fi, err := os.Stat(secret.Path(root)); err == nil && runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+		how += fmt.Sprintf("; READABLE BY OTHERS (mode %04o), run chmod 600 %s", fi.Mode().Perm(), secret.FileName)
+		ok = false
+	}
+	sub("secrets", secret.FileName+", "+how)
+	for _, s := range secretStatus(st) {
+		sub("  "+s.name, s.status)
+		ok = s.ok && ok
 	}
 	return ok
 }

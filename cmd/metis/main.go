@@ -29,7 +29,7 @@ var version = "dev"
 const (
 	exitOK        = 0
 	exitFailed    = 1   // a script failed, the command could not start (engine or UI missing, I/O error), or doctor found a problem
-	exitUsage     = 2   // bad arguments: unknown command or flag, workspace folder missing, missing sources.<env>.sql, unknown script
+	exitUsage     = 2   // bad arguments: unknown command or flag, workspace folder missing, missing sources.<env>.sql, unknown script, a secret that cannot be decrypted
 	exitCancelled = 130 // interrupted (CTRL+C, SIGTERM) before the work was done
 )
 
@@ -40,6 +40,7 @@ Usage:
   metis run [flags] [scripts]   run scripts stage by stage
   metis doctor [flags]          check the tool folder and the workspace
   metis init <dir>              create a workspace with examples (optional)
+  metis secret set|list|rm      store passwords for getenv() in sources.sql
   metis version                 print versions
 
 Run "metis <command> -h" for flags.
@@ -76,6 +77,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdRun(ctx, args[1:], stdout, stderr)
 	case "serve":
 		return cmdServe(ctx, args[1:], stdout, stderr)
+	case "secret":
+		return cmdSecret(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(ctx, args[1:], stdout, stderr)
 	case "version", "-version", "--version":
@@ -155,6 +158,12 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return runExit(nil, err)
 	}
+	// Secrets are workspace files: checked before the engine, too.
+	secretEnv, hide, code := engineSecrets(ws.Root, stderr)
+	if code != exitOK {
+		return code
+	}
+	opt.Hide = hide
 	// A missing or broken engine is an install problem, not a bad argument:
 	// no flag of metis run points at it.
 	endChildrenWithMetis(stderr)
@@ -163,6 +172,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return exitFailed
 	}
+	eng.Env = secretEnv
 	ver, err := eng.Version(ctx)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
