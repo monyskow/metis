@@ -3,6 +3,9 @@
 package secret
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -53,6 +56,31 @@ func TestKeychainToolFails(t *testing.T) {
 	_, probs := s.Decrypt(nil)
 	if len(probs) != 1 || !probs[0].Store || !strings.Contains(probs[0].Reason, "keychain:") {
 		t.Errorf("problems = %+v", probs)
+	}
+}
+
+// A security -i that exits 0 but stores nothing, and echoes its input,
+// gives an error with its output and without the key.
+func TestKeychainAddSilentFailure(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "security")
+	script := "#!/bin/sh\nif [ \"$1\" = -i ]; then cat; echo 'add-generic-password: returned -1'; exit 0; fi\n" +
+		"echo 'security: The specified item could not be found in the keychain.' >&2\nexit 44\n"
+	if err := os.WriteFile(tool, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := securityTool
+	securityTool = tool
+	t.Cleanup(func() { securityTool = old })
+	_, err := addKey()
+	if err == nil {
+		t.Fatal("addKey succeeded")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "storing the key failed") || !strings.Contains(msg, "returned -1") || !strings.Contains(msg, "<hidden>") {
+		t.Errorf("error = %q", msg)
+	}
+	if regexp.MustCompile(`[0-9a-f]{64}`).MatchString(msg) {
+		t.Errorf("error holds the key: %q", msg)
 	}
 }
 

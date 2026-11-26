@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/monyskow/metis/internal/redact"
 	"github.com/monyskow/metis/internal/secret"
 	"github.com/monyskow/metis/internal/workspace"
 	"golang.org/x/term"
@@ -137,8 +138,14 @@ func secretSet(ctx context.Context, root, name string, stdout, stderr io.Writer)
 		fmt.Fprintf(stderr, "metis: secret %s: %v, nothing stored\n", name, err)
 		return exitUsage
 	}
-	// Loaded again: typing the value may have taken a while, and another
-	// metis secret may have changed the file meanwhile.
+	// Loaded again under the lock: typing the value may have taken a
+	// while, and another metis secret may have changed the file meanwhile.
+	unlock, err := secret.Lock(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitFailed
+	}
+	defer unlock()
 	st, err := secret.Load(root)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
@@ -160,24 +167,42 @@ func secretSet(ctx context.Context, root, name string, stdout, stderr io.Writer)
 			secret.FileName, strings.Join(dropped, ", "))
 	}
 	fmt.Fprintf(stdout, "stored %s in %s, %s\n", name, secret.FileName, secret.Describe())
+	if redact.ShortValue(value) {
+		fmt.Fprintf(stderr, "metis: warning: %s (or a line of it) is shorter than %d characters and is not hidden in output\n",
+			name, redact.MinValue)
+	}
 	if secret.InEnv(os.Environ(), name) {
 		fmt.Fprintf(stderr, "metis: warning: %s is also set in the environment, which wins over %s\n", name, secret.FileName)
 	}
-	if gitTracks(root) {
+	switch gitState(root) {
+	case gitTracked:
+		fmt.Fprintf(stderr, "metis: warning: git tracks %s: run `git rm --cached %s`, add %s* to .gitignore and commit; values committed before stay in the history\n",
+			secret.FileName, secret.FileName, secret.FileName)
+	case gitNotIgnored:
 		fmt.Fprintf(stderr, "metis: warning: %s is in a git repository and not ignored; add %s* to .gitignore\n",
 			secret.FileName, secret.FileName)
 	}
 	return exitOK
 }
 
-// gitTracks reports whether git would pick up secrets.json in root: root
-// is inside a git work tree and no .gitignore rule covers the file. Without
-// git, or outside a repository, it is false.
-func gitTracks(root string) bool {
-	cmd := exec.Command("git", "-C", root, "check-ignore", "-q", secret.FileName)
-	err := cmd.Run()
+// What git would do with secrets.json.
+const (
+	gitNone       = iota // no git, outside a repository, or ignored
+	gitNotIgnored        // a new file git would pick up
+	gitTracked           // already in the index, so an ignore rule does not help
+)
+
+// gitState says what git would do with secrets.json in root.
+func gitState(root string) int {
+	if exec.Command("git", "-C", root, "ls-files", "--error-unmatch", "--", secret.FileName).Run() == nil {
+		return gitTracked
+	}
+	err := exec.Command("git", "-C", root, "check-ignore", "-q", "--", secret.FileName).Run()
 	var exit *exec.ExitError
-	return errors.As(err, &exit) && exit.ExitCode() == 1
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return gitNotIgnored
+	}
+	return gitNone
 }
 
 // readSecret reads the value of name: twice without echo on a terminal,
@@ -215,6 +240,12 @@ func readSecret(ctx context.Context, name string, stderr io.Writer) (string, err
 }
 
 func secretRm(root, name string, stdout, stderr io.Writer) int {
+	unlock, err := secret.Lock(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitFailed
+	}
+	defer unlock()
 	st, err := secret.Load(root)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)

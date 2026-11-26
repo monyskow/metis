@@ -224,15 +224,15 @@ func TestWriterLongLine(t *testing.T) {
 }
 
 func TestWriterValues(t *testing.T) {
-	h := hider(t, "sources.sql", "ATTACH 'admin';").WithValues("pw1", "Top$ecret", "two\r\nlines", "")
-	in := "pw1 outside the markers, also inside xpw1x\n" +
+	h := hider(t, "sources.sql", "ATTACH 'admin';").WithValues("pw12", "Top$ecret", "twoo\r\nlines", "")
+	in := "pw12 outside the markers, also inside xpw12x\n" +
 		"getenv: Top$ecret\r\n" +
 		"metis: hide begin sources.sql\n" +
 		"user admin, password Top$ecret, administrator\n" +
 		"LINE 2: PASSWORD 'Top$ecret'\n" +
 		"         ^\n" +
 		"metis: hide end\n" +
-		"first two then lines\n" +
+		"first twoo then lines\n" +
 		"no newline Top$ecr"
 	want := "<hidden> outside the markers, also inside x<hidden>x\n" +
 		"getenv: <hidden>\r\n" +
@@ -252,6 +252,22 @@ func TestWriterValues(t *testing.T) {
 	// Markers still work when a value is part of them.
 	if got := feed(New().WithValues("hide"), "metis: hide begin x\nhide\nmetis: hide end\n", 5); got != "<hidden>\n" {
 		t.Errorf("value in a marker: got %q", got)
+	}
+}
+
+// Short and blank lines of a value are not hidden: they would cut every
+// line apart.
+func TestWriterShortValues(t *testing.T) {
+	h := New().WithValues("x", "1\n \n\t\nlong-enough", "  ")
+	in := "LINE 12: x y 1\nlong-enough\n"
+	want := "LINE 12: x y 1\n<hidden>\n"
+	if got := feed(h, in, 2); got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+	for v, want := range map[string]bool{"x": true, "abc": true, "abcd": false, "long\n1": true, "long\n \n": false, "long\r\n": false} {
+		if got := ShortValue(v); got != want {
+			t.Errorf("ShortValue(%q) = %v, want %v", v, got, want)
+		}
 	}
 }
 

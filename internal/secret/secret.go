@@ -227,9 +227,10 @@ func (p Problem) Error() string {
 	return "secret " + p.Name + " cannot be decrypted: " + p.Reason
 }
 
-// foreignReason and wrongKeyReason are what a user is told about a value
-// that cannot be decrypted.
+// foreignReason, wrongKeyReason and damagedReason are what a user is told
+// about a value that cannot be decrypted.
 const (
+	damagedReason  = "the stored entry is damaged; run `metis secret set %s` again"
 	wrongKeyReason = "it was set by another user or on another machine; run `metis secret set %s`"
 	foreignReason  = "the file was written on another system (scheme %s); run `metis secret set %s`"
 )
@@ -269,14 +270,23 @@ func (s *Store) Decrypt(skip func(name string) bool) (map[string]string, []Probl
 	}
 	for _, n := range names {
 		v, err := c.open(n, s.entries[n])
-		if err != nil || ValidValue(string(v)) != nil {
+		switch {
+		case err != nil && !errors.Is(err, errDamaged):
+			// Encrypted for another key: or damaged, which the cipher
+			// cannot tell apart.
 			probs = append(probs, Problem{Name: n, Reason: fmt.Sprintf(wrongKeyReason, n)})
-			continue
+		case err != nil || ValidValue(string(v)) != nil:
+			probs = append(probs, Problem{Name: n, Reason: fmt.Sprintf(damagedReason, n)})
+		default:
+			vals[n] = string(v)
 		}
-		vals[n] = string(v)
 	}
 	return vals, probs
 }
+
+// errDamaged is what a cipher returns for an entry that cannot be a value
+// it sealed (too short, for example).
+var errDamaged = errors.New("damaged entry")
 
 var nameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 
@@ -309,27 +319,31 @@ func ValidValue(v string) error {
 	return nil
 }
 
-// InEnv reports whether env (KEY=value entries) sets name. Names are
-// compared without case on Windows, as Windows does.
+// InEnv reports whether env (KEY=value entries) sets name to a value that
+// is not empty. An empty variable (`export ERP_PASS=`) counts as unset, so
+// the stored value is used: an empty password is never what is meant.
+// Names are compared without case on Windows, as Windows does.
 func InEnv(env []string, name string) bool {
-	_, ok := lookup(env, name)
-	return ok
+	return lookup(env, name) != ""
 }
 
-// lookup returns the value of name in env.
-func lookup(env []string, name string) (string, bool) {
+// lookup returns the value of name in env, the last one when it is there
+// more than once (as exec uses it).
+func lookup(env []string, name string) string {
+	val := ""
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
 		if k == name || runtime.GOOS == "windows" && strings.EqualFold(k, name) {
-			return v, true
+			val = v
 		}
 	}
-	return "", false
+	return val
 }
 
 // Environ returns the NAME=value entries to add to base for vals: only the
-// names base does not set already, as a variable in the environment wins
-// over the stored value. They come sorted by name.
+// names base does not set already (see InEnv), as a variable in the
+// environment wins over the stored value. An entry for a name base sets
+// empty comes after it and wins in exec. They come sorted by name.
 func Environ(base []string, vals map[string]string) []string {
 	var out []string
 	for n, v := range vals {

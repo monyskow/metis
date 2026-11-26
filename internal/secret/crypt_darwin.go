@@ -68,8 +68,8 @@ func (c gcmCipher) seal(name string, value []byte) ([]byte, error) {
 
 func (c gcmCipher) open(name string, blob []byte) ([]byte, error) {
 	n := c.aead.NonceSize()
-	if len(blob) < n {
-		return nil, errors.New("too short")
+	if len(blob) < n+c.aead.Overhead() {
+		return nil, errDamaged
 	}
 	return c.aead.Open(nil, blob[:n], blob[n:], aad(name))
 }
@@ -98,18 +98,34 @@ func addKey() ([]byte, error) {
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
+	hexKey := hex.EncodeToString(key)
 	cmd := exec.Command(securityTool, "-i")
 	cmd.Stdin = strings.NewReader(fmt.Sprintf("add-generic-password -s %s -a %s -w %s\n",
-		keychainService, keychainAccount, hex.EncodeToString(key)))
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Run(); err != nil {
+		keychainService, keychainAccount, hexKey))
+	var buf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	err := cmd.Run()
+	// security does not echo the command, but its output goes into errors:
+	// make sure the key cannot be part of it.
+	out := strings.ReplaceAll(buf.String(), hexKey, "<hidden>")
+	if err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != secDuplicate {
-			return nil, keychainError(err, out.String())
+			return nil, keychainError(err, out)
 		}
 	}
-	return readKey()
+	// security -i passes on the exit code of a failed command (checked on
+	// macOS 26), but a key that is still not there must not end up as a
+	// bare "no key".
+	got, err := readKey()
+	if errors.Is(err, errNoKey) {
+		msg := strings.TrimSpace(out)
+		if msg == "" {
+			msg = "no error shown"
+		}
+		return nil, fmt.Errorf("keychain: storing the key failed: %s", msg)
+	}
+	return got, err
 }
 
 // keychainError explains a failed security command.

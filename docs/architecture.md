@@ -1070,11 +1070,15 @@ for osx_amd64 and windows_arm64 (checked 2026-11-23).
   - File: `{"version": 1, "scheme": "...", "entries": {"NAME": "<base64>"}}`,
     mode 0600, written atomically (a temporary `secrets.json.*.tmp`
     renamed over it). `metis init` git-ignores `secrets.json*`, which
-    covers a temporary file a killed metis leaves; `secret set` warns
-    when `git check-ignore` says the file would be picked up. `secret set`
-    loads the file again after the value is typed, so a set or rm in
-    between is kept. CTRL+C at the prompt turns echo back on and exits
-    130.
+    covers a temporary file a killed metis leaves and the lock file;
+    `secret set` warns when `git check-ignore` says the file would be
+    picked up, and when `git ls-files --error-unmatch` says it is already
+    tracked (then `git rm --cached secrets.json`; old values stay in the
+    history). `secret set` and `rm` load, change and save under an OS
+    lock on `secrets.json.lock` (flock, `LockFileEx` on Windows; the OS
+    drops it when metis ends, so it is never stale), taken after the
+    value is typed: two at the same time do not lose a value. CTRL+C at
+    the prompt turns echo back on and exits 130.
   - Schemes, picked by build tags, all without cgo:
     `dpapi` on Windows (`CryptProtectData`, current user scope,
     `CRYPTPROTECT_UI_FORBIDDEN`, entropy `"metis secret v1\0" + NAME`);
@@ -1095,18 +1099,28 @@ for osx_amd64 and windows_arm64 (checked 2026-11-23).
     at most 32767 bytes (the Windows limit for a variable).
   - A variable of the same name in metis's environment wins (compared
     without case on Windows); its stored value is then not decrypted at
-    all, and `doctor` and `secret list` say `environment`.
+    all, and `doctor` and `secret list` say `environment`. An empty
+    variable counts as unset: the stored value is added after it and wins.
   - A value that cannot be decrypted (another user or machine, another
     scheme, a damaged entry, no key in the Keychain) stops `run` and
     `serve` with exit 2, before the engine is looked for. The message
     names the secret, never the value, and says to run
-    `metis secret set NAME` on this machine. A failing system store is
+    `metis secret set NAME` on this machine. An entry that opens to
+    something that is no valid value, or is too short to be sealed, is
+    reported as damaged; the ciphers cannot tell a damaged entry from one
+    sealed with another key, so that case says "another user or machine".
+    If `security -i` stores no key, the error carries its output, with
+    the key replaced by `<hidden>`. A failing system store is
     exit 1 instead, as setting the value again would not help: a locked
     Keychain (over SSH) says to run `security unlock-keychain`.
   - Values are hidden as `<hidden>` in all engine output, in and outside
     the redact markers (`redact.Hider.WithValues`): the run log and
     stdout, the serve terminal and the start errors. Unlike file
-    literals, they are hidden inside words and however short. serve's
+    literals, they are hidden inside words. Each line of a value is a
+    pattern of its own; blank lines and lines shorter than
+    `redact.MinValue` (4 bytes) are not hidden, as they would cut all
+    output apart (`LINE 12:` with a value `1`), and `secret set` warns
+    about such a value. serve's
     step marker lines pass unchanged (`redact.Hider.Keep`) and are looked
     for before the output is hidden, so a value such as `done` cannot cut
     one apart. The values of the environment for

@@ -200,7 +200,9 @@ printf '%s\n' "$PASS" | metis secret set ERP_PASS   # not a terminal: reads stdi
 
 - The values live in `secrets.json` in the workspace. `metis init` adds
   `secrets.json*` to `.gitignore`; in a git repository that does not
-  ignore it, `secret set` warns. How they are kept depends on the system:
+  ignore it, `secret set` warns. If git already tracks it, run
+  `git rm --cached secrets.json` and commit; values committed before stay
+  in the history. How they are kept depends on the system:
 
   | System | Stored as |
   |---|---|
@@ -213,10 +215,14 @@ printf '%s\n' "$PASS" | metis secret set ERP_PASS   # not a terminal: reads stdi
   `secret set`, start `metis serve` again.
 - A variable of the same name in the environment wins over the stored
   value. `secret set` warns about it, and `secret list` and `metis doctor`
-  show `environment` for that name.
+  show `environment` for that name. An empty variable (`ERP_PASS=`) counts
+  as unset: the stored value is used.
 - The values are replaced by `<hidden>` in everything the engine prints:
-  the terminal, the run log and error messages. Query results in the
-  browser UI are not touched.
+  the terminal, the run log and error messages, also inside words. Query
+  results in the browser UI are not touched. A value shorter than 4
+  characters (or such a line of a multi-line value) is not hidden, as it
+  would cut all output apart; `secret set` warns about it. Blank lines of
+  a value are not hidden either.
 - A value that cannot be decrypted stops `run` and `serve` with exit code
   2 and `secret NAME cannot be decrypted: ...`. That happens when another
   user runs metis on the workspace, or when the workspace was copied to

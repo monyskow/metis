@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidName(t *testing.T) {
@@ -284,8 +285,65 @@ func TestEnviron(t *testing.T) {
 	if got := InEnv(lower, "PG_PASS"); got != (runtime.GOOS == "windows") {
 		t.Errorf("InEnv(pg_pass) = %v on %s", got, runtime.GOOS)
 	}
-	// An empty variable is still set: it wins.
-	if got := Environ([]string{"PG_PASS="}, map[string]string{"PG_PASS": "pg"}); len(got) != 0 {
+	// An empty variable counts as unset: the stored value is added (after
+	// it, so it wins in exec). The last of two entries counts.
+	if got := Environ([]string{"PG_PASS="}, map[string]string{"PG_PASS": "pg"}); !slices.Equal(got, []string{"PG_PASS=pg"}) {
 		t.Errorf("Environ with an empty variable = %v", got)
 	}
+	if InEnv([]string{"PG_PASS="}, "PG_PASS") || !InEnv([]string{"PG_PASS=", "PG_PASS=x"}, "PG_PASS") || InEnv([]string{"PG_PASS=x", "PG_PASS="}, "PG_PASS") {
+		t.Error("InEnv with empty or repeated variables wrong")
+	}
+}
+
+// An entry that opens to something that is no value (empty, a NUL) is
+// damaged, not set elsewhere.
+func TestDamagedEntry(t *testing.T) {
+	keychainTest(t)
+	s, _ := Load(t.TempDir())
+	c, err := newCipher(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := c.seal("NUL_PASS", []byte("a\x00b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.entries["NUL_PASS"] = blob
+	if Scheme == SchemePlain {
+		s.entries["EMPTY_PASS"] = nil
+	} else {
+		s.entries["EMPTY_PASS"] = []byte{1, 2} // too short to be sealed
+	}
+	_, probs := s.Decrypt(nil)
+	if len(probs) != 2 {
+		t.Fatalf("problems = %v", probs)
+	}
+	for _, p := range probs {
+		if !strings.Contains(p.Error(), "damaged") || !strings.Contains(p.Error(), "metis secret set "+p.Name) {
+			t.Errorf("problem %q does not say damaged", p.Error())
+		}
+	}
+}
+
+// Lock keeps a second taker waiting until the first lets go.
+func TestLock(t *testing.T) {
+	root := t.TempDir()
+	unlock, err := Lock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := lockWait
+	lockWait = 100 * time.Millisecond
+	t.Cleanup(func() { lockWait = old })
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		if _, err := Lock(root); err == nil {
+			t.Error("second Lock got the lock")
+		}
+	}
+	unlock()
+	unlock2, err := Lock(root)
+	if err != nil {
+		t.Fatalf("Lock after unlock: %v", err)
+	}
+	unlock2()
 }

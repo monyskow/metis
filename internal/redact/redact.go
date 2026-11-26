@@ -109,20 +109,49 @@ type pattern struct {
 	word bool
 }
 
+// MinValue is the shortest line of a WithValues value that is hidden, in
+// bytes. Hidden inside words and on every line, a shorter one ("x", "1")
+// would cut all output apart.
+const MinValue = 4
+
+// valueLines returns the lines of v that WithValues hides, and whether v
+// has a line that is not blank but shorter than MinValue, which is shown.
+// A line of spaces and tabs only is never hidden.
+func valueLines(v string) (lines []string, short bool) {
+	for l := range strings.SplitSeq(v, "\n") {
+		l = strings.TrimSuffix(l, "\r")
+		switch {
+		case strings.TrimSpace(l) == "":
+		case len(l) < MinValue:
+			short = true
+		default:
+			lines = append(lines, l)
+		}
+	}
+	return lines, short
+}
+
+// ShortValue reports whether some of v would show in output: a line that
+// is not blank but shorter than MinValue bytes.
+func ShortValue(v string) bool {
+	_, short := valueLines(v)
+	return short
+}
+
 // WithValues adds values hidden everywhere in the output, also outside the
-// markers and inside words, however short: the values of secrets, which
-// the engine gets in its environment and a script may print. Each line of
-// a value is hidden on its own. It returns h.
+// markers and inside words: the values of secrets, which the engine gets
+// in its environment and a script may print. Each line of a value is
+// hidden on its own, when it is MinValue bytes or longer and not blank.
+// It returns h.
 func (h *Hider) WithValues(values ...string) *Hider {
 	seen := map[string]bool{}
 	for _, p := range h.values {
 		seen[p.s] = true
 	}
 	for _, v := range values {
-		for l := range strings.SplitSeq(v, "\n") {
-			if l = strings.TrimSuffix(l, "\r"); l != "" {
-				seen[l] = true
-			}
+		lines, _ := valueLines(v)
+		for _, l := range lines {
+			seen[l] = true
 		}
 	}
 	h.values = h.values[:0]

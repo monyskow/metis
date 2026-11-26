@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -202,7 +204,7 @@ func TestSecretSetGitWarning(t *testing.T) {
 	if err := exec.Command("git", "init", "-q", dir).Run(); err != nil {
 		t.Skipf("git init: %v", err)
 	}
-	withInput(t, "x")
+	withInput(t, "xxxx")
 	_, _, errs := metis(t, "secret", "set", "ERP_PASS", "-w", dir)
 	if !strings.Contains(errs, "secrets.json is in a git repository and not ignored") {
 		t.Errorf("no warning: %q", errs)
@@ -210,10 +212,49 @@ func TestSecretSetGitWarning(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("secrets.json*\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	withInput(t, "x")
+	withInput(t, "xxxx")
 	if _, _, errs := metis(t, "secret", "set", "ERP_PASS", "-w", dir); strings.Contains(errs, "git") {
 		t.Errorf("warning with the file ignored: %q", errs)
 	}
+	// Ignored but already tracked: an ignore rule does not help.
+	if err := exec.Command("git", "-C", dir, "add", "-f", "secrets.json").Run(); err != nil {
+		t.Fatal(err)
+	}
+	withInput(t, "xxxx")
+	_, _, errs = metis(t, "secret", "set", "ERP_PASS", "-w", dir)
+	if !strings.Contains(errs, "git tracks secrets.json: run `git rm --cached secrets.json`") || !strings.Contains(errs, "history") {
+		t.Errorf("tracked file: %q", errs)
+	}
+}
+
+// A value too short to be hidden in output is stored with a warning.
+func TestSecretSetShortValue(t *testing.T) {
+	testKeychain(t)
+	dir := t.TempDir()
+	for v, warn := range map[string]bool{"abc": true, "abcd": false, "long-enough\nab": true} {
+		withInput(t, v)
+		code, _, errs := metis(t, "secret", "set", "ERP_PASS", "-w", dir)
+		if code != exitOK || strings.Contains(errs, "is not hidden in output") != warn {
+			t.Errorf("%q: code %d, stderr %q", v, code, errs)
+		}
+	}
+}
+
+// An empty variable in the environment does not win over the stored value.
+func TestSecretEmptyEnv(t *testing.T) {
+	testKeychain(t)
+	dir := t.TempDir()
+	withInput(t, "stored-value")
+	if code, _, errs := metis(t, "secret", "set", "ERP_PASS", "-w", dir); code != exitOK {
+		t.Fatalf("set: %d %s", code, errs)
+	}
+	t.Setenv("ERP_PASS", "")
+	env, hide, code := engineSecrets(dir, io.Discard)
+	if code != exitOK || !slices.Equal(env, []string{"ERP_PASS=stored-value"}) || !slices.Equal(hide, []string{"stored-value"}) {
+		t.Errorf("env %d entries, hide %d, code %d", len(env), len(hide), code)
+	}
+	_, out, _ := metis(t, "secret", "list", "-w", dir)
+	wantLine(t, out, "ERP_PASS                 ok\n")
 }
 
 // foreignSecrets writes a secrets file of another system into dir.
