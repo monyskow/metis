@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -87,7 +88,8 @@ func TestServeArgs(t *testing.T) {
 		{name: "only env files", args: []string{"-w", envOnly}, wantCode: exitUsage, wantStderr: "only sources.prod.sql: pick one with -env"},
 		{name: "db folder missing", args: []string{"-w", ws, "-db", filepath.Join(missing, "x.duckdb")}, wantCode: exitUsage, wantStderr: "folder " + missing + " does not exist"},
 		{name: "db is a folder", args: []string{"-w", ws, "-db", ws}, wantCode: exitUsage, wantStderr: "is a folder, want a database file"},
-		{name: "db parent is a file", args: []string{"-w", ws, "-db", filepath.Join(file, "x.duckdb")}, wantCode: exitUsage, wantStderr: "is not a folder"},
+		{name: "db parent is a file", args: []string{"-w", ws, "-db", filepath.Join(file, "x.duckdb")}, wantCode: exitUsage, wantStderr: file + " is not a folder"},
+		{name: "db below a file", args: []string{"-w", ws, "-db", filepath.Join(file, "sub", "x.duckdb")}, wantCode: exitUsage, wantStderr: ": " + file + " is not a folder"},
 		{name: "db with a line break", args: []string{"-w", ws, "-db", "a\nb.duckdb"}, wantCode: exitUsage, wantStderr: "must not contain a line break"},
 		{name: "sql with a quote", args: []string{"-w", ws, "-sql", "it's.sql"}, wantCode: exitUsage, wantStderr: "must not contain a quote"},
 		{name: "sql missing", args: []string{"-w", ws, "-sql", sqlFile, "-sql", missing}, wantCode: exitUsage, wantStderr: "-sql " + missing + " not found"},
@@ -115,7 +117,11 @@ func TestServeAcceptedArgs(t *testing.T) {
 	withUI(t, fakeUI)
 	t.Setenv(engine.HomeEnv, t.TempDir())
 	empty := t.TempDir()
-	withDB := t.TempDir()
+	parent := t.TempDir()
+	withDB := filepath.Join(parent, "my ws")
+	if err := os.Mkdir(withDB, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(withDB, server.Database), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -124,12 +130,13 @@ func TestServeAcceptedArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	newDB := filepath.Join(t.TempDir(), "new.duckdb")
-	const hint = "found metis.duckdb, not opened; use -db metis.duckdb"
+	hint := func(p string) string { return "found " + p + ", not opened; use -db " + p + "\n" }
+	inWS := shellQuote(filepath.Join("my ws", server.Database), runtime.GOOS)
 	tests := []struct {
 		name     string
 		dir      string // current folder
 		args     []string
-		wantHint bool
+		wantHint string // "" = no hint
 	}{
 		{name: "no args", dir: empty},
 		{name: "flag first", dir: empty, args: []string{"-no-open", "-port", "0"}},
@@ -137,8 +144,11 @@ func TestServeAcceptedArgs(t *testing.T) {
 		{name: "initialized workspace", dir: empty, args: []string{"serve", "-w", newWorkspace(t)}},
 		{name: "new -db file and -sql", dir: empty, args: []string{"-db", newDB, "-sql", sqlFile, "-sql", sqlFile}},
 		{name: "relative -db", dir: withDB, args: []string{"-db", server.Database}},
-		{name: "metis.duckdb without -db", dir: withDB, wantHint: true},
-		{name: "metis.duckdb in -w", dir: empty, args: []string{"-w", withDB}, wantHint: true},
+		{name: "metis.duckdb without -db", dir: withDB, wantHint: hint(server.Database)},
+		// -db is relative to the current folder, so the hint must be too.
+		{name: "metis.duckdb in -w below", dir: parent, args: []string{"-w", "my ws"}, wantHint: hint(inWS)},
+		{name: "metis.duckdb in -w elsewhere", dir: empty, args: []string{"-w", withDB},
+			wantHint: hint(shellQuote(filepath.Join(withDB, server.Database), runtime.GOOS))},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -148,8 +158,9 @@ func TestServeAcceptedArgs(t *testing.T) {
 			if code != exitFailed || !strings.Contains(stderr.String(), "duckdb not found") {
 				t.Errorf("code = %d, want %d and no engine (stderr: %s)", code, exitFailed, &stderr)
 			}
-			if got := strings.Contains(stderr.String(), hint); got != tt.wantHint {
-				t.Errorf("hint shown = %v, want %v (stderr: %s)", got, tt.wantHint, &stderr)
+			got := strings.Contains(stderr.String(), "metis: found ")
+			if got != (tt.wantHint != "") || !strings.Contains(stderr.String(), tt.wantHint) {
+				t.Errorf("stderr = %q, want hint %q", &stderr, tt.wantHint)
 			}
 		})
 	}
@@ -158,6 +169,24 @@ func TestServeAcceptedArgs(t *testing.T) {
 	}
 	if names, _ := os.ReadDir(empty); len(names) > 0 {
 		t.Errorf("serve wrote into the current folder: %v", names)
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	tests := []struct{ in, goos, want string }{
+		{"metis.duckdb", "linux", "metis.duckdb"},
+		{"ws/metis.duckdb", "darwin", "ws/metis.duckdb"},
+		{`D:\data\metis.duckdb`, "windows", `D:\data\metis.duckdb`},
+		{"my ws/metis.duckdb", "linux", "'my ws/metis.duckdb'"},
+		{"it's/metis.duckdb", "linux", `'it'\''s/metis.duckdb'`},
+		{"$HOME/metis.duckdb", "darwin", "'$HOME/metis.duckdb'"},
+		{`C:\Users\Jan Kowalski\metis.duckdb`, "windows", `"C:\Users\Jan Kowalski\metis.duckdb"`},
+		{`C:\Users\Łukasz\metis.duckdb`, "windows", `"C:\Users\Łukasz\metis.duckdb"`},
+	}
+	for _, tt := range tests {
+		if got := shellQuote(tt.in, tt.goos); got != tt.want {
+			t.Errorf("shellQuote(%q, %s) = %s, want %s", tt.in, tt.goos, got, tt.want)
+		}
 	}
 }
 

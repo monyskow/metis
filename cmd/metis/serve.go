@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -116,8 +117,8 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}
 	if *db == "" {
-		if fi, err := os.Stat(filepath.Join(ws.Root, server.Database)); err == nil && !fi.IsDir() {
-			fmt.Fprintf(stderr, "metis: found %s, not opened; use -db %s\n", server.Database, server.Database)
+		if p, ok := oldDatabase(ws.Root); ok {
+			fmt.Fprintf(stderr, "metis: found %s, not opened; use -db %s\n", p, p)
 		}
 	}
 	// A new UI key on every start: a tab opened before needs a reload.
@@ -249,6 +250,39 @@ func banner(root, sources, db string, sql []string, tmp, url string) string {
 	return b.String()
 }
 
+// oldDatabase returns the metis.duckdb in the workspace, which serve opened
+// by default before -db, as a -db argument that works from the current
+// folder: relative to it when the workspace is at or below it, else
+// absolute, quoted for the shell when needed.
+func oldDatabase(root string) (string, bool) {
+	p := filepath.Join(root, server.Database)
+	if fi, err := os.Stat(p); err != nil || fi.IsDir() {
+		return "", false
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if rel, err := filepath.Rel(wd, p); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			p = rel
+		}
+	}
+	return shellQuote(p, runtime.GOOS), true
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./\\:@+=,-]+$`)
+
+// shellQuote quotes p for the shell of goos when it has characters the
+// shell would split or expand: double quotes for cmd and PowerShell (a
+// Windows path cannot contain one), single quotes elsewhere.
+func shellQuote(p, goos string) string {
+	switch {
+	case shellSafe.MatchString(p):
+		return p
+	case goos == "windows":
+		return `"` + p + `"`
+	default:
+		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	}
+}
+
 // checkDatabaseFlag checks -db before anything starts: DuckDB creates a
 // missing file, but not its folder.
 func checkDatabaseFlag(db string) error {
@@ -263,21 +297,44 @@ func checkDatabaseFlag(db string) error {
 	dir := filepath.Dir(db)
 	fi, err := os.Stat(dir)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("-db %s: folder %s does not exist", db, dir)
-	case err != nil && !errors.Is(err, syscall.ENOTDIR):
-		return err // permission or I/O error: keep the real cause
-	case err != nil || !fi.IsDir():
+	case err == nil && !fi.IsDir():
 		return fmt.Errorf("-db %s: %s is not a folder", db, dir)
+	case err != nil && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)):
+		// Windows reports a file in the path as a missing path: name the
+		// file when there is one.
+		if f := fileInPath(dir); f != "" {
+			return fmt.Errorf("-db %s: %s is not a folder", db, f)
+		}
+		return fmt.Errorf("-db %s: folder %s does not exist", db, dir)
+	case err != nil:
+		return fmt.Errorf("-db %s: %w", db, err) // permission or I/O error: keep the real cause
 	}
 	fi, err = os.Stat(db)
 	switch {
 	case err == nil && fi.IsDir():
 		return fmt.Errorf("-db %s is a folder, want a database file", db)
 	case err != nil && !errors.Is(err, fs.ErrNotExist):
-		return err
+		return fmt.Errorf("-db %s: %w", db, err)
 	}
 	return nil
+}
+
+// fileInPath returns the nearest of dir and its parents that exists as a
+// file, or "".
+func fileInPath(dir string) string {
+	for p := dir; ; {
+		if fi, err := os.Stat(p); err == nil {
+			if fi.IsDir() {
+				return ""
+			}
+			return p
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return ""
+		}
+		p = parent
+	}
 }
 
 // checkSQLFlag checks that a -sql file exists and that the engine's stdin
@@ -448,8 +505,13 @@ func terminalStdin() io.Reader {
 		return nil
 	}
 	handleTTYInput()
+	stdinTaken.Store(true)
 	return os.Stdin
 }
+
+// stdinTaken is set once the restart key reads stdin; a pause before exit
+// must not compete with it for the next line.
+var stdinTaken atomic.Bool
 
 // browserCommand returns the command that opens url in the default browser.
 func browserCommand(goos, url string) []string {

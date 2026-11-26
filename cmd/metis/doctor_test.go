@@ -61,8 +61,15 @@ func TestDoctorWorkspaceWithoutSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	stdout.Reset()
-	run(context.Background(), []string{"doctor", "-w", dir}, &stdout, &stderr)
-	wantLine(t, stdout.String(), "in memory; found metis.duckdb, check it with -db metis.duckdb")
+	t.Chdir(dir)
+	run(context.Background(), []string{"doctor"}, &stdout, &stderr)
+	wantLine(t, stdout.String(), "in memory; found metis.duckdb, check it with -db metis.duckdb\n")
+	// From the parent folder with -w, the -db hint is relative to it.
+	t.Chdir(filepath.Dir(dir))
+	stdout.Reset()
+	run(context.Background(), []string{"doctor", "-w", filepath.Base(dir)}, &stdout, &stderr)
+	in := filepath.Join(filepath.Base(dir), "metis.duckdb")
+	wantLine(t, stdout.String(), "in memory; found "+in+", check it with -db "+in+"\n")
 
 	if err := os.WriteFile(filepath.Join(dir, "sources.prod.sql"), nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -73,6 +80,28 @@ func TestDoctorWorkspaceWithoutSources(t *testing.T) {
 	stdout.Reset()
 	run(context.Background(), []string{"doctor", "-w", dir}, &stdout, &stderr)
 	wantLine(t, stdout.String(), "sources            MISSING: no sources.sql in "+dir+", only sources.prod.sql: pick one with -env")
+}
+
+// doctor -db without a working engine still makes the checks that need no
+// engine, and says when it could not open the file.
+func TestDoctorDatabaseWithoutEngine(t *testing.T) {
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	dir := t.TempDir()
+	file := filepath.Join(dir, "data.duckdb")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ db, want string }{
+		{file, file + " not checked: duckdb does not run"},
+		{filepath.Join(dir, "new.duckdb"), "new.duckdb none yet"},
+		{filepath.Join(dir, "nope", "x.duckdb"), "CANNOT OPEN: -db " + filepath.Join(dir, "nope", "x.duckdb") + ": folder "},
+		{dir, "CANNOT OPEN: -db " + dir + " is a folder"},
+	} {
+		var stdout, stderr strings.Builder
+		run(context.Background(), []string{"doctor", "-w", dir, "-db", c.db}, &stdout, &stderr)
+		wantLine(t, stdout.String(), "  database           ")
+		wantLine(t, stdout.String(), c.want)
+	}
 }
 
 func TestDoctorDatabaseNoFolder(t *testing.T) {

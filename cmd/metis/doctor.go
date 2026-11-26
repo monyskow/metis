@@ -18,7 +18,6 @@ import (
 	"strings"
 
 	"github.com/monyskow/metis/internal/engine"
-	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/ui"
 	"github.com/monyskow/metis/internal/workspace"
 )
@@ -66,11 +65,14 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		row("workspace", "NONE: "+err.Error())
 	} else {
 		ok = doctorWorkspace(ws, *env, row, sub) && ok
-		switch {
-		case *db != "" && runs:
-			ok = doctorDatabase(ctx, eng, *db, sub) && ok
-		case *db == "":
+		if *db == "" {
 			sub("database", databaseNote(ws.Root))
+		} else {
+			var dbEng *engine.Engine
+			if runs {
+				dbEng = eng
+			}
+			ok = doctorDatabase(ctx, dbEng, *db, sub) && ok
 		}
 	}
 
@@ -206,8 +208,8 @@ const upgradeHint = "https://github.com/monyskow/metis/blob/main/docs/upgrading.
 // memory. A metis.duckdb in the workspace, which serve opened before -db,
 // gets a hint.
 func databaseNote(root string) string {
-	if fi, err := os.Stat(filepath.Join(root, server.Database)); err == nil && !fi.IsDir() {
-		return "in memory; found " + server.Database + ", check it with -db " + server.Database
+	if p, ok := oldDatabase(root); ok {
+		return "in memory; found " + p + ", check it with -db " + p
 	}
 	return "in memory (metis serve -db <file> opens a file)"
 }
@@ -216,7 +218,8 @@ func databaseNote(root string) string {
 // serve. A file written by a newer DuckDB fails here instead of at serve.
 // The file is attached read-only from an in-memory database after the
 // offline settings, so doctor never creates or changes it, and a missing
-// file is fine when its folder exists: serve creates it.
+// file is fine when its folder exists: serve creates it. eng is nil when
+// the engine does not run: then only the checks without it are made.
 func doctorDatabase(ctx context.Context, eng *engine.Engine, db string, sub func(k, v string)) bool {
 	if err := checkDatabaseFlag(db); err != nil {
 		sub("database", db+" CANNOT OPEN: "+err.Error())
@@ -233,6 +236,11 @@ func doctorDatabase(ctx context.Context, eng *engine.Engine, db string, sub func
 	case fi.IsDir():
 		sub("database", db+" CANNOT OPEN: it is a folder")
 		return false
+	}
+	if eng == nil {
+		// The engine row already counts as the problem.
+		sub("database", db+" not checked: duckdb does not run")
+		return true
 	}
 	abs, err := filepath.Abs(db)
 	if err != nil {

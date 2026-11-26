@@ -98,6 +98,27 @@ func TestWorkspacePermissionExit(t *testing.T) {
 	}
 }
 
+// A -db whose folder cannot be looked at is a failure (1) that names the
+// flag and keeps the real cause.
+func TestServeDatabasePermissionExit(t *testing.T) {
+	skipUnlessUnixUser(t)
+	withUI(t, fakeUI)
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	locked := filepath.Join(t.TempDir(), "locked")
+	if err := os.MkdirAll(filepath.Join(locked, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	db := filepath.Join(locked, "sub", "x.duckdb")
+	code, stderr := runCode(t, "serve", "-w", newWorkspace(t), "-db", db)
+	if code != exitFailed || !strings.Contains(stderr, "-db "+db+": ") || !strings.Contains(stderr, "permission denied") {
+		t.Errorf("code = %d, stderr = %q; want %d naming -db with the permission error", code, stderr, exitFailed)
+	}
+}
+
 // Only a taken -port is a bad argument; every other listen error is a
 // failure.
 func TestServeListenErrors(t *testing.T) {
