@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/monyskow/metis/internal/lineout"
+	"github.com/monyskow/metis/internal/redact"
 	"github.com/monyskow/metis/internal/workspace"
 )
 
@@ -319,10 +320,16 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	r.sink.logf("start %s", s.Path)
 
 	out := lineout.NewPrefixer(r.sink.Sink, "["+s.Name+"] ")
+	// sources.sql is read for its literals right before each engine starts,
+	// as each engine reads it again and it may have changed during the run.
+	// One writer for both streams: exec then gives the engine one pipe for
+	// stdout and stderr, so errors stay in order with the markers.
+	hide := redact.New(redact.File{Label: r.sources, Path: filepath.Join(r.ws.Root, r.sources)}).Writer(out)
 	cmd := r.eng.Command(ctx, r.ws.Root)
 	cmd.Stdin = strings.NewReader(r.input(s))
-	cmd.Stdout, cmd.Stderr = out, out
+	cmd.Stdout, cmd.Stderr = hide, hide
 	err := cmd.Run()
+	hide.Flush()
 	out.Flush()
 
 	res.End = time.Now()
@@ -345,11 +352,12 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 }
 
 // input is what the DuckDB process reads on stdin. sources.sql is read
-// before .echo is turned on, so connection strings never reach the log.
+// before .echo is turned on, so connection strings never reach the log, and
+// between redact markers, so DuckDB errors that quote it are hidden too.
 func (r *run) input(s workspace.Script) string {
 	tmp := filepath.Join(r.ws.Root, workspace.TempDir)
 	return r.eng.Preamble(tmp) +
-		".read '" + r.sources + "'\n" +
+		redact.Wrap(r.sources, ".read '"+r.sources+"'\n") +
 		".timer on\n" +
 		".echo on\n" +
 		".read '" + s.Path + "'\n"

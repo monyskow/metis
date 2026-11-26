@@ -102,7 +102,14 @@ with stdin:
 
 ```
 SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, see below
+.print metis: hide begin sources.sql      -- each marker on stdout, then on stderr:
+.output stderr                            -- (.output stderr / .print / .output)
+.print metis: hide begin sources.sql
+.output
 .read 'sources.sql'
+.output
+.print metis: hide end                    -- the same, on both streams
+...
 .timer on
 .echo on
 .read 'scripts/10_extract_erp.sql'
@@ -114,6 +121,24 @@ SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, se
 - `sources.sql` is read before `.echo on`, so connection strings and
   passwords never reach the log. The script itself is echoed, so the DuckDB
   output is the reload log: each statement, its timing, and the first error.
+- DuckDB still quotes a failing line of `sources.sql` in its error. The
+  `metis: hide` markers around its `.read` (package `internal/redact`) make
+  metis hide that while the file runs: `LINE n: ...` and the caret line
+  under it become `LINE n: <sources.sql text hidden>`, and the file's
+  quoted strings (`'...'`, `E'...'` raw and unescaped, `$tag$...$tag$`,
+  `"..."`; 4 bytes or longer; comments skipped) become `<hidden>`, a
+  one-word string only as a whole word. Each engine start reads the file
+  again for them. The markers never
+  reach the log. Each marker is printed on stdout and on stderr, so each
+  stream knows where the file starts and ends on its own (`metis serve`
+  reads them through separate pipes; `metis run` gives the engine one pipe
+  for both). With `-bail` a failing file ends the engine before the end
+  marker, so everything after the error stays filtered. `.output` before
+  and after the end marker puts output back on stdout, so a `sources.sql`
+  that leaves `.output` or `.once` on a file can neither swallow the
+  marker nor keep the setting.
+  Not hidden: an unquoted value or a short string that DuckDB repeats in
+  its message, and output `sources.sql` makes on purpose.
 - `-bail` stops on first error, also inside `.read`. Exit code of duckdb
   becomes the script's status.
 - Every script runs in its own in-memory database. `metis.duckdb` is not
@@ -387,7 +412,9 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    USE metis;
    DETACH metis_boot;
    .print metis: database attached
+   .print metis: hide begin sources.sql   -- on stdout and stderr, as in metis run
    .read 'sources.sql'
+   .print metis: hide end
    .print metis: sources done
    SELECT httpserve_start('127.0.0.1', <api-port>, '<token>') AS httpserver;
    ```

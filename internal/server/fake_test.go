@@ -18,9 +18,13 @@ import (
 
 // The fake DuckDB is this test binary re-executed with fakeEnv set. It reads
 // stdin line by line like the CLI, keeps running until stdin closes, and
-// interprets directives in the files it .reads:
+// interprets directives in the files it .reads. .print writes to stdout, or
+// to stderr after ".output stderr" (".output" goes back):
 //
 //	-- fake: fail 3                (stderr "Catalog Error: boom", exit 3)
+//	-- fake: stderr <text>         (a stderr line)
+//	-- fake: sqlerror 4 <text>     (stderr: a DuckDB error quoting LINE 4: <text>, exit 1)
+//	-- fake: partial <text>        (stdout and stderr without a newline, exit 1)
 //	-- fake: sleep 200ms           (while reading the file)
 //	-- fake: bindfail <file>       (first start only: httpserve_start fails)
 //	-- fake: bindfailtimes N <file> (httpserve_start fails while <file> has < N bytes)
@@ -96,6 +100,7 @@ func runFake() int {
 		exitAfter             time.Duration
 	)
 	_, noload := os.LookupEnv(fakeNoLoadEnv)
+	var out io.Writer = os.Stdout
 	in := bufio.NewScanner(os.Stdin)
 	if !in.Scan() || in.Text() != fakeFirst {
 		fmt.Fprintln(os.Stderr, "fake: stdin must start with", fakeFirst)
@@ -107,8 +112,12 @@ func runFake() int {
 			appendFile(dump, line+"\n")
 		}
 		switch {
+		case line == ".output stderr":
+			out = os.Stderr
+		case line == ".output":
+			out = os.Stdout
 		case strings.HasPrefix(line, ".print "):
-			fmt.Println(strings.TrimPrefix(line, ".print "))
+			fmt.Fprintln(out, strings.TrimPrefix(line, ".print "))
 		case strings.HasPrefix(line, ".read '"):
 			path := strings.TrimSuffix(strings.TrimPrefix(line, ".read '"), "'")
 			body, err := os.ReadFile(path)
@@ -127,6 +136,18 @@ func runFake() int {
 					fmt.Fprintln(os.Stderr, "Catalog Error: boom")
 					code, _ := strconv.Atoi(arg)
 					return code
+				case "stderr":
+					fmt.Fprintln(os.Stderr, arg)
+				case "sqlerror":
+					n, text, _ := strings.Cut(arg, " ")
+					prefix := "LINE " + n + ": "
+					fmt.Fprintf(os.Stderr, "Parser Error: syntax error at or near \",\"\n\n%s%s\n%s^^^\n",
+						prefix, text, strings.Repeat(" ", len(prefix)+len(text)/2))
+					return 1
+				case "partial":
+					fmt.Print(arg)
+					fmt.Fprint(os.Stderr, arg)
+					return 1
 				case "sleep":
 					dur, _ := time.ParseDuration(arg)
 					time.Sleep(dur)

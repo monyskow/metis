@@ -16,7 +16,10 @@ import (
 
 // The fake DuckDB is this test binary re-executed with fakeEnv set. It reads
 // the stdin the runner builds, follows the .read lines and interprets
-// directives inside the last script (the first .read is the sources file):
+// directives inside the last script (the first .read is the sources file).
+// .print writes to stdout, or to stderr after ".output stderr" (".output"
+// goes back), in stdin order. In the sources file only fail, stderr and
+// sqlerror run, when its .read comes by:
 //
 //	-- fake: sleep 200ms
 //	-- fake: echo hello world        (stdout line)
@@ -25,10 +28,12 @@ import (
 //	-- fake: spam 100 tag            (100 lines, each written in two writes)
 //	-- fake: write data/raw/x.parquet
 //	-- fake: remove data/raw/x.parquet
+//	-- fake: copy <src> <dst>        (copy a file, e.g. over sources.sql)
 //	-- fake: samesize data/raw/x.parquet (rewrite, same size and mtime)
 //	-- fake: dumpstdin <file>        (copy the received stdin to <file>)
 //	-- fake: record <file>           (append "name startNs endNs" at exit)
 //	-- fake: fail 3                  (exit with code 3)
+//	-- fake: sqlerror 4 <text>       (stderr: a DuckDB error quoting LINE 4: <text>, exit 1)
 const fakeEnv = "METIS_FAKE_DUCKDB"
 
 type fakeEngine struct{}
@@ -45,6 +50,43 @@ func (fakeEngine) Preamble(tempDir string) string {
 	return "SET temp_directory = '" + filepath.ToSlash(tempDir) + "';\n"
 }
 
+// fakeSources runs the directives of the sources file that the fake knows
+// there. exit reports that the engine stops, with code.
+func fakeSources(path string) (code int, exit bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake:", err)
+		return 97, true
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		d, ok := strings.CutPrefix(strings.TrimSpace(line), "-- fake: ")
+		if !ok {
+			continue
+		}
+		verb, arg, _ := strings.Cut(d, " ")
+		switch verb {
+		case "stderr":
+			fmt.Fprintln(os.Stderr, arg)
+		case "sqlerror":
+			fakeSQLError(arg)
+			return 1, true
+		case "fail":
+			code, _ := strconv.Atoi(arg)
+			return code, true
+		}
+	}
+	return 0, false
+}
+
+// fakeSQLError prints an error the way DuckDB does when it quotes a
+// statement: arg is "<line number> <text>".
+func fakeSQLError(arg string) {
+	n, text, _ := strings.Cut(arg, " ")
+	prefix := "LINE " + n + ": "
+	fmt.Fprintf(os.Stderr, "Parser Error: syntax error at or near \",\"\n\n%s%s\n%s^^^\n",
+		prefix, text, strings.Repeat(" ", len(prefix)+len(text)/2))
+}
+
 // runFake is the body of the fake duckdb process. It returns the exit code.
 func runFake() int {
 	in, err := io.ReadAll(os.Stdin)
@@ -54,15 +96,27 @@ func runFake() int {
 	}
 	var reads []string
 	echo := false
+	var out io.Writer = os.Stdout
 	sc := bufio.NewScanner(strings.NewReader(string(in)))
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
 		case line == ".echo on":
 			echo = true
+		case line == ".output stderr":
+			out = os.Stderr
+		case line == ".output":
+			out = os.Stdout
+		case strings.HasPrefix(line, ".print "):
+			fmt.Fprintln(out, strings.TrimPrefix(line, ".print "))
 		case strings.HasPrefix(line, ".read '"):
 			path := strings.TrimSuffix(strings.TrimPrefix(line, ".read '"), "'")
 			reads = append(reads, path)
+			if len(reads) == 1 {
+				if code, exit := fakeSources(path); exit {
+					return code
+				}
+			}
 			if echo { // like duckdb: only what is read after .echo on is echoed
 				if b, err := os.ReadFile(path); err == nil {
 					fmt.Print(string(b))
@@ -148,12 +202,21 @@ func runFake() int {
 			}
 		case "remove":
 			_ = os.Remove(arg)
+		case "copy":
+			src, dst, _ := strings.Cut(arg, " ")
+			if b, err := os.ReadFile(src); err == nil {
+				_ = os.WriteFile(dst, b, 0o644)
+			}
 		case "dumpstdin":
 			_ = os.WriteFile(arg, in, 0o644)
 		case "record":
 			recordFile = arg
 		case "fail":
 			code, _ = strconv.Atoi(arg)
+			return finish()
+		case "sqlerror":
+			fakeSQLError(arg)
+			code = 1
 			return finish()
 		}
 	}
