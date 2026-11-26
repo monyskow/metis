@@ -345,6 +345,7 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
 | `-db <file>` | Open this DuckDB file instead of an in-memory database. Relative to the current folder, created when missing; its folder must exist. |
 | `-sql <file>` | Run this file after the sources file, at every start and restart. Repeatable, run in the order given. Relative to the current folder. |
 | `-port <n>` | UI port; without it metis takes a free one. |
+| `-max-rows <n>` | Most rows a UI query may return; default 100000, `0` = no limit. |
 | `-no-open` | Do not open the browser. |
 
 - The database is in memory unless you pass `-db`: tables you create are
@@ -365,6 +366,14 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   removes the folder it left. If `/tmp` is in memory (tmpfs) or small, point
   `TMPDIR` (Windows: `TEMP`) at a disk with room.
 - CTRL+C (or SIGTERM) stops the UI and DuckDB. A second CTRL+C exits at once.
+- A UI query returns at most 100000 rows (`-max-rows`) and 256 MB of
+  results. Above that it fails with a message instead of filling the
+  memory: DuckDB's HTTP server holds the whole result in memory before it
+  sends it. Add `LIMIT`, or write big results to a file on the server with
+  `COPY (SELECT ...) TO 'data/out/x.parquet'`. To enforce the row limit,
+  metis runs a query that DuckDB reads as one SELECT as
+  `SELECT * FROM (<query>) LIMIT 100001`; duplicate column names then come
+  back as `a`, `a_1`. `metis run` never changes your SQL.
 - A query cannot be cancelled from the UI. Type `r` and Enter in the
   terminal to restart DuckDB: the running query ends, `sources.sql` and
   the `-sql` files run again, an in-memory database starts empty, temp
