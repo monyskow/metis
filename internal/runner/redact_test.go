@@ -54,3 +54,25 @@ func TestRunKeepsScriptTextInErrors(t *testing.T) {
 		t.Errorf("markers in the log:\n%s", log)
 	}
 }
+
+func TestRunReadsSourcesLiteralsPerScript(t *testing.T) {
+	t.Parallel()
+	// Stage 10 replaces sources.sql; the stage 20 engine reads the new one,
+	// so its literals must be hidden too.
+	ws := testWS(t, map[string]string{
+		"sources.sql": "SELECT 1;\n",
+		"next.sql": "ATTACH 'host=db password=NEWSECRET' AS db;\n" +
+			"-- fake: stderr IO Error: Unable to connect at \"host=db password=NEWSECRET\"\n" +
+			"-- fake: fail 1\n",
+		"scripts/10_a.sql": "-- fake: copy next.sql sources.sql\n",
+		"scripts/20_b.sql": "SELECT 2;\n",
+	})
+	rep := mustRun(t, ws, Options{})
+	if rep.Status != StatusFailed {
+		t.Fatalf("status %s, want failed", rep.Status)
+	}
+	log := readFile(t, filepath.Join(ws.Root, rep.Log))
+	if strings.Contains(log, "NEWSECRET") || !strings.Contains(log, `[20_b] IO Error: Unable to connect at "<hidden>"`) {
+		t.Errorf("literal of the changed sources.sql not hidden:\n%s", log)
+	}
+}

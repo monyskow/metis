@@ -28,6 +28,7 @@ import (
 //	-- fake: spam 100 tag            (100 lines, each written in two writes)
 //	-- fake: write data/raw/x.parquet
 //	-- fake: remove data/raw/x.parquet
+//	-- fake: copy <src> <dst>        (copy a file, e.g. over sources.sql)
 //	-- fake: samesize data/raw/x.parquet (rewrite, same size and mtime)
 //	-- fake: dumpstdin <file>        (copy the received stdin to <file>)
 //	-- fake: record <file>           (append "name startNs endNs" at exit)
@@ -201,6 +202,11 @@ func runFake() int {
 			}
 		case "remove":
 			_ = os.Remove(arg)
+		case "copy":
+			src, dst, _ := strings.Cut(arg, " ")
+			if b, err := os.ReadFile(src); err == nil {
+				_ = os.WriteFile(dst, b, 0o644)
+			}
 		case "dumpstdin":
 			_ = os.WriteFile(arg, in, 0o644)
 		case "record":

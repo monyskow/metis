@@ -203,7 +203,6 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 		eng:     eng,
 		ws:      ws,
 		sources: sources,
-		hide:    redact.New(redact.File{Label: sources, Path: filepath.Join(ws.Root, sources)}),
 		sink:    sink{lineout.NewSink(io.MultiWriter(opt.Out, logFile))},
 		par:     opt.Parallel,
 		walk:    opt.snapshot,
@@ -243,7 +242,6 @@ type run struct {
 	eng     Engine
 	ws      *workspace.Workspace
 	sources string
-	hide    *redact.Hider // sources text in engine errors
 	sink    sink
 	par     int
 	walk    func(*workspace.Workspace) (workspace.Snapshot, error)
@@ -322,9 +320,11 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	r.sink.logf("start %s", s.Path)
 
 	out := lineout.NewPrefixer(r.sink.Sink, "["+s.Name+"] ")
+	// sources.sql is read for its literals right before each engine starts,
+	// as each engine reads it again and it may have changed during the run.
 	// One writer for both streams: exec then gives the engine one pipe for
 	// stdout and stderr, so errors stay in order with the markers.
-	hide := r.hide.Writer(out)
+	hide := redact.New(redact.File{Label: r.sources, Path: filepath.Join(r.ws.Root, r.sources)}).Writer(out)
 	cmd := r.eng.Command(ctx, r.ws.Root)
 	cmd.Stdin = strings.NewReader(r.input(s))
 	cmd.Stdout, cmd.Stderr = hide, hide
