@@ -19,7 +19,7 @@ what `metis serve` does with your workspace:
 | `metis doctor` checks `metis.duckdb` | `metis doctor -db metis.duckdb` checks it; without `-db` doctor only points at it. |
 | `sources.sql` is required; without it every command exits 2 | It is optional. Still exit 2: `-env <name>` without `sources.<name>.sql`, and a folder with only `sources.<name>.sql` files and no `-env`. |
 | `metis` alone prints the usage and exits 2 | It runs `metis serve` in the current folder. So does `metis -port 8080`, or any flag first. |
-| serve keeps `tmp/` (spill files, `tmp/ui.key`) in the workspace | Spill files go to a folder under the system temp folder, removed when serve stops. The UI key is new on every start and stored nowhere: reload an open tab after restarting metis. |
+| serve keeps `tmp/` (spill files, `tmp/ui.key`) in the workspace | Spill files go to a folder under the system temp folder, removed when serve stops (or by the next serve, if metis was killed). The UI key is new on every start and stored nowhere: reload an open tab after restarting metis. |
 
 Tables you created in the browser UI live in `metis.duckdb` if you used a
 release before this one; pass `-db metis.duckdb` to see them again.
@@ -139,6 +139,9 @@ fail later (any `-db` file works the same way; before #75 doctor checked
 It never creates or changes the file. A missing file is fine
 (`none yet`) when its folder exists. A file another process holds open, for example a running
 `metis serve`, is not checked (`in use by another process, not checked`).
+When the bundled DuckDB does not run, doctor still reports a missing
+folder or a `-db` that is a folder, and otherwise says
+`not checked: duckdb does not run`.
 
 ### Script changes
 

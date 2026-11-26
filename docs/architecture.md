@@ -409,19 +409,41 @@ folder, not to `-w`, like any other file argument, and are checked before
 anything starts: a missing `-sql` file, or a missing folder for `-db`, is
 exit 2. When `-db` is not given and the workspace has a `metis.duckdb`
 (which serve opened by default before #75), metis prints
-`found metis.duckdb, not opened; use -db metis.duckdb`. When the workspace
-is the tool folder (a double click on `metis.exe`), it warns that files
-written there are lost when the tool is replaced; `metis run` warns the
-same.
+`found metis.duckdb, not opened; use -db metis.duckdb`, with the path as
+`-db` takes it from the current folder: relative when the workspace is at
+or below it (`-w shop` gives `-db shop/metis.duckdb`), absolute otherwise,
+and quoted for the shell when it has spaces or other special characters
+(single quotes on unix, double quotes on Windows). `doctor` says the same.
+When the workspace is the tool folder (a double click on `metis.exe`), it
+warns that files written there are lost when the tool is replaced;
+`metis run` warns the same. On Windows, `metis` started with no arguments
+on a console of its own (`GetConsoleProcessList` returns 1: a double click
+in Explorer) waits for Enter before it exits with an error, so the window
+does not close before the message can be read. Started from a shell, Task
+Scheduler or with redirected stdin it never waits.
 
 1. Generate a random token, and create the engine's temp folder,
    `<OS temp>/metis-serve-<random>/` (`os.MkdirTemp`: mode 0700). It is the
    engine's `temp_directory`, where DuckDB spills big sorts, joins and
    in-memory tables; it lives as long as the `metis serve` (restarts keep
    it) and is removed when it stops. `TMPDIR` (on Windows `TEMP` or `TMP`)
-   moves it, for example off a RAM-backed `/tmp`. A metis that is killed
-   leaves it behind for the OS temp cleanup. So without `-db` serve writes
-   nothing into the workspace and works in a read-only folder.
+   moves it, for example off a RAM-backed `/tmp`. So without `-db` serve
+   writes nothing into the workspace and works in a read-only folder.
+   - A metis that does not stop cleanly (kill -9, a crash, `taskkill /F`,
+     a closed console) cannot remove its folder, and spill files can be
+     large. So each serve holds `metis.lock` in its folder locked for its
+     whole life (`flock` on unix, `LockFileEx` on Windows; the OS drops the
+     lock when the process ends, however it ends) and writes its pid into
+     it once locked. Every start first sweeps `<OS temp>/metis-serve-*`:
+     a folder (not a symlink) owned by the current user (on Windows: the
+     user, or the token's default owner, which is the Administrators
+     group for an elevated administrator) whose lock can be taken belongs
+     to a dead serve and is removed. Age alone decides nothing, as a
+     long-running serve is alive. A folder with no lock file or an empty
+     one may be a serve between creating the folder and taking its lock,
+     so it is removed only after a minute. `TestSweepTempDirs` and
+     `TestSweepAfterKill` (`internal/server`) and `scripts/smoke.sh` check
+     it.
 2. Start the engine (package `internal/server`):
    ```
    duckdb -bail -batch -init <null device> -unsigned     # cwd = workspace, no database argument

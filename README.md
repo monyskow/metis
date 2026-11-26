@@ -351,7 +351,8 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   gone when serve stops or restarts. Either way it is called `metis`, so
   the same SQL works with and without `-db`. Earlier versions opened
   `metis.duckdb` in the workspace by default; now metis says
-  `found metis.duckdb, not opened; use -db metis.duckdb` when it sees one.
+  `found metis.duckdb, not opened; use -db metis.duckdb` when it sees one
+  (with the path to pass from the current folder when you use `-w`).
 - A failing statement in a `-sql` file stops the start (exit 1), like a
   failing `sources.sql`, and its text is hidden the same way
   ([Credentials](#credentials)). With `-db`, a `-sql` file runs again on
@@ -360,7 +361,8 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
 - Without `-db`, serve writes nothing into the workspace, and works in a
   read-only folder. DuckDB spills big sorts and joins to a folder of its
   own under the system temp folder, removed when serve stops; the banner
-  shows it as `temp`. If `/tmp` is in memory (tmpfs) or small, point
+  shows it as `temp`. If metis is killed or crashes, the next `metis serve`
+  removes the folder it left. If `/tmp` is in memory (tmpfs) or small, point
   `TMPDIR` (Windows: `TEMP`) at a disk with room.
 - CTRL+C (or SIGTERM) stops the UI and DuckDB. A second CTRL+C exits at once.
 - A query cannot be cancelled from the UI. Type `r` and Enter in the
