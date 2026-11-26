@@ -283,7 +283,9 @@ func TestServeDatabaseAndSQL(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != exitFailed {
 		t.Errorf("failing -sql: %v, want exit %d\n%s", err, exitFailed, out)
 	}
-	for _, want := range []string{"found metis.duckdb, not opened; use -db metis.duckdb", "metis: bad.sql failed", "<bad.sql text hidden>"} {
+	// The workspace is not below the current folder: the hint is absolute.
+	old := filepath.Join(ws, server.Database)
+	for _, want := range []string{"found " + old + ", not opened; use -db " + old + "\n", "metis: bad.sql failed", "<bad.sql text hidden>"} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
