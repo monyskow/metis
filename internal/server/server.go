@@ -100,7 +100,7 @@ type Server struct {
 	sources string    // workspace-relative, "" = none
 	db      string    // absolute path of Options.Database, "" = in memory
 	sql     []sqlFile // Options.SQL
-	tmp     string    // TempDir
+	tmp     *tempDir  // TempDir and its lock
 	opt     Options
 	token   string
 	client  *http.Client
@@ -165,11 +165,12 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		files[i] = sqlFile{label: f, path: abs}
 	}
 	// Spill files go here, not into the workspace: without a database file
-	// metis serve writes nothing there, and a read-only folder works.
-	// MkdirTemp makes it readable by the user only.
-	tmp, err := os.MkdirTemp("", tempDirPrefix)
+	// metis serve writes nothing there, and a read-only folder works. The
+	// folders of serves that did not stop cleanly go first (see
+	// sweepTempDirs).
+	tmp, err := newTempDir()
 	if err != nil {
-		return nil, fmt.Errorf("create the engine's temp folder: %w", err)
+		return nil, err
 	}
 
 	s := &Server{
@@ -189,7 +190,7 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 	s.mu.Unlock()
 	if err != nil {
 		s.cancelLife()
-		_ = os.RemoveAll(tmp)
+		tmp.remove()
 		return nil, err
 	}
 	return s, nil
@@ -197,8 +198,10 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 
 // TempDir is the engine's temp folder under the OS temp folder, where
 // DuckDB spills (temp_directory). It lives as long as the Server: restarts
-// keep it, Stop removes it. TMPDIR (TEMP on Windows) moves it.
-func (s *Server) TempDir() string { return s.tmp }
+// keep it, Stop removes it. TMPDIR (TEMP on Windows) moves it. A serve
+// that is killed leaves it behind; the next Start of any serve of the same
+// user removes it.
+func (s *Server) TempDir() string { return s.tmp.path }
 
 // DialTimeout bounds connecting to the API. The engine is on loopback, so a
 // slow connect means it is gone or hung.
@@ -277,7 +280,7 @@ func (s *Server) Stop() {
 	}
 	// Best effort: an engine that outlived its kill (see killWait) may
 	// still hold a spill file on Windows.
-	_ = os.RemoveAll(s.tmp)
+	s.tmp.remove()
 }
 
 // bindAttempts covers two cases: a free port taken by someone else between
@@ -434,7 +437,7 @@ func (s *Server) input(port int) string {
 		db = engine.Quote(filepath.ToSlash(s.db))
 	}
 	in := first +
-		s.eng.Preamble(s.tmp) +
+		s.eng.Preamble(s.tmp.path) +
 		".print " + markerPreamble + "\n" +
 		engine.Load("httpserver") + "\n" +
 		".print " + markerLoaded + "\n" +

@@ -23,6 +23,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv(fakeEnv) == "1" {
 		os.Exit(runFake())
 	}
+	if os.Getenv(holdTempEnv) == "1" {
+		os.Exit(holdTempDir())
+	}
 	os.Exit(m.Run())
 }
 
@@ -435,7 +438,7 @@ func TestStartSQLFiles(t *testing.T) {
 // and only then the database, sources.sql and the API.
 func TestInputOrder(t *testing.T) {
 	ws := testWS(t, "SELECT 1;\n")
-	s := &Server{eng: fakeEngine{}, root: ws.Root, sources: "sources.sql", token: "tok",
+	s := &Server{eng: fakeEngine{}, root: ws.Root, sources: "sources.sql", token: "tok", tmp: &tempDir{path: "/t"},
 		sql: []sqlFile{{label: "setup.sql", path: "/x/setup.sql"}}}
 	in := s.input(1234)
 	steps := []string{
