@@ -27,6 +27,8 @@ source scripts/lib/duckdb.sh
 source scripts/lib/notices.sh
 # shellcheck source=scripts/lib/sources.sh
 source scripts/lib/sources.sh
+# shellcheck source=scripts/lib/duckui.sh
+source scripts/lib/duckui.sh
 DUCKDB_PIN="$DUCKDB_VERSION"
 if [ -n "$DUCKDB_VERSION_ENV" ] && [ "$DUCKDB_VERSION_ENV" != "$DUCKDB_PIN" ]; then
   DUCKDB_VERSION="$DUCKDB_VERSION_ENV"
@@ -130,6 +132,16 @@ if [ ! -f "$UI_DIST/index.html" ]; then
   echo "Duck-UI bundle has no index.html at its root: $UI_CACHE/$UI_TAR" >&2
   exit 1
 fi
+# The texts of the third-party code in the bundle, always verified. They
+# depend on Duck-UI only, not on DUCKDB_VERSION.
+DUCKUI_LIST="$(duckui_list_file "$DUCKUI_VERSION")"
+DUCKUI_SUMS="$(duckui_checksum_file "$DUCKUI_VERSION")"
+if [ ! -f "$DUCKUI_LIST" ] || [ ! -f "$DUCKUI_SUMS" ]; then
+  echo "no $DUCKUI_LIST or $DUCKUI_SUMS for Duck-UI $DUCKUI_VERSION: run scripts/update-duckui-notices.sh" >&2
+  exit 1
+fi
+duckui_notices="$(duckui_list "$DUCKUI_LIST")"
+duckui_fetch_texts "$duckui_notices" "$UI_CACHE/notices" "$DUCKUI_SUMS"
 
 # duckdb-wasm ships two builds: eh (needs WebAssembly exception handling)
 # and mvp (fallback for browsers without it). Current browsers all load eh,
@@ -316,6 +328,7 @@ sources_asset=""
 [ "$SHIP_SOURCES" = 0 ] || sources_asset="$SOURCES_NAME.tar.gz"
 notices_write "$OUT/LICENSES/THIRD_PARTY_NOTICES.md" "$NOTICES_CACHE" "$GOOS" "$ARCH" "$notices" "$GO_LICENSE" \
   "$sources_asset"
+duckui_notices_write "$UI_CACHE/notices" "$duckui_notices" >>"$OUT/LICENSES/THIRD_PARTY_NOTICES.md"
 # The corresponding source of mysql_scanner (LGPL-2.1, see the notices).
 if [ "$SHIP_SOURCES" = 1 ]; then
   sources_write_folder "$SOURCES_CACHE" "$OUT/LICENSES/sources" "$NOTICES_VERSION" "$DUCKDB_VERSION" "$SOURCES_NAME.tar.gz"

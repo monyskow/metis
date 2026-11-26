@@ -55,6 +55,17 @@ or a linked library version no longer matches `versions.env`, but it
 cannot notice a newly added library. Check that the notices file is in the
 zip and flag any licence that is not permissive.
 
+The Duck-UI part of that file lists the third-party code inside the Duck-UI
+bundle. If `DUCKUI_VERSION` changed, review `notices/duck-ui/manual.list`
+(the refs and versions of the prebuilt bundles and the wasm, the comments
+say where each comes from) and run `scripts/update-duckui-notices.sh`. It
+rebuilds Duck-UI from the tag, fails unless that build is the release
+tarball, and fails when a package, a dist file or a checked version is not
+accounted for in `manual.list`. It cannot see code a wasm links without a
+trace (the Rust crates in the WebLLM tokenizer, see the notes in the notices
+file). Review the diff of `notices/duck-ui/<version>.list` and
+`checksums/duck-ui-<version>.sha256`.
+
 `mysql_scanner` links MariaDB Connector/C (LGPL-2.1-or-later) statically,
 and upstream publishes that binary under LGPL-2.1, so its corresponding
 source ships with it (`scripts/lib/sources.sh`). The `release` job fails
@@ -81,6 +92,4 @@ draft release, check by hand:
 Blockers. Do not publish a release while any of these is open (label
 `release-blocker`):
 
-- The npm packages bundled in the Duck-UI build (among them duckdb-wasm)
-  have no notices yet (`THIRD_PARTY_NOTICES.md` says so, #81).
 - metis itself has no licence yet (#82).
