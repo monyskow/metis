@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/monyskow/metis/internal/engine"
+	"github.com/monyskow/metis/internal/redact"
 	"github.com/monyskow/metis/internal/workspace"
 )
 
@@ -306,6 +307,9 @@ const tokenVar = "metis_api_key"
 //     trust file and makes extensions signed with that key loadable.
 //  5. Database, sources.sql, httpserve_start.
 //
+// sources.sql runs between redact markers: DuckDB errors that quote it are
+// hidden from every output (see startProcess).
+//
 // Database is attached only after the preamble: opening it is enough to make
 // DuckDB load extensions (a SQLite file loads sqlite_scanner), and before
 // the preamble that would come from ~/.duckdb or the network (#65), and
@@ -336,7 +340,7 @@ func (s *Server) input(port int) string {
 		"USE " + DatabaseName + ";\n" +
 		"DETACH " + bootDBName + ";\n" +
 		".print " + markerDatabase + "\n" +
-		".read " + engine.Quote(s.sources) + "\n" +
+		redact.Wrap(s.sources, ".read "+engine.Quote(s.sources)+"\n") +
 		".print " + markerSources + "\n" +
 		"SET VARIABLE " + tokenVar + " = " + engine.Quote(s.token) + ";\n" +
 		fmt.Sprintf("SELECT httpserve_start(%s, %d, getvariable('%s')) AS httpserver;\n", engine.Quote(Host), port, tokenVar) +
@@ -386,8 +390,14 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 		steps:  &stepWriter{},
 	}
 	out := &lockedWriter{w: s.opt.Log}
-	cmd.Stdout = io.MultiWriter(p.stdout, p.steps, out)
-	cmd.Stderr = io.MultiWriter(p.stderr, out)
+	// Everything the engine prints passes the redact writers first, so the
+	// text of sources.sql reaches neither Log nor the tails exitError
+	// quotes. sources.sql is read again on every start, as it may have
+	// changed since the last one.
+	hide := redact.New(redact.File{Label: s.sources, Path: filepath.Join(s.root, s.sources)})
+	hideOut := hide.Writer(io.MultiWriter(p.stdout, p.steps, out))
+	hideErr := hide.Writer(io.MultiWriter(p.stderr, out))
+	cmd.Stdout, cmd.Stderr = hideOut, hideErr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		pcancel()
@@ -402,6 +412,10 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	}
 	go func() {
 		err := cmd.Wait()
+		// Wait is done copying the output; a last line without a newline
+		// is still in the writers.
+		hideOut.Flush()
+		hideErr.Flush()
 		// Before done, so that a clean Stop or Restart leaves no folder. A
 		// failure (Windows: a scanner holding the file) leaves it to
 		// removeStaleBootDirs.

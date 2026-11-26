@@ -143,6 +143,17 @@ ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
 
 - `sources.sql` is not echoed to the run log, so neither the call nor the
   value shows up there.
+- When a statement in `sources.sql` fails, `metis run` and `metis serve`
+  hide what DuckDB quotes from it, in the terminal, the run log and the
+  error: the `LINE n: ...` line and the `^^^` line under it become
+  `LINE n: <sources.sql text hidden>`, and every quoted string of the file
+  (4 characters or longer, such as a connection string in a failed
+  `ATTACH`) becomes `<hidden>`. The error type, message and line number
+  stay. Not hidden: an unquoted value or a quoted string shorter than 4
+  characters that DuckDB repeats in its message (for example
+  `Table with name x does not exist`), and anything a statement in
+  `sources.sql` prints on purpose (`SELECT`, `.print`, `.shell`). Quote
+  passwords, or better, use `getenv()` as above.
 - An unset variable is an empty string. The run fails with
   `Field 'host' cannot be empty` (or `'user'`, `'password'`).
 - The secret encrypts the connection by default (`USE_ENCRYPT true`) and
