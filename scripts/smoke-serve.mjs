@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The serve part of scripts/smoke.sh: run `metis serve -no-open` from a
-// distribution on a workspace where examples/shop has run, load the UI page,
+// distribution on a workspace where examples/shop has run, with the serve
+// flags given after the workspace (for example -db FILE), load the UI page,
 // run a query through the HTTP API the UI uses, check that SQL through it
 // cannot undo the extension lock-down (#58), check that serve started no
 // program other than the bundled duckdb, then stop serve. serve's output is
@@ -8,7 +9,7 @@
 //
 // Needs Node 18+ (global fetch). No npm packages.
 //
-// Usage: node scripts/smoke-serve.mjs DIST WORKSPACE
+// Usage: node scripts/smoke-serve.mjs DIST WORKSPACE [serve flags...]
 // Exit codes: 0 ok, 1 a check failed, 2 setup error.
 //
 // On Windows there is no SIGTERM: serve is stopped with taskkill /T /F and
@@ -19,7 +20,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { SetupError } from "./lib/proc.mjs";
-import { findDist, startServe, stopServe } from "./lib/serve.mjs";
+import { findDist, startServe, stopServe, uiKey } from "./lib/serve.mjs";
 
 class CheckError extends Error {}
 const check = (ok, msg) => {
@@ -125,9 +126,9 @@ async function checkLockedDown(dist, ws, api) {
   check(/\[2\]/.test(loaded.body), `mssql and httpserver not both loaded: ${loaded.body}`);
 }
 
-async function main(distArg, ws) {
+async function main(distArg, ws, extra) {
   const { bin, dist } = findDist(distArg);
-  const serve = startServe(bin, ws);
+  const serve = startServe(bin, ws, extra);
   let stopped = false;
   try {
     const url = await serve.waitURL(60_000);
@@ -138,7 +139,7 @@ async function main(distArg, ws) {
 
     // On the source sources.sql attaches, so the engine and the workspace
     // are both in the answer.
-    const key = readFileSync(join(ws, "tmp", "ui.key"), "utf8").trim();
+    const key = await uiKey(url);
     const q = await request(`${url}api/`, {
       method: "POST",
       headers: { "X-API-Key": key, format: "JSONCompact" },
@@ -184,13 +185,13 @@ async function main(distArg, ws) {
   }
 }
 
-const [dist, ws] = process.argv.slice(2);
+const [dist, ws, ...extra] = process.argv.slice(2);
 if (!dist || !ws) {
-  console.error("usage: node scripts/smoke-serve.mjs DIST WORKSPACE");
+  console.error("usage: node scripts/smoke-serve.mjs DIST WORKSPACE [serve flags...]");
   process.exit(2);
 }
 try {
-  await main(dist, ws);
+  await main(dist, ws, extra);
 } catch (e) {
   console.log(`::error::${e instanceof CheckError || e instanceof SetupError ? e.message : e.stack}`);
   process.exit(e instanceof SetupError ? 2 : 1);
