@@ -102,6 +102,9 @@ type Options struct {
 	// MaxResponseBytes caps one /api/ response; 0 = DefaultMaxResponseBytes,
 	// negative = no cap.
 	MaxResponseBytes int64
+	// MaxRows caps the rows of one UI query that is a single SELECT;
+	// 0 = DefaultMaxRows, negative = no limit.
+	MaxRows int64
 	// Key is the per-session UI key that env.js hands to the browser and the
 	// proxy requires; "" = a random one. It is not the engine token.
 	Key string
@@ -117,7 +120,9 @@ type Handler struct {
 	name    string
 	key     string
 	max     int64
+	maxRows int64
 	proxy   *httputil.ReverseProxy
+	client  *http.Client // the row limit check
 	logger  *log.Logger
 	headers map[string]string
 	etags   sync.Map // file name -> quoted ETag
@@ -136,6 +141,9 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 	if opt.MaxResponseBytes == 0 {
 		opt.MaxResponseBytes = DefaultMaxResponseBytes
 	}
+	if opt.MaxRows == 0 {
+		opt.MaxRows = DefaultMaxRows
+	}
 	if opt.Key == "" {
 		k, err := server.NewToken()
 		if err != nil {
@@ -147,13 +155,14 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 		opt.Log = io.Discard
 	}
 	h := &Handler{
-		files:  ui,
-		static: http.FileServerFS(ui),
-		eng:    eng,
-		name:   opt.ConnectionName,
-		key:    opt.Key,
-		max:    opt.MaxResponseBytes,
-		logger: log.New(opt.Log, "metis ui: ", log.LstdFlags),
+		files:   ui,
+		static:  http.FileServerFS(ui),
+		eng:     eng,
+		name:    opt.ConnectionName,
+		key:     opt.Key,
+		max:     opt.MaxResponseBytes,
+		maxRows: opt.MaxRows,
+		logger:  log.New(opt.Log, "metis ui: ", log.LstdFlags),
 		headers: map[string]string{
 			"Content-Security-Policy": CSP,
 			// Cross-origin isolation, as in Duck-UI's serve.json. The dist
@@ -167,7 +176,11 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 			"Referrer-Policy":              "no-referrer",
 		},
 	}
-	h.proxy = h.newProxy()
+	// No proxy, no keep-alive, a dial timeout, no response timeout. The
+	// request context still cancels a running request.
+	tr := server.NewTransport()
+	h.proxy = h.newProxy(tr)
+	h.client = &http.Client{Transport: tr}
 	return h, nil
 }
 

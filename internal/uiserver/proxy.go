@@ -20,8 +20,9 @@ const engineDown = "metis: the DuckDB engine does not answer (it may be restarti
 
 // target is where one /api/ request goes, fixed when it arrives.
 type target struct {
-	addr string // engine host:port
-	path string // the browser's path, /api/..., for logs
+	addr    string // engine host:port
+	path    string // the browser's path, /api/..., for logs
+	limited bool   // the query runs with the row limit
 }
 
 type targetKey struct{}
@@ -57,15 +58,17 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	// Read per request: a restart can move the engine to another port.
 	t := target{addr: h.eng.Addr(), path: r.URL.Path}
+	// Duck-UI sends every query as POST with format JSONCompact.
+	if h.maxRows > 0 && r.Method == http.MethodPost && strings.EqualFold(r.Header.Get("format"), "JSONCompact") {
+		t.limited = h.limitRows(r, t.addr)
+	}
 	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
 }
 
-func (h *Handler) newProxy() *httputil.ReverseProxy {
+func (h *Handler) newProxy(tr http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
-		Rewrite: h.rewrite,
-		// No proxy, no keep-alive, a dial timeout, no response timeout. The
-		// request context still cancels a running request.
-		Transport:      server.NewTransport(),
+		Rewrite:        h.rewrite,
+		Transport:      tr,
 		ModifyResponse: h.modifyResponse,
 		ErrorHandler:   h.proxyError,
 		ErrorLog:       h.logger,
@@ -89,6 +92,10 @@ func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
 		out.Header.Del(k)
 	}
 	out.Header.Set(server.APIKeyHeader, h.eng.Token())
+	if targetOf(pr.In).limited {
+		// The row count is read from the body, which must come plain.
+		out.Header.Del("Accept-Encoding")
+	}
 }
 
 func (h *Handler) modifyResponse(resp *http.Response) error {
@@ -103,6 +110,9 @@ func (h *Handler) modifyResponse(resp *http.Response) error {
 	// copy would be sent next to them.
 	for k := range h.headers {
 		resp.Header.Del(k)
+	}
+	if targetOf(resp.Request).limited && resp.StatusCode == http.StatusOK {
+		return h.limitBody(resp)
 	}
 	if h.max < 0 {
 		return nil
@@ -130,6 +140,9 @@ func (h *Handler) proxyError(w http.ResponseWriter, r *http.Request, err error) 
 		// "HTTP error! Status: 500, Message: <body>", the same way it shows
 		// a DuckDB error, which httpserver sends as 500 text/plain.
 		textError(w, http.StatusInternalServerError, h.tooLargeMessage())
+	case errors.Is(err, errTooManyRows):
+		h.logger.Printf("%s: %v", targetOf(r).path, err)
+		textError(w, http.StatusInternalServerError, h.tooManyRowsMessage())
 	case r.Context().Err() != nil:
 		// The browser went away (tab closed, query cancelled). Nobody reads
 		// this answer.
