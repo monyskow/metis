@@ -107,6 +107,7 @@ SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, se
 .print metis: hide begin sources.sql
 .output
 .read 'sources.sql'
+.output
 .print metis: hide end                    -- the same, on both streams
 ...
 .timer on
@@ -124,13 +125,18 @@ SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, se
   `metis: hide` markers around its `.read` (package `internal/redact`) make
   metis hide that while the file runs: `LINE n: ...` and the caret line
   under it become `LINE n: <sources.sql text hidden>`, and the file's
-  quoted strings (4 bytes or longer) become `<hidden>`. The markers never
+  quoted strings (`'...'`, `E'...'` raw and unescaped, `$tag$...$tag$`,
+  `"..."`; 4 bytes or longer; comments skipped) become `<hidden>`, a
+  one-word string only as a whole word. Each engine start reads the file
+  again for them. The markers never
   reach the log. Each marker is printed on stdout and on stderr, so each
   stream knows where the file starts and ends on its own (`metis serve`
   reads them through separate pipes; `metis run` gives the engine one pipe
   for both). With `-bail` a failing file ends the engine before the end
-  marker, so everything after the error stays filtered. The closing
-  `.output` puts output back on stdout, also when `sources.sql` changed it.
+  marker, so everything after the error stays filtered. `.output` before
+  and after the end marker puts output back on stdout, so a `sources.sql`
+  that leaves `.output` or `.once` on a file can neither swallow the
+  marker nor keep the setting.
   Not hidden: an unquoted value or a short string that DuckDB repeats in
   its message, and output `sources.sql` makes on purpose.
 - `-bail` stops on first error, also inside `.read`. Exit code of duckdb

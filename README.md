@@ -147,10 +147,13 @@ ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
   hide what DuckDB quotes from it, in the terminal, the run log and the
   error: the `LINE n: ...` line and the `^^^` line under it become
   `LINE n: <sources.sql text hidden>`, and every quoted string of the file
-  (4 characters or longer, such as a connection string in a failed
-  `ATTACH`) becomes `<hidden>`. The error type, message and line number
-  stay. Not hidden: an unquoted value or a quoted string shorter than 4
-  characters that DuckDB repeats in its message (for example
+  (`'...'`, `E'...'`, `$$...$$`, `"..."`; 4 bytes or longer, which is 4
+  characters in plain ASCII) becomes `<hidden>`, for example a connection
+  string in a failed `ATTACH`. A string that is one word (letters, digits,
+  `_`) is hidden only as a whole word, so `'admin'` does not cut
+  `administrator` apart. The error type, message and line number stay.
+  Not hidden: an unquoted value or a quoted string shorter than 4 bytes
+  that DuckDB repeats in its message (for example
   `Table with name x does not exist`), and anything a statement in
   `sources.sql` prints on purpose (`SELECT`, `.print`, `.shell`). Quote
   passwords, or better, use `getenv()` as above.

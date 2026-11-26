@@ -103,15 +103,95 @@ func TestWriterUnreadableFile(t *testing.T) {
 }
 
 func TestLiterals(t *testing.T) {
-	sql := "-- don't trip on this\n" +
-		"/* nor 'this one' */\n" +
-		"ATTACH 'host=db password=it''s' AS a;\n" +
-		"CREATE SECRET s (PASSWORD \"dq_secret\", USER 'abc', X '');\n" +
-		"SELECT 'line one\nline two';\n"
-	got := Literals(sql)
-	want := []string{"host=db password=it''s", "host=db password=it's", "dq_secret", "line one", "line two"}
-	if !slices.Equal(got, want) {
+	tests := []struct {
+		name, sql string
+		want      []string
+	}{
+		{"plain and doubled quotes", "ATTACH 'host=db password=it''s' AS a;",
+			[]string{"host=db password=it''s", "host=db password=it's"}},
+		{"identifier", `CREATE SECRET s (PASSWORD "dq_secret", USER 'abc', X '');`, []string{"dq_secret"}},
+		{"multi-line", "SELECT 'line one\nline two';", []string{"line one", "line two"}},
+		{"line comment", "-- don't trip on this\nSELECT 'after_comment';", []string{"after_comment"}},
+		{"block comment", "/* it's */ SELECT 'after_block';", []string{"after_block"}},
+		{"nested block comment", "/* a /* it's */ still ' */ SELECT 'after_nested';", []string{"after_nested"}},
+		{"comment marks in a string", "SELECT '-- not /* a comment', 'next_one';",
+			[]string{"-- not /* a comment", "next_one"}},
+		{"escape string", `SELECT E'it\'s PW_e', 'host=db password=TOPSECRET';`,
+			[]string{"host=db password=TOPSECRET", `it\'s PW_e`, "it's PW_e"}},
+		{"escape string lower case and escapes", `SELECT e'a\x41\u0042\103\\d\zq';`,
+			[]string{`a\x41\u0042\103\\d\zq`, `aABC\dzq`}},
+		{"escape string with newline", `SELECT E'one_line\ntwo_line';`,
+			[]string{`one_line\ntwo_line`, "one_line", "two_line"}},
+		{"dollar", "SELECT $$it's PW_dollar$$, 'after_dollar';", []string{"it's PW_dollar", "after_dollar"}},
+		{"dollar tag", "SELECT $tag$ x $$ PW_tag $tag$, 'after_tag';", []string{" x $$ PW_tag ", "after_tag"}},
+		{"not a dollar quote", "SELECT $1, a$b$ FROM t WHERE x = 'after_param';", []string{"after_param"}},
+		{"identifier ending in e", "SELECT name'it_is_quoted';", []string{"it_is_quoted"}},
+		{"unterminated", "SELECT 'never closed", []string{"never closed"}},
+		{"short", "SELECT 'abc', $$xy$$;", []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Literals(tt.sql); !slices.Equal(got, tt.want) {
+				t.Errorf("got %q\nwant %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWriterBoundaries(t *testing.T) {
+	h := hider(t, "s", "CREATE SECRET x (TYPE 'postgres', USER 'admin', PASSWORD 'pw:!');")
+	in := "metis: hide begin s\n" +
+		"user admin is not an administrator; user=admin;\n" +
+		"Secret type \"postgres\" with provider config\n" +
+		"password 'pw:!' and xpw:!x\n"
+	// A one-word literal is hidden as a whole word only, even a harmless
+	// one like 'postgres'; one with other bytes everywhere.
+	want := "user <hidden> is not an administrator; user=<hidden>;\n" +
+		"Secret type \"<hidden>\" with provider config\n" +
+		"password '<hidden>' and x<hidden>x\n"
+	if got := feed(h, in, 4); got != want {
 		t.Errorf("got %q\nwant %q", got, want)
+	}
+}
+
+func TestWriterLongLine(t *testing.T) {
+	secret := "host=db password=TOPSECRET"
+	h := hider(t, "s", "ATTACH '"+secret+"';")
+	long := strings.Repeat("x ", MaxLine)
+	// The literal lands on every offset around the points where the
+	// Writer passes on part of the line.
+	var in, want strings.Builder
+	in.WriteString("metis: hide begin s\n")
+	for k := range 40 {
+		pad := strings.Repeat(" ", k)
+		in.WriteString(long + pad + secret + " " + long + "\n")
+		want.WriteString(long + pad + Hidden + " " + long + "\n")
+	}
+	in.WriteString("LINE 7: " + long + secret + long + "\n" + "  ^\n")
+	want.WriteString("LINE 7: <s text hidden>\n")
+	in.WriteString("metis: hide end\n" + long + secret + "\n")
+	want.WriteString(long + secret + "\n")
+	for _, chunk := range []int{1000, 4096, 9000} {
+		var out strings.Builder
+		w := h.Writer(&out)
+		s := in.String()
+		for len(s) > 0 {
+			n := min(chunk, len(s))
+			_, _ = w.Write([]byte(s[:n]))
+			s = s[n:]
+			// Nothing is held back much beyond MaxLine.
+			if held := len(w.buf); held > MaxLine+len(secret)+1+chunk {
+				t.Fatalf("chunk %d: %d bytes held back", chunk, held)
+			}
+		}
+		w.Flush()
+		if got, w := out.String(), want.String(); got != w {
+			i := 0
+			for i < min(len(got), len(w)) && got[i] == w[i] {
+				i++
+			}
+			t.Errorf("chunk %d: output differs at %d: got %q want %q", chunk, i, got[i:min(i+60, len(got))], w[i:min(i+60, len(w))])
+		}
 	}
 }
 
@@ -122,6 +202,7 @@ func TestWrap(t *testing.T) {
 		".print metis: hide begin sources.my_env.sql\n" +
 		".output\n" +
 		".read 'x'\n" +
+		".output\n" +
 		".print metis: hide end\n" +
 		".output stderr\n" +
 		".print metis: hide end\n" +
