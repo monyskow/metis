@@ -13,6 +13,7 @@
 #   - an extension: its repository at the ref in versions.env, its submodules
 #     and its vcpkg.json (with vcpkg_ports/), cross-checked with the version
 #     strings in the binaries (notices_linked).
+#   - the Duck-UI bundle: scripts/lib/duckui.sh, which build.sh appends.
 #   - metis: the Go standard library (its LICENSE, pinned by GO_LICENSE_TAG
 #     and GO_LICENSE_SHA256 in versions.env) and the modules go list reports
 #     for ./cmd/metis. A module's texts are its LICENSE* and COPYING* files
@@ -213,8 +214,9 @@ Not covered by a text:
 - System libraries the binaries load at run time (for example GSS.framework
   or libgssapi_krb5 for mssql Kerberos logins, the C and C++ runtimes) are
   not shipped.
-- The JavaScript packages bundled inside the Duck-UI build (among them
-  duckdb-wasm) are not listed here yet.
+- The third-party code inside the Duck-UI bundle (npm packages,
+  DuckDB-Wasm and WebLLM) is listed in the Duck-UI part at the end of this
+  file, with its own notes.
 
 MariaDB Connector/C, linked statically into mysql_scanner, is under the
 GNU Lesser General Public License 2.1 or later. Its source is
@@ -247,9 +249,10 @@ This product includes PHP software, freely available from
 <http://www.php.net/software/>
 
 Each section names where its text comes from. Texts are pinned by SHA-256
-in checksums/duckdb-<version>.sha256 of the metis repository, the Go
-licence in versions.env; the texts of the Go modules come from the module
-cache that built metis (go.sum pins the modules) or from notices/go/.
+in checksums/duckdb-<version>.sha256 of the metis repository (the Duck-UI
+part in checksums/duck-ui-<version>.sha256), the Go licence in
+versions.env; the texts of the Go modules come from the module cache that
+built metis (go.sum pins the modules) or from notices/go/.
 
 ## Contents
 
