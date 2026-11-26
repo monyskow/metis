@@ -223,6 +223,55 @@ func TestWriterLongLine(t *testing.T) {
 	}
 }
 
+func TestWriterValues(t *testing.T) {
+	h := hider(t, "sources.sql", "ATTACH 'admin';").WithValues("pw1", "Top$ecret", "two\r\nlines", "")
+	in := "pw1 outside the markers, also inside xpw1x\n" +
+		"getenv: Top$ecret\r\n" +
+		"metis: hide begin sources.sql\n" +
+		"user admin, password Top$ecret, administrator\n" +
+		"LINE 2: PASSWORD 'Top$ecret'\n" +
+		"         ^\n" +
+		"metis: hide end\n" +
+		"first two then lines\n" +
+		"no newline Top$ecr"
+	want := "<hidden> outside the markers, also inside x<hidden>x\n" +
+		"getenv: <hidden>\r\n" +
+		"user <hidden>, password <hidden>, administrator\n" +
+		"LINE 2: <sources.sql text hidden>\n" +
+		"first <hidden> then <hidden>\n" +
+		"no newline Top$ecr"
+	for _, chunk := range []int{1, 3, 1000} {
+		if got := feed(h, in, chunk); got != want {
+			t.Errorf("chunk %d:\n got %q\nwant %q", chunk, got, want)
+		}
+	}
+	// No file at all: values only.
+	if got := feed(New().WithValues("s3cr3t"), "a s3cr3t b\n", 2); got != "a <hidden> b\n" {
+		t.Errorf("values only: got %q", got)
+	}
+	// Markers still work when a value is part of them.
+	if got := feed(New().WithValues("hide"), "metis: hide begin x\nhide\nmetis: hide end\n", 5); got != "<hidden>\n" {
+		t.Errorf("value in a marker: got %q", got)
+	}
+}
+
+func TestWriterLongLineValue(t *testing.T) {
+	secret := "TOPSECRET-VALUE"
+	h := New().WithValues(secret)
+	long := strings.Repeat("x ", MaxLine)
+	var in, want strings.Builder
+	for k := range 40 {
+		pad := strings.Repeat(" ", k)
+		in.WriteString(long + pad + secret + " " + long + "\n")
+		want.WriteString(long + pad + Hidden + " " + long + "\n")
+	}
+	for _, chunk := range []int{1000, 4096, 9000} {
+		if got := feed(h, in.String(), chunk); got != want.String() {
+			t.Errorf("chunk %d: value not hidden in a long line", chunk)
+		}
+	}
+}
+
 func TestWrap(t *testing.T) {
 	got := Wrap("sources.my env.sql", ".read 'x'\n")
 	want := ".print metis: hide begin sources.my_env.sql\n" +

@@ -47,6 +47,11 @@ type Engine struct {
 	Bin     string // bin/duckdb
 	ExtDir  string // extensions/, the extension_directories entry
 	RepoDir string // extension_repositories/, trust files of user-provided repositories
+
+	// Env holds NAME=value entries added to the environment of every
+	// process the engine starts, after Environ: the decrypted secrets of
+	// the workspace (internal/secret).
+	Env []string
 }
 
 // Locate finds the distribution folder: METIS_HOME if set, otherwise the
@@ -143,10 +148,10 @@ func (e *Engine) Command(ctx context.Context, dir string, args ...string) *exec.
 
 // command is the one place an engine process is made, so every duckdb
 // metis starts gets the same process setup (on Windows a hidden console of
-// its own) and the same environment.
+// its own) and the same environment: Environ of metis's own, plus Env.
 func (e *Engine) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, e.Bin, args...)
-	cmd.Env = Environ(os.Environ())
+	cmd.Env = append(Environ(os.Environ()), e.Env...)
 	prepare(cmd)
 	return cmd
 }

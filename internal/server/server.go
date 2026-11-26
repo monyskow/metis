@@ -77,6 +77,9 @@ type Options struct {
 	StartTimeout time.Duration // until the API answers; 0 = DefaultStartTimeout
 	StopTimeout  time.Duration // graceful stop before kill; 0 = DefaultStopTimeout
 	Log          io.Writer     // engine stdout and stderr; nil = discarded
+	// Hide lists values replaced by redact.Hidden in everything the engine
+	// prints (Log and errors): the secrets it gets in its environment.
+	Hide []string
 
 	// Database is the database file attached as DatabaseName, absolute or
 	// relative to the current folder; "" = an in-memory database. DuckDB
@@ -493,7 +496,10 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	// Everything the engine prints passes the redact writers first, so the
 	// text of the sources and SQL files reaches neither Log nor the tails
 	// exitError quotes. They are read again on every start, as they may
-	// have changed since the last one.
+	// have changed since the last one. The values in Options.Hide are
+	// hidden in all of it. The step markers are looked for in the output
+	// before it is hidden, so a short value cannot cut one apart; steps
+	// prints nothing.
 	var files []redact.File
 	if s.sources != "" {
 		files = append(files, redact.File{Label: s.sources, Path: filepath.Join(s.root, s.sources)})
@@ -501,10 +507,10 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	for _, f := range s.sql {
 		files = append(files, redact.File{Label: f.label, Path: f.path})
 	}
-	hide := redact.New(files...)
-	hideOut := hide.Writer(io.MultiWriter(p.stdout, p.steps, out))
+	hide := redact.New(files...).WithValues(s.opt.Hide...)
+	hideOut := hide.Writer(io.MultiWriter(p.stdout, out))
 	hideErr := hide.Writer(io.MultiWriter(p.stderr, out))
-	cmd.Stdout, cmd.Stderr = hideOut, hideErr
+	cmd.Stdout, cmd.Stderr = io.MultiWriter(p.steps, hideOut), hideErr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		pcancel()

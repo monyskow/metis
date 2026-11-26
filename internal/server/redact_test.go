@@ -120,6 +120,45 @@ func TestRestartHidesSourcesText(t *testing.T) {
 	assertHidden(t, "log", log.String())
 }
 
+// TestStartHidesSecretValues gives the engine secrets in its environment,
+// as cmd/metis does through engine.Engine.Env, and sources.sql prints
+// them. One value is a word of the step markers ("done"): a failed start
+// must still name the step that failed.
+func TestStartHidesSecretValues(t *testing.T) {
+	ws := testWS(t, "-- fake: getenv ERP_PASS\n-- fake: getenv SHORT\n")
+	eng := fakeEngine{env: []string{"ERP_PASS=s3cr3t-value", "SHORT=done"}}
+	var log syncBuffer
+	s, err := Start(context.Background(), eng, ws, Options{Log: &log, Hide: []string{"s3cr3t-value", "done"}})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := s.Restart(context.Background()); err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+	s.Stop()
+	got := log.String()
+	if strings.Contains(got, "s3cr3t") || strings.Contains(got, "done") {
+		t.Errorf("log shows a value:\n%s", got)
+	}
+	// Both starts, stdout and stderr each.
+	if n := strings.Count(got, "ERP_PASS=<hidden>\n"); n != 4 {
+		t.Errorf("ERP_PASS=<hidden> %d times, want 4:\n%s", n, got)
+	}
+	if !strings.Contains(got, "SHORT=<hidden>\n") {
+		t.Errorf("log lacks SHORT=<hidden>:\n%s", got)
+	}
+
+	// "metis: sources done" must be seen for the error to blame setup.sql.
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("setup.sql", []byte("-- fake: fail 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Start(context.Background(), eng, ws, Options{Hide: []string{"done"}, SQL: []string{"setup.sql"}})
+	if err == nil || !strings.HasPrefix(err.Error(), "setup.sql failed") || strings.Contains(err.Error(), "done") {
+		t.Errorf("failed start: %v", err)
+	}
+}
+
 func TestStartFlushesLastLine(t *testing.T) {
 	ws := testWS(t, "SELECT 'TOPSECRET';\n-- fake: partial IO Error: no newline TOPSECRET\n")
 	var log syncBuffer
