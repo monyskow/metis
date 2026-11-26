@@ -13,9 +13,11 @@
 #   - an extension: its repository at the ref in versions.env, its submodules
 #     and its vcpkg.json (with vcpkg_ports/), cross-checked with the version
 #     strings in the binaries (notices_linked).
-#   - metis: the Go standard library (its LICENSE at the go.mod version) and
-#     the modules go list reports for ./cmd/metis, whose texts build.sh
-#     takes from the module cache, which go.sum already verifies.
+#   - metis: the Go standard library (its LICENSE, pinned by GO_LICENSE_TAG
+#     and GO_LICENSE_SHA256 in versions.env) and the modules go list reports
+#     for ./cmd/metis. A module's texts are its LICENSE* and COPYING* files
+#     from the module cache, which go.sum already verifies, or, for a module
+#     without one, a text written by hand in notices/go/ (notices_go_texts).
 # shellcheck shell=bash
 
 # Prints "<file> <url> <component>|<licence>|<shipped in>" per text. The
@@ -75,12 +77,12 @@ notices_downloads() { # duckdb-version
   echo "mssql-LICENSE $gh/hugr-lab/mssql-extension/$MSSQL_REF/LICENSE mssql (mssql-extension $MSSQL_VERSION)|MIT|mssql"
   echo "openssl-$MSSQL_OPENSSL_VERSION-LICENSE.txt $gh/openssl/openssl/openssl-$MSSQL_OPENSSL_VERSION/LICENSE.txt OpenSSL $MSSQL_OPENSSL_VERSION|Apache-2.0|mssql"
   echo "simdutf-LICENSE-MIT $gh/simdutf/simdutf/v$SIMDUTF_VERSION/LICENSE-MIT simdutf $SIMDUTF_VERSION, used under MIT|Apache-2.0 OR MIT|mssql"
+}
 
-  # The Go licence at the go.mod version: some Go installs (Homebrew) have
-  # no LICENSE in GOROOT.
-  local gover
-  gover="$(awk '$1 == "go" { print $2 }' go.mod)"
-  echo "go-LICENSE $gh/golang/go/go$gover/LICENSE Go standard library and runtime|BSD-3-Clause|metis"
+# The Go licence, pinned in versions.env and not per DuckDB version. It is
+# not taken from GOROOT, which some Go installs (Homebrew) ship without it.
+notices_go_license_url() {
+  echo "https://raw.githubusercontent.com/golang/go/$GO_LICENSE_TAG/LICENSE"
 }
 
 # Prints "<extension>|<platform globs>|<text>" per version string an
@@ -97,6 +99,7 @@ notices_linked() {
   echo "excel|linux_*|expat_$EXPAT_VERSION"
   echo "mssql|*|OpenSSL $MSSQL_OPENSSL_VERSION "
   echo "query_farm/httpserver|*|OpenSSL $OPENSSL_VERSION "
+  echo "sqlite_scanner|*|$SQLITE_VERSION"
 }
 
 # Fails unless the core extensions and mssql are the builds versions.env
@@ -140,15 +143,36 @@ notices_check_linked() { # file name platform
   done <<<"$(notices_linked)"
 }
 
+# Prints the licence files of one Go module, one per line: the hand-written
+# notices/go/<module path, "/" as "_">.txt when it exists, else the
+# LICENSE* and COPYING* files at the top of the module. Fails when there is
+# none.
+notices_go_texts() { # module-path version module-dir
+  local own="notices/go/${1//\//_}.txt" f found=0
+  if [ -f "$own" ]; then
+    echo "$own"
+    return 0
+  fi
+  for f in "$3"/LICENSE* "$3"/COPYING*; do
+    [ -f "$f" ] || continue
+    echo "$f"
+    found=1
+  done
+  if [ "$found" = 0 ]; then
+    echo "Go module $1 $2 has no LICENSE* or COPYING* in $3: write its licence text to $own" >&2
+    return 1
+  fi
+}
+
 # Writes the notices file from the downloaded texts in <dir> (the list
-# notices_downloads printed) and the Go module cache. GOOS and GOARCH pick
-# the Go packages.
-notices_write() { # out dir goos goarch list
-  local out="$1" dir="$2" file url rest comp lic where go_lines path ver mdir
+# notices_downloads printed), the Go licence file and the Go module cache.
+# GOOS and GOARCH pick the Go packages.
+notices_write() { # out dir goos goarch list go-license
+  local out="$1" dir="$2" file url rest comp lic where go_lines path ver mdir texts t
   go_lines="$(CGO_ENABLED=0 GOOS="$3" GOARCH="$4" go list -deps \
     -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}} {{.Dir}}{{end}}{{end}}' ./cmd/metis | sort -u)"
   {
-    cat <<'EOF'
+    sed "s/@SQLITE_VERSION@/$SQLITE_VERSION/" <<'EOF'
 # Third-party notices
 
 The metis zip ships `metis`, the DuckDB CLI (`bin/duckdb`), DuckDB
@@ -167,7 +191,7 @@ this folder. The other files here cover:
 
 Not covered by a text:
 
-- SQLite, linked into sqlite_scanner, is in the public domain
+- SQLite @SQLITE_VERSION@, linked into sqlite_scanner, is in the public domain
   (https://sqlite.org/copyright.html).
 - The time zone data of the icu extension comes from the IANA time zone
   database, which is in the public domain.
@@ -186,9 +210,9 @@ itself (MIT) is that repository. The version and the commit are in the
 MariaDB Connector/C and mysql_scanner sections below.
 
 Each section names where its text comes from. Texts are pinned by SHA-256
-in checksums/duckdb-<version>.sha256 of the metis repository; the texts
-of the Go modules come from the module cache that built metis (go.sum pins
-the modules).
+in checksums/duckdb-<version>.sha256 of the metis repository, the Go
+licence in versions.env; the texts of the Go modules come from the module
+cache that built metis (go.sum pins the modules) or from notices/go/.
 
 ## Contents
 
@@ -199,6 +223,7 @@ EOF
       IFS='|' read -r comp lic where <<<"$rest"
       echo "| $comp | $lic | $where |"
     done <<<"$5"
+    echo "| Go standard library and runtime | BSD-3-Clause | metis |"
     while read -r path ver mdir; do
       [ -n "$path" ] || continue
       echo "| Go module $path $ver | see its text | metis |"
@@ -208,14 +233,15 @@ EOF
       IFS='|' read -r comp lic where <<<"$rest"
       _notices_section "$comp" "$lic" "$where" "$url" "$dir/$file"
     done <<<"$5"
+    _notices_section "Go standard library and runtime" BSD-3-Clause metis \
+      "$(notices_go_license_url)" "$6"
     while read -r path ver mdir; do
       [ -n "$path" ] || continue
-      if [ ! -f "$mdir/LICENSE" ]; then
-        echo "Go module $path $ver has no LICENSE in $mdir: add its notice by hand" >&2
-        return 1
-      fi
-      _notices_section "Go module $path $ver" "see the text" metis \
-        "LICENSE of the module, https://pkg.go.dev/$path@$ver?tab=licenses" "$mdir/LICENSE"
+      texts="$(notices_go_texts "$path" "$ver" "$mdir")"
+      while read -r t; do
+        _notices_section "Go module $path $ver ($(basename "$t"))" "see the text" metis \
+          "$(basename "$t") of the module, https://pkg.go.dev/$path@$ver?tab=licenses" "$t"
+      done <<<"$texts"
     done <<<"$go_lines"
   } >"$out"
 }
@@ -226,8 +252,10 @@ _notices_section() { # component licence where source file
     *.cpp) text="$(sed -n '1,/\*\//p' "$5")" ;;
     *) text="$(cat "$5")" ;;
   esac
-  if grep -q "^$fence" <<<"$text"; then
-    echo "$5 contains a code fence, which would break the notices file" >&2
+  # A line that opens or closes a fence (up to 3 spaces, then ``` or ~~~)
+  # would end the outer fence early.
+  if grep -Eq '^ {0,3}(`{3,}|~{3,})' <<<"$text"; then
+    echo "$5 contains a Markdown code fence, which would break the notices file" >&2
     return 1
   fi
   printf '\n## %s\n\nLicence: %s. Shipped in: %s.\nSource: %s\n\n%stext\n%s\n%s\n' \

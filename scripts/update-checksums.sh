@@ -7,7 +7,9 @@
 # It also checks that trust/query_farm.duckdb_extension.repo.json holds the
 # keys the Query.Farm repository publishes, that the extensions are the
 # builds versions.env names, and that they link the library versions
-# scripts/lib/notices.sh lists (notices_linked).
+# scripts/lib/notices.sh lists (notices_linked). Through gh it also checks
+# DATABASE_CONNECTOR_REF (the submodule at each scanner ref) and MSSQL_REF
+# (the commit of the MSSQL_VERSION tag).
 # The texts for LICENSES/THIRD_PARTY_NOTICES.md (notices_downloads) are
 # pinned under "notices/". When the DuckDB pin, an extension, a vcpkg
 # dependency of an extension or a Go module changes, review that list and
@@ -61,6 +63,25 @@ if [ "$USE_GH" = 1 ]; then
   fi
 else
   echo "--no-gh: CLI archives are not compared with the GitHub release digests" >&2
+fi
+
+# The refs the binaries do not show, from GitHub.
+if [ "$USE_GH" = 1 ]; then
+  for repo in duckdb-sqlite:$SQLITE_SCANNER_REF duckdb-postgres:$POSTGRES_SCANNER_REF duckdb-mysql:$MYSQL_SCANNER_REF; do
+    got="$(gh api "repos/duckdb/${repo%%:*}/contents/database-connector?ref=${repo#*:}" --jq .sha)"
+    if [ "$got" != "$DATABASE_CONNECTOR_REF" ]; then
+      echo "duckdb/${repo%%:*} at ${repo#*:} uses database-connector $got, versions.env has DATABASE_CONNECTOR_REF=$DATABASE_CONNECTOR_REF" >&2
+      exit 1
+    fi
+  done
+  got="$(gh api "repos/hugr-lab/mssql-extension/commits/$MSSQL_VERSION" --jq .sha)"
+  if [ "$got" != "$MSSQL_REF" ]; then
+    echo "hugr-lab/mssql-extension $MSSQL_VERSION is $got, versions.env has MSSQL_REF=$MSSQL_REF" >&2
+    exit 1
+  fi
+  echo "DATABASE_CONNECTOR_REF and MSSQL_REF match GitHub" >&2
+else
+  echo "--no-gh: DATABASE_CONNECTOR_REF and MSSQL_REF are not checked" >&2
 fi
 
 get() { # url dest

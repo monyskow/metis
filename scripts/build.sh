@@ -208,12 +208,23 @@ while read -r file url; do
   want="$(pinned licenses "$file")"
   fetch "$url" "$LICENSE_CACHE/$file" "$want"
 done <<<"$licenses"
-NOTICES_CACHE="build/cache/$DUCKDB_VERSION/notices"
-notices="$(notices_downloads "$DUCKDB_VERSION")"
+# The notices texts are always verified. A trial build (VERIFY=0) has no
+# reviewed list of its own, so it takes the pinned DuckDB's list and values.
+NOTICES_VERSION="$DUCKDB_VERSION"
+[ "$VERIFY" = 1 ] || NOTICES_VERSION="$DUCKDB_PIN"
+NOTICES_SUMS="$(duckdb_checksum_file "$NOTICES_VERSION")"
+NOTICES_CACHE="build/cache/$NOTICES_VERSION/notices"
+notices="$(notices_downloads "$NOTICES_VERSION")"
 while read -r file url _; do
-  want="$(pinned notices "$file")"
+  want="$(duckdb_checksum "$NOTICES_SUMS" notices "$file")"
+  if [ -z "$want" ]; then
+    echo "no checksum for notices/$file in $NOTICES_SUMS: run scripts/update-checksums.sh $NOTICES_VERSION" >&2
+    exit 1
+  fi
   fetch "$url" "$NOTICES_CACHE/$file" "$want"
 done <<<"$notices"
+GO_LICENSE="build/cache/go/$GO_LICENSE_TAG/LICENSE"
+fetch "$(notices_go_license_url)" "$GO_LICENSE" "$GO_LICENSE_SHA256"
 if [ "$(sha256 trust/query_farm.duckdb_extension.repo.json)" != "$QUERY_FARM_TRUST_SHA256" ]; then
   echo "trust/query_farm.duckdb_extension.repo.json does not match QUERY_FARM_TRUST_SHA256 in versions.env" >&2
   exit 1
@@ -260,7 +271,7 @@ fi
 if [ "$VERIFY" = 1 ]; then
   notices_check_refs "$EXT" "$PLATFORM"
 else
-  echo "WARNING: LICENSES/THIRD_PARTY_NOTICES.md lists the builds pinned in versions.env, not reviewed for $DUCKDB_VERSION" >&2
+  echo "WARNING: LICENSES/THIRD_PARTY_NOTICES.md lists the builds of DuckDB $DUCKDB_PIN, not reviewed for $DUCKDB_VERSION" >&2
 fi
 cp trust/query_farm.duckdb_extension.repo.json "$OUT/extension_repositories/"
 mkdir -p "$OUT/LICENSES"
@@ -271,7 +282,7 @@ cp "$UI_CACHE/LICENSE.md" "$OUT/LICENSES/duck-ui-LICENSE.md"
 # Fonts bundled by Duck-UI.
 cp "$UI_DIST/fonts/LICENSE-Inter.txt" "$UI_DIST/fonts/LICENSE-JetBrainsMono.txt" "$OUT/LICENSES/"
 # Everything else linked into metis, bin/duckdb and the extensions.
-notices_write "$OUT/LICENSES/THIRD_PARTY_NOTICES.md" "$NOTICES_CACHE" "$GOOS" "$ARCH" "$notices"
+notices_write "$OUT/LICENSES/THIRD_PARTY_NOTICES.md" "$NOTICES_CACHE" "$GOOS" "$ARCH" "$notices" "$GO_LICENSE"
 
 LDFLAGS="-s -w -X main.version=$VERSION"
 LDFLAGS="$LDFLAGS -X github.com/monyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
