@@ -651,7 +651,14 @@ Scheduler or with redirected stdin it never waits.
      start metis serve with a higher -max-rows." Any other check answer, an
      error or a timeout lets the query pass unchanged, with only the byte
      cap. Side effects of the subquery: duplicate column names come back
-     as `a`, `a_1`; an inner `ORDER BY` keeps its order. 100M rows, narrow
+     as `a`, `a_1`; an inner `ORDER BY` keeps its order; a DuckDB error
+     (binder, catalog, conversion) says `LINE 2:` for the user's line 1,
+     one higher because of the added `SELECT * FROM (` line, with the same
+     line text and caret column (checked on 2.0.1). The proxy holds each
+     limited answer in memory, up to the byte cap (256 MB by default):
+     `rows` comes at the end of the JSONCompact body, so it must see the end
+     before it picks 200 or 500. Concurrent queries from several tabs each
+     hold their own. 100M rows, narrow
      or wide, now fail in under a second, and the engine answers at once
      after. The check costs one more round trip, about 0.6 ms: 510
      `DESCRIBE`s at catalog load went from 0.3 to 0.6 s in

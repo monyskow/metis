@@ -373,7 +373,8 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   `COPY (SELECT ...) TO 'data/out/x.parquet'`. To enforce the row limit,
   metis runs a query that DuckDB reads as one SELECT as
   `SELECT * FROM (<query>) LIMIT 100001`; duplicate column names then come
-  back as `a`, `a_1`. `metis run` never changes your SQL.
+  back as `a`, `a_1`, and error messages give line numbers one higher
+  (`LINE 2` for your line 1). `metis run` never changes your SQL.
 - A query cannot be cancelled from the UI. Type `r` and Enter in the
   terminal to restart DuckDB: the running query ends, `sources.sql` and
   the `-sql` files run again, an in-memory database starts empty, temp
