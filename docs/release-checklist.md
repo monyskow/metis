@@ -53,5 +53,14 @@ release, review the list in `scripts/lib/notices.sh` and the versions in
 `scripts/update-checksums.sh <version>`. It fails when an extension build
 or a linked library version no longer matches `versions.env`, but it
 cannot notice a newly added library. Check that the notices file is in the
-zip and flag any licence that is not permissive (mysql_scanner links
-MariaDB Connector/C under LGPL-2.1-or-later).
+zip and flag any licence that is not permissive.
+
+Blockers. Do not publish a release while either is open:
+
+- The release ships `mysql_scanner` but not its corresponding sources.
+  Upstream publishes that binary under LGPL-2.1 because it links MariaDB
+  Connector/C statically. The release must carry the connector source with
+  DuckDB's vcpkg port and patches, and the duckdb-mysql source at the
+  pinned ref (follow-up issue). Otherwise drop `mysql_scanner` from the zip.
+- The npm packages bundled in the Duck-UI build (among them duckdb-wasm)
+  have no notices yet (`THIRD_PARTY_NOTICES.md` says so).

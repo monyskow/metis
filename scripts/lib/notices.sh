@@ -21,8 +21,9 @@
 # shellcheck shell=bash
 
 # Prints "<file> <url> <component>|<licence>|<shipped in>" per text. The
-# texts are pinned under "notices/" in the checksum file. A .cpp file is a
-# source whose leading comment holds the licence (only that is used).
+# texts are pinned under "notices/" in the checksum file. A .c or .cpp file
+# is a source whose leading comment holds the licence (only that is used); a
+# README.md contributes only its "## License" section.
 notices_downloads() { # duckdb-version
   local d="https://raw.githubusercontent.com/duckdb/duckdb/$1"
   local t="$d/third_party" gh=https://raw.githubusercontent.com
@@ -64,10 +65,22 @@ notices_downloads() { # duckdb-version
 
   echo "duckdb-sqlite-LICENSE $gh/duckdb/duckdb-sqlite/$SQLITE_SCANNER_REF/LICENSE sqlite_scanner (duckdb-sqlite ${SQLITE_SCANNER_REF:0:10})|MIT|sqlite_scanner"
   echo "duckdb-postgres-LICENSE $gh/duckdb/duckdb-postgres/$POSTGRES_SCANNER_REF/LICENSE postgres_scanner (duckdb-postgres ${POSTGRES_SCANNER_REF:0:10})|MIT|postgres_scanner"
-  echo "duckdb-mysql-LICENSE $gh/duckdb/duckdb-mysql/$MYSQL_SCANNER_REF/LICENSE mysql_scanner (duckdb-mysql ${MYSQL_SCANNER_REF:0:10})|MIT|mysql_scanner"
+  echo "duckdb-mysql-LICENSE $gh/duckdb/duckdb-mysql/$MYSQL_SCANNER_REF/LICENSE mysql_scanner source (duckdb-mysql ${MYSQL_SCANNER_REF:0:10})|MIT (source)|mysql_scanner"
+  # Upstream publishes the mysql_scanner binary under LGPL-2.1, because it
+  # links libmariadb statically.
+  echo "duckdb-mysql-README.md $gh/duckdb/duckdb-mysql/$MYSQL_SCANNER_REF/README.md mysql_scanner binary (duckdb-mysql ${MYSQL_SCANNER_REF:0:10} README, License)|LGPL-2.1 (binary)|mysql_scanner"
   echo "database-connector-LICENSE $gh/duckdb/database-connector/$DATABASE_CONNECTOR_REF/LICENSE database-connector ${DATABASE_CONNECTOR_REF:0:10}|MIT|sqlite_scanner, postgres_scanner, mysql_scanner"
   echo "libpq-COPYRIGHT $gh/postgres/postgres/REL_${LIBPQ_VERSION//./_}/COPYRIGHT libpq $LIBPQ_VERSION|PostgreSQL|postgres_scanner"
   echo "mariadb-connector-c-COPYING.LIB $gh/mariadb-corporation/mariadb-connector-c/v$MARIADB_CONNECTOR_C_VERSION/COPYING.LIB MariaDB Connector/C $MARIADB_CONNECTOR_C_VERSION|LGPL-2.1-or-later|mysql_scanner"
+  # Parts of libmariadb (ma_charset.c, mariadb_lib.c, ma_stmt_codec.c and
+  # others) come from PHP's mysqlnd under the PHP License 3.01, which wants
+  # its text and an acknowledgment (in the notices intro) with binaries.
+  echo "php-LICENSE $gh/php/php-src/php-8.3.0/LICENSE PHP code in MariaDB Connector/C (PHP License 3.01, text from php-src php-8.3.0)|PHP-3.01|mysql_scanner"
+  # Dynamic columns (WITH_DYNCOL, on by default) are BSD-2-Clause. The
+  # GPL-2.0 parsec plugin and the BSD gssapi and remote_io plugins are off
+  # in the duckdb-mysql port (vcpkg_ports/libmariadb/portfile.cmake); check
+  # that when the port changes.
+  echo "mariadb_dyncol.c $gh/mariadb-corporation/mariadb-connector-c/v$MARIADB_CONNECTOR_C_VERSION/libmariadb/mariadb_dyncol.c MariaDB Connector/C dynamic columns (libmariadb/mariadb_dyncol.c)|BSD-2-Clause|mysql_scanner"
   echo "zlib-$MYSQL_ZLIB_VERSION-LICENSE $gh/madler/zlib/v$MYSQL_ZLIB_VERSION/LICENSE zlib $MYSQL_ZLIB_VERSION|Zlib|mysql_scanner"
   echo "duckdb-excel-LICENSE $gh/duckdb/duckdb-excel/$EXCEL_REF/LICENSE excel (duckdb-excel ${EXCEL_REF:0:10})|MIT|excel"
   echo "duckdb-excel-numformat-LICENSE $gh/duckdb/duckdb-excel/$EXCEL_REF/src/excel/numformat/LICENSE number formats from Apache OpenOffice (duckdb-excel src/excel/numformat)|Apache-2.0|excel"
@@ -205,9 +218,13 @@ MariaDB Connector/C, linked statically into mysql_scanner, is under the
 GNU Lesser General Public License 2.1 or later. Its source is
 https://github.com/mariadb-corporation/mariadb-connector-c at the tag
 v<version>, built with the vcpkg port and patches in vcpkg_ports/libmariadb
-of https://github.com/duckdb/duckdb-mysql. The source of mysql_scanner
-itself (MIT) is that repository. The version and the commit are in the
-MariaDB Connector/C and mysql_scanner sections below.
+of https://github.com/duckdb/duckdb-mysql. That repository publishes the
+mysql_scanner source under MIT and the mysql_scanner binary under the
+LGPL v2.1 (the License section of its README, below). The version and the
+commit are in the MariaDB Connector/C and mysql_scanner sections below.
+
+This product includes PHP software, freely available from
+<http://www.php.net/software/>
 
 Each section names where its text comes from. Texts are pinned by SHA-256
 in checksums/duckdb-<version>.sha256 of the metis repository, the Go
@@ -249,7 +266,8 @@ EOF
 _notices_section() { # component licence where source file
   local text fence='```'
   case "$5" in
-    *.cpp) text="$(sed -n '1,/\*\//p' "$5")" ;;
+    *.c | *.cpp) text="$(sed -n '1,/\*\//p' "$5")" ;;
+    *README.md) text="$(awk '/^## /{on = ($0 == "## License")} on' "$5")" ;;
     *) text="$(cat "$5")" ;;
   esac
   # A line that opens or closes a fence (up to 3 spaces, then ``` or ~~~)
