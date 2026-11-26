@@ -32,16 +32,19 @@ import (
 //	-- fake: copy <src> <dst>        (copy a file, e.g. over sources.sql)
 //	-- fake: samesize data/raw/x.parquet (rewrite, same size and mtime)
 //	-- fake: dumpstdin <file>        (copy the received stdin to <file>)
+//	-- fake: getenv NAME             ("NAME=<value>" on stdout and on stderr)
 //	-- fake: record <file>           (append "name startNs endNs" at exit)
 //	-- fake: fail 3                  (exit with code 3)
 //	-- fake: sqlerror 4 <text>       (stderr: a DuckDB error quoting LINE 4: <text>, exit 1)
 const fakeEnv = "METIS_FAKE_DUCKDB"
 
-type fakeEngine struct{}
+// fakeEngine adds env to the environment of the processes it starts, as
+// engine.Engine does with its Env.
+type fakeEngine struct{ env []string }
 
-func (fakeEngine) Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
+func (f fakeEngine) Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestHelperProcess$"}, args...)...)
-	cmd.Env = append(os.Environ(), fakeEnv+"=1")
+	cmd.Env = append(append(os.Environ(), fakeEnv+"=1"), f.env...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
@@ -208,6 +211,9 @@ func runFake() int {
 			if b, err := os.ReadFile(src); err == nil {
 				_ = os.WriteFile(dst, b, 0o644)
 			}
+		case "getenv":
+			fmt.Printf("%s=%s\n", arg, os.Getenv(arg))
+			fmt.Fprintf(os.Stderr, "%s=%s\n", arg, os.Getenv(arg))
 		case "dumpstdin":
 			_ = os.WriteFile(arg, in, 0o644)
 		case "record":

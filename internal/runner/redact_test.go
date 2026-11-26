@@ -39,6 +39,37 @@ func TestRunHidesSourcesTextInErrors(t *testing.T) {
 	}
 }
 
+// TestRunHidesSecretValues gives the engine a secret in its environment, as
+// cmd/metis does through engine.Engine.Env, and a script prints it.
+func TestRunHidesSecretValues(t *testing.T) {
+	t.Parallel()
+	const value = "s3cr3t-Válue"
+	ws := testWS(t, map[string]string{
+		"scripts/10_a.sql": "-- fake: getenv ERP_PASS\n-- fake: sqlerror 3 PASSWORD '" + value + "'\n",
+	})
+	var out strings.Builder
+	eng := fakeEngine{env: []string{"ERP_PASS=" + value}}
+	rep, err := Run(t.Context(), eng, ws, Options{Out: &out, Hide: []string{value}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := readFile(t, filepath.Join(ws.Root, rep.Log))
+	report := readFile(t, rep.Path())
+	for name, s := range map[string]string{"stdout": out.String(), "log": log, "report": report} {
+		if strings.Contains(s, value) || strings.Contains(s, "s3cr3t") {
+			t.Errorf("%s shows the value:\n%s", name, s)
+		}
+	}
+	// The variable reached the engine (stdout and stderr both pass the
+	// Writer), and its value is hidden even in a script's own error.
+	if strings.Count(log, "[10_a] ERP_PASS=<hidden>\n") != 2 {
+		t.Errorf("log lacks ERP_PASS=<hidden> twice:\n%s", log)
+	}
+	if !strings.Contains(log, "[10_a] LINE 3: PASSWORD '<hidden>'") {
+		t.Errorf("log lacks the hidden value in the script error:\n%s", log)
+	}
+}
+
 func TestRunKeepsScriptTextInErrors(t *testing.T) {
 	t.Parallel()
 	ws := testWS(t, map[string]string{

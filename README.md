@@ -186,6 +186,63 @@ ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
   run SQL in that DuckDB (a script, or the browser UI of `metis serve`)
   can `SELECT getenv('ERP_PASS')`.
 
+### Stored secrets: `metis secret`
+
+Instead of setting the variable yourself, let metis keep the value. The
+SQL stays the same (`PASSWORD getenv('ERP_PASS')`).
+
+```sh
+metis secret set ERP_PASS -w /srv/etl/shop    # asks twice, nothing echoed
+metis secret list -w /srv/etl/shop            # names and status, never values
+metis secret rm ERP_PASS -w /srv/etl/shop
+printf '%s\n' "$PASS" | metis secret set ERP_PASS   # not a terminal: reads stdin
+```
+
+- The values live in `secrets.json` in the workspace. `metis init` adds
+  `secrets.json*` to `.gitignore`; in a git repository that does not
+  ignore it, `secret set` warns. If git already tracks it, run
+  `git rm --cached secrets.json` and commit; values committed before stay
+  in the history. How they are kept depends on the system:
+
+  | System | Stored as |
+  |---|---|
+  | Windows | encrypted with DPAPI for the current Windows user |
+  | macOS | encrypted (AES-256-GCM) with a random key kept in the login Keychain |
+  | Linux and others | not encrypted, file mode 0600 (`secret set` says so) |
+
+- `metis run` and `metis serve` decrypt them and give them to DuckDB as
+  environment variables. `serve` reads them once at start: after a
+  `secret set`, start `metis serve` again.
+- A variable of the same name in the environment wins over the stored
+  value. `secret set` warns about it, and `secret list` and `metis doctor`
+  show `environment` for that name. An empty variable (`ERP_PASS=`) counts
+  as unset: the stored value is used.
+- The values are replaced by `<hidden>` in everything the engine prints:
+  the terminal, the run log and error messages, also inside words. Query
+  results in the browser UI are not touched. A value shorter than 4
+  characters (or such a line of a multi-line value) is not hidden, as it
+  would cut all output apart; `secret set` warns about it. Blank lines of
+  a value are not hidden either.
+- A value that cannot be decrypted stops `run` and `serve` with exit code
+  2 and `secret NAME cannot be decrypted: ...`. That happens when another
+  user runs metis on the workspace, or when the workspace was copied to
+  another machine: run `metis secret set NAME` again there, as the user
+  that runs the jobs. `metis doctor` lists such names as `CANNOT DECRYPT`.
+- Names are upper case environment variable names (`A-Z`, `0-9`, `_`).
+  `METIS_*` and the variables metis takes away from the engine
+  (`DUCKDB_PAGER` and the like) are refused.
+- Over SSH on macOS the login Keychain may be locked: run
+  `security unlock-keychain` first. A locked Keychain is exit code 1, not
+  2: setting the value again does not help.
+- Windows Task Scheduler: set the secret while logged on as the account
+  the task runs as. A task with "Run whether user is logged on or not"
+  and a stored password should be able to decrypt. "Do not store
+  password" (S4U) most likely cannot, as DPAPI then has no key for the
+  user. Neither is tested yet.
+- Same limit as above: SQL in that engine can still
+  `SELECT getenv('ERP_PASS')`. This protects the value on disk, not from
+  SQL.
+
 ## Scheduled runs
 
 `metis run` is made for cron and the Windows Task Scheduler. What to know
@@ -210,7 +267,9 @@ first:
   only that user can read (`chmod 600`) and source it in the wrapper. Task
   Scheduler has no per-task variables: set them as user variables of the
   account the task runs as (`setx ERP_PASS ...` as that user, or System
-  Properties, Environment Variables).
+  Properties, Environment Variables). Or store them with
+  [`metis secret`](#stored-secrets-metis-secret) as that user: then the
+  job needs no variables at all.
 - **No overlap protection.** If a run is still going when the next one is
   due, both run. Space the schedule out, or use a lock (below).
 - **No log cleanup.** Old logs stay in `logs/` until you delete them.

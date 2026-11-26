@@ -35,6 +35,10 @@ type Options struct {
 	Stages   []int    // only these stages; empty = all
 	Paths    []string // only these scripts; empty = scripts/*.sql
 	Out      io.Writer
+	// Hide lists values replaced by redact.Hidden in all engine output,
+	// stdout, the log, everywhere: the secrets the engine gets in its
+	// environment.
+	Hide []string
 
 	ToolVersion   string
 	DuckDBVersion string
@@ -206,6 +210,7 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 		sink:    sink{lineout.NewSink(io.MultiWriter(opt.Out, logFile))},
 		par:     opt.Parallel,
 		walk:    opt.snapshot,
+		hide:    opt.Hide,
 	}
 	if r.walk == nil {
 		r.walk = (*workspace.Workspace).SnapshotData
@@ -249,6 +254,7 @@ type run struct {
 	sink    sink
 	par     int
 	walk    func(*workspace.Workspace) (workspace.Snapshot, error)
+	hide    []string // Options.Hide
 }
 
 // stage runs one stage. before is the snapshot of data/ taken at the end of
@@ -332,7 +338,7 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	if r.sources != "" {
 		files = append(files, redact.File{Label: r.sources, Path: filepath.Join(r.ws.Root, r.sources)})
 	}
-	hide := redact.New(files...).Writer(out)
+	hide := redact.New(files...).WithValues(r.hide...).Writer(out)
 	cmd := r.eng.Command(ctx, r.ws.Root)
 	cmd.Stdin = strings.NewReader(r.input(s))
 	cmd.Stdout, cmd.Stderr = hide, hide

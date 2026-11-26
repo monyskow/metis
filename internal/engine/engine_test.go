@@ -217,3 +217,20 @@ func TestCommandEnv(t *testing.T) {
 		t.Error("engine env keeps DUCKDB_PAGER")
 	}
 }
+
+func TestCommandExtraEnv(t *testing.T) {
+	e, err := New(fakeHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Env = []string{"ERP_PASS=from-store"}
+	got := e.Command(t.Context(), "").Env
+	if len(got) == 0 || got[len(got)-1] != "ERP_PASS=from-store" {
+		t.Errorf("engine env does not end with Env: %q", got)
+	}
+	// Version, Platform and doctor's checks start the engine through the
+	// same place.
+	if v := e.command(t.Context(), "-version").Env; v[len(v)-1] != "ERP_PASS=from-store" {
+		t.Error("command() lacks Env")
+	}
+}

@@ -34,6 +34,7 @@ import (
 //	-- fake: hang                  (ignore end of stdin; only a kill ends it)
 //	-- fake: pids <file>           (append the pid)
 //	-- fake: dumpstdin <file>      (append every stdin line)
+//	-- fake: getenv NAME           ("NAME=<value>" on stdout and on stderr)
 //
 // It must be started with fakeFlag (from Repositories) as its last
 // argument and no database file on the command line, and stdin must start
@@ -56,13 +57,15 @@ const (
 	fakeNoForbidEnv = "METIS_FAKE_NOFORBID"
 )
 
-type fakeEngine struct{}
+// fakeEngine adds env to the environment of the processes it starts, as
+// engine.Engine does with its Env.
+type fakeEngine struct{ env []string }
 
 func (fakeEngine) Repositories() (flag, sql string) { return fakeFlag, fakeFirst + "\n" }
 
-func (fakeEngine) Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
+func (f fakeEngine) Command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestHelperProcess$"}, args...)...)
-	cmd.Env = append(os.Environ(), fakeEnv+"=1")
+	cmd.Env = append(append(os.Environ(), fakeEnv+"=1"), f.env...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
@@ -138,6 +141,9 @@ func runFake() int {
 					fmt.Fprintln(os.Stderr, "Catalog Error: boom")
 					code, _ := strconv.Atoi(arg)
 					return code
+				case "getenv":
+					fmt.Printf("%s=%s\n", arg, os.Getenv(arg))
+					fmt.Fprintf(os.Stderr, "%s=%s\n", arg, os.Getenv(arg))
 				case "stderr":
 					fmt.Fprintln(os.Stderr, arg)
 				case "sqlerror":
