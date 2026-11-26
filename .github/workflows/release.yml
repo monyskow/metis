@@ -2,8 +2,9 @@ name: release
 
 # Builds the distribution natively on each platform and checks it: doctor,
 # a run of examples/shop, the tests against the real DuckDB, and the offline
-# UI check. A tag v* also publishes a draft GitHub release with the zips and
-# SHA256SUMS; pull requests and manual runs only keep them as artifacts.
+# UI check. A tag v* also publishes a draft GitHub release with the zips,
+# the mysql_scanner source archive and SHA256SUMS; pull requests and manual
+# runs only keep them as artifacts.
 on:
   push:
     tags: ["v*"]
@@ -156,11 +157,32 @@ jobs:
             done
           fi
           ls -l "$NAME.zip"
+          # mysql_scanner links MariaDB Connector/C (LGPL-2.1), so its
+          # source ships with it: LICENSES/sources/ in the zip and the
+          # archive build.sh writes next to the folder, a release asset
+          # (scripts/lib/sources.sh). Every platform builds the same
+          # archive; linux_amd64 uploads it.
+          if [ -n "$(find "$NAME" -name mysql_scanner.duckdb_extension)" ]; then
+            ls "$NAME"/LICENSES/sources/mariadb-connector-c-*.tar.gz "$NAME"/LICENSES/sources/README.md >/dev/null ||
+              { echo "::error::$NAME ships mysql_scanner without LICENSES/sources"; exit 1; }
+            ver="${NAME#metis-}"
+            src="metis-${ver%-"$PLATFORM"}-mysql_scanner-sources"
+            [ -s "$src.tar.gz" ] || { echo "::error::no dist/$src.tar.gz"; exit 1; }
+            ls -l "$src.tar.gz"
+            echo "SOURCES=$src" >>"$GITHUB_ENV"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.NAME }}
           path: dist/${{ env.NAME }}.zip
           compression-level: 0 # already a zip
+          if-no-files-found: error
+      - if: matrix.platform == 'linux_amd64' && env.SOURCES != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SOURCES }}
+          path: dist/${{ env.SOURCES }}.tar.gz
+          compression-level: 0 # already compressed
           if-no-files-found: error
 
   # Checks what users download: the zip from build, unzipped on a runner
@@ -278,7 +300,11 @@ jobs:
         with:
           pattern: metis-*
           merge-multiple: true
-      - run: sha256sum metis-*.zip | tee SHA256SUMS
+      - run: |
+          files=(metis-*.zip)
+          src=(metis-*-mysql_scanner-sources.tar.gz)
+          if [ -e "${src[0]}" ]; then files+=("${src[@]}"); fi
+          sha256sum "${files[@]}" | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: SHA256SUMS
@@ -300,10 +326,36 @@ jobs:
         with:
           name: SHA256SUMS
       - run: sha256sum -c SHA256SUMS
+      # A zip that ships mysql_scanner must carry LICENSES/sources/, and the
+      # release the source archive (LGPL-2.1, see
+      # LICENSES/THIRD_PARTY_NOTICES.md). 7-Zip may store \ in paths.
+      - name: Check the mysql_scanner sources
+        run: |
+          need=0
+          for z in metis-*.zip; do
+            list="$(zipinfo -1 "$z")"
+            if grep -Eq '(^|[/\\])mysql_scanner\.duckdb_extension$' <<<"$list"; then
+              need=1
+              grep -Eq '[/\\]LICENSES[/\\]sources[/\\]mariadb-connector-c-[^/\\]+\.tar\.gz$' <<<"$list" ||
+                { echo "::error::$z ships mysql_scanner without LICENSES/sources"; exit 1; }
+            fi
+          done
+          src=(metis-*-mysql_scanner-sources.tar.gz)
+          if [ "$need" = 1 ] && { [ "${#src[@]}" != 1 ] || [ ! -s "${src[0]}" ]; }; then
+            echo "::error::the zips ship mysql_scanner, but there is not exactly one metis-*-mysql_scanner-sources.tar.gz"
+            exit 1
+          fi
+          if [ -e "${src[0]}" ]; then
+            tar -tzf "${src[0]}" | grep -q '/mariadb-connector-c-[^/]*\.tar\.gz$' ||
+              { echo "::error::${src[0]} has no MariaDB Connector/C source"; exit 1; }
+            grep -q "  ${src[0]}\$" SHA256SUMS ||
+              { echo "::error::${src[0]} is not in SHA256SUMS"; exit 1; }
+          fi
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob # the source archive exists only with mysql_scanner
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
-            metis-*.zip SHA256SUMS
+            metis-*.zip metis-*-mysql_scanner-sources.tar.gz SHA256SUMS
