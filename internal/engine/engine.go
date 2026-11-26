@@ -93,7 +93,8 @@ func exeSuffix() string {
 }
 
 // Preamble is the SQL every metis-started process runs first. It keeps DuckDB
-// from downloading anything and points spilling at the workspace.
+// from downloading anything and points spilling at tempDir: tmp/ in the
+// workspace for metis run, a folder under the OS temp folder for serve.
 // extension_directories replaces extension_directory, which DuckDB 2
 // deprecates with a warning on stdout; DuckDB 1.5 accepts both.
 func (e *Engine) Preamble(tempDir string) string {
@@ -119,8 +120,8 @@ const unsignedCheck = "metis_unsigned_check"
 // first line points the setting at the tool folder, the second turns
 // unsigned extensions off (DuckDB does not let it go back on), and the third
 // stops the engine if they are still on. Nothing loads before these lines:
-// the engine starts on an in-memory database or a file DuckDB creates
-// itself, and extensions load only after the Preamble. Only the serve engine
+// the engine starts on an in-memory database, and extensions load only
+// after the Preamble. Only the serve engine
 // and doctor's httpserver check use this; metis run never does.
 func (e *Engine) Repositories() (flag, sql string) {
 	return "-unsigned", fmt.Sprintf(`SET extension_repository_directory = %s;

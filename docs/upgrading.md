@@ -8,6 +8,23 @@ release, newest first.
 To see which DuckDB your metis bundles, run `metis doctor` and look at the
 `duckdb` line.
 
+## serve starts in memory
+
+Applies to the release after #75. Not a DuckDB change, but it changes
+what `metis serve` does with your workspace:
+
+| Before | Now |
+|---|---|
+| `metis serve` opens `metis.duckdb` in the workspace, and creates it | `metis serve` starts on an in-memory database. `metis serve -db metis.duckdb` opens the file as before, under the same name `metis`. When the workspace has a `metis.duckdb` and `-db` is not given, serve prints `found metis.duckdb, not opened; use -db metis.duckdb`. |
+| `metis doctor` checks `metis.duckdb` | `metis doctor -db metis.duckdb` checks it; without `-db` doctor only points at it. |
+| `sources.sql` is required; without it every command exits 2 | It is optional. Still exit 2: `-env <name>` without `sources.<name>.sql`, and a folder with only `sources.<name>.sql` files and no `-env`. |
+| `metis` alone prints the usage and exits 2 | It runs `metis serve` in the current folder. So does `metis -port 8080`, or any flag first. |
+| serve keeps `tmp/` (spill files, `tmp/ui.key`) in the workspace | Spill files go to a folder under the system temp folder, removed when serve stops. The UI key is new on every start and stored nowhere: reload an open tab after restarting metis. |
+
+Tables you created in the browser UI live in `metis.duckdb` if you used a
+release before this one; pass `-db metis.duckdb` to see them again.
+`metis run` is unchanged, except that `sources.sql` is optional there too.
+
 ## DuckDB 1.5 to 2.0
 
 Applies to the first metis release that bundles DuckDB 2.0.x (DuckDB 2.0.1,
@@ -23,7 +40,7 @@ Which files this is about:
 
 | File | Who creates it | After the upgrade |
 |---|---|---|
-| `metis.duckdb` in the workspace root | `metis serve`, on first start | An existing file still works. A new one is in the 2.0 format. |
+| `metis.duckdb` in the workspace root | `metis serve`, on first start (since #75 only with `-db metis.duckdb`) | An existing file still works. A new one is in the 2.0 format. |
 | `.duckdb` files your scripts or `sources.sql` attach, e.g. `erp.duckdb` in [examples/incremental](../examples/incremental) | `ATTACH 'erp.duckdb' AS erp` creates it if it is missing | The same: existing files still work, new ones are in the 2.0 format. |
 | Parquet, CSV, SQLite, Excel files | your scripts | Not affected. |
 | SQL Server, PostgreSQL, MySQL | the server | Not affected. |
@@ -78,8 +95,10 @@ To go back to an older metis:
 
 #### `metis.duckdb`: safe to delete
 
-`metis serve` opens `metis.duckdb`, and creates it when it is missing.
-metis itself stores nothing in it. A fresh `metis serve` leaves it empty:
+`metis serve` opened `metis.duckdb` by default and created it when it
+was missing; since #75 it does so only with `-db metis.duckdb` (see
+[serve starts in memory](#serve-starts-in-memory)). metis itself stores
+nothing in it. A fresh `metis serve` leaves it empty:
 no tables, no views, no secrets. The connections in `sources.sql` are not
 stored there either: `ATTACH` and `CREATE SECRET` run again at every
 start. `metis run` never opens it.
@@ -92,8 +111,8 @@ So:
 
 - After an upgrade, keep it. DuckDB 2.0 reads it.
 - After a downgrade, or when `metis doctor` says it cannot open it,
-  delete it (with `metis.duckdb.wal` if there is one). `metis serve`
-  creates a new, empty one.
+  delete it (with `metis.duckdb.wal` if there is one). `metis serve -db
+  metis.duckdb` creates a new, empty one.
 - If you made tables or views in it that you want to keep, copy them out
   first with the metis that can open it, as in step 2 above
   (`COPY FROM DATABASE metis TO old`), or write them to Parquet.
@@ -105,10 +124,12 @@ So:
   database           metis.duckdb ok, empty
 ```
 
-#### `metis doctor` checks `metis.duckdb`
+#### `metis doctor -db metis.duckdb` checks it
 
-`metis doctor` opens `metis.duckdb` read-only and reports a file the
-bundled DuckDB cannot open, instead of letting `metis serve` fail later:
+`metis doctor -db metis.duckdb` opens the file read-only and reports a
+file the bundled DuckDB cannot open, instead of letting `metis serve -db`
+fail later (any `-db` file works the same way; before #75 doctor checked
+`metis.duckdb` without the flag):
 
 ```
   database           metis.duckdb CANNOT OPEN: written by a newer DuckDB
@@ -116,7 +137,7 @@ bundled DuckDB cannot open, instead of letting `metis serve` fail later:
 ```
 
 It never creates or changes the file. A missing file is fine
-(`none yet`). A file another process holds open, for example a running
+(`none yet`) when its folder exists. A file another process holds open, for example a running
 `metis serve`, is not checked (`in use by another process, not checked`).
 
 ### Script changes

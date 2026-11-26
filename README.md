@@ -5,8 +5,8 @@ Scripts are plain DuckDB SQL, the hand-off format is Parquet, and the whole
 tool is one folder you unzip. See [docs/vision.md](docs/vision.md),
 [docs/architecture.md](docs/architecture.md) and [docs/plan.md](docs/plan.md).
 
-Status: M2. `metis init`, `metis run`, `metis serve` and `metis doctor`
-work.
+Status: M2. `metis serve` (the default command), `metis run`,
+`metis doctor` and `metis init` work.
 
 ## Build
 
@@ -101,8 +101,26 @@ files with no such button.
 
 ## Use
 
+Run `metis` in any folder (or double-click `metis.exe`): it opens the SQL
+UI in the browser, on an in-memory database, with no setup. The folder is
+the workspace: relative paths in SQL, such as `FROM 'data/x.parquet'`, start
+there. See [SQL in the browser](#sql-in-the-browser).
+
 ```sh
-metis init my-workspace
+cd my-data
+metis                           # same as: metis serve
+```
+
+Don't run it from the tool folder itself: files you write there are lost
+when you replace the tool with a new version. metis warns when you do.
+
+For connections and scheduled scripts, a workspace holds `sources.sql`
+(the connections, run first by every command; optional) and numbered
+scripts in `scripts/` (what `metis run` runs). `metis init` creates both
+with examples, but you can also write them by hand:
+
+```sh
+metis init my-workspace         # optional: sources.sql, scripts/, .gitignore
 cd my-workspace
 metis doctor
 metis run                       # all stages
@@ -308,18 +326,49 @@ If Windows blocks `metis.exe` from a downloaded zip, unblock it first (see
 ## SQL in the browser
 
 ```sh
-metis serve                     # workspace in the current folder
+metis                           # = metis serve: current folder, in-memory database
+metis -db work.duckdb           # keep tables in a database file
+metis -sql setup.sql -sql views.sql
 metis serve -w my-workspace -env prod -port 8080 -no-open
 ```
 
-`metis serve` runs `sources.sql` in one DuckDB process, serves
+`metis serve` (or `metis` alone, or `metis` with a flag first) starts one
+DuckDB process, runs `sources.sql` (or `sources.<env>.sql` with `-env`)
+when the workspace has one, serves
 [Duck-UI](https://github.com/caioricciuti/duck-ui) on `127.0.0.1` and opens
 the browser. Everything is offline: the UI is inside the `metis` binary.
 
+| Flag | Meaning |
+|---|---|
+| `-w <dir>` | Workspace folder; default the current folder. It must exist. |
+| `-env <name>` | Run `sources.<name>.sql` instead of `sources.sql`. A folder with only `sources.<name>.sql` files needs `-env`. |
+| `-db <file>` | Open this DuckDB file instead of an in-memory database. Relative to the current folder, created when missing; its folder must exist. |
+| `-sql <file>` | Run this file after the sources file, at every start and restart. Repeatable, run in the order given. Relative to the current folder. |
+| `-port <n>` | UI port; without it metis takes a free one. |
+| `-no-open` | Do not open the browser. |
+
+- The database is in memory unless you pass `-db`: tables you create are
+  gone when serve stops or restarts. Either way it is called `metis`, so
+  the same SQL works with and without `-db`. Earlier versions opened
+  `metis.duckdb` in the workspace by default; now metis says
+  `found metis.duckdb, not opened; use -db metis.duckdb` when it sees one.
+- A failing statement in a `-sql` file stops the start (exit 1), like a
+  failing `sources.sql`, and its text is hidden the same way
+  ([Credentials](#credentials)). With `-db`, a `-sql` file runs again on
+  every restart against the same file, so write `CREATE OR REPLACE`
+  (or `CREATE ... IF NOT EXISTS`), not plain `CREATE`.
+- Without `-db`, serve writes nothing into the workspace, and works in a
+  read-only folder. DuckDB spills big sorts and joins to a folder of its
+  own under the system temp folder, removed when serve stops; the banner
+  shows it as `temp`. If `/tmp` is in memory (tmpfs) or small, point
+  `TMPDIR` (Windows: `TEMP`) at a disk with room.
 - CTRL+C (or SIGTERM) stops the UI and DuckDB. A second CTRL+C exits at once.
 - A query cannot be cancelled from the UI. Type `r` and Enter in the
-  terminal to restart DuckDB: the running query ends, `sources.sql` runs
-  again, temp tables and `SET` settings are lost.
+  terminal to restart DuckDB: the running query ends, `sources.sql` and
+  the `-sql` files run again, an in-memory database starts empty, temp
+  tables and `SET` settings are lost.
+- The UI key is new on every start: after restarting metis (not only the
+  engine), reload the browser tab.
 - If DuckDB dies, the UI shows an error until you restart it with `r`.
   Without a terminal (a service, `nohup`), `metis serve` exits with 1.
 - `-port` picks the UI port; without it metis takes a free one. DuckDB's own
@@ -380,7 +429,7 @@ go test ./...
 ### Offline UI check
 
 `scripts/check-offline-ui.mjs` proves the UI makes no outbound request. It
-runs `metis serve -no-open` from a built folder on a fresh workspace, opens
+runs `metis serve -no-open` from a built folder on an empty folder, opens
 the UI in headless Chrome behind a proxy that refuses everything, creates a
 profile, runs a query through `/api/`, checks that a notebook offers no
 Python cell (and that a Python cell shows metis's message), then stops
