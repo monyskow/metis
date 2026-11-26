@@ -16,10 +16,11 @@ import (
 
 // The fake DuckDB is this test binary re-executed with fakeEnv set. It reads
 // the stdin the runner builds, follows the .read lines and interprets
-// directives inside the last script (the first .read is the sources file).
-// .print writes to stdout, or to stderr after ".output stderr" (".output"
-// goes back), in stdin order. In the sources file only fail, stderr and
-// sqlerror run, when its .read comes by:
+// directives inside the last script. A .read before ".echo on" is the
+// sources file, which a workspace may not have. .print writes to stdout, or
+// to stderr after ".output stderr" (".output" goes back), in stdin order.
+// In the sources file only fail, stderr and sqlerror run, when its .read
+// comes by:
 //
 //	-- fake: sleep 200ms
 //	-- fake: echo hello world        (stdout line)
@@ -111,21 +112,21 @@ func runFake() int {
 			fmt.Fprintln(out, strings.TrimPrefix(line, ".print "))
 		case strings.HasPrefix(line, ".read '"):
 			path := strings.TrimSuffix(strings.TrimPrefix(line, ".read '"), "'")
-			reads = append(reads, path)
-			if len(reads) == 1 {
+			if !echo {
 				if code, exit := fakeSources(path); exit {
 					return code
 				}
+				continue
 			}
-			if echo { // like duckdb: only what is read after .echo on is echoed
-				if b, err := os.ReadFile(path); err == nil {
-					fmt.Print(string(b))
-				}
+			reads = append(reads, path)
+			// Like duckdb: what is read after .echo on is echoed.
+			if b, err := os.ReadFile(path); err == nil {
+				fmt.Print(string(b))
 			}
 		}
 	}
-	if len(reads) < 2 {
-		fmt.Fprintln(os.Stderr, "fake: expected sources and script .read lines, got", reads)
+	if len(reads) != 1 {
+		fmt.Fprintln(os.Stderr, "fake: expected one script .read after .echo on, got", reads)
 		return 98
 	}
 	script := reads[len(reads)-1]

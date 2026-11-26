@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -322,6 +323,53 @@ func TestRunEnvPicksSourcesFile(t *testing.T) {
 	}
 	if in := readFile(t, filepath.Join(ws.Root, "tmp/stdin.txt")); !strings.Contains(in, ".read 'sources.prod.sql'") {
 		t.Errorf("stdin = %q", in)
+	}
+}
+
+// sources.sql is optional: without it the engine gets no sources .read and
+// no hide markers, the report says "" and the log "sources none".
+func TestRunWithoutSources(t *testing.T) {
+	t.Parallel()
+	ws := testWS(t, map[string]string{"scripts/10_a.sql": "-- fake: dumpstdin tmp/stdin.txt\n"})
+	if err := os.Remove(filepath.Join(ws.Root, "sources.sql")); err != nil {
+		t.Fatal(err)
+	}
+	rep := mustRun(t, ws, Options{})
+	if rep.Status != StatusOK || rep.Sources != "" {
+		t.Errorf("status %s, Sources %q; want ok and no sources", rep.Status, rep.Sources)
+	}
+	in := readFile(t, filepath.Join(ws.Root, "tmp/stdin.txt"))
+	if strings.Count(in, ".read ") != 1 || strings.Contains(in, "metis: hide") {
+		t.Errorf("stdin has a sources .read or hide markers:\n%s", in)
+	}
+	if log := readFile(t, filepath.Join(ws.Root, rep.Log)); !strings.Contains(log, ", sources none, ") {
+		t.Errorf("log does not say sources none:\n%s", log)
+	}
+	if !strings.Contains(readFile(t, rep.Path()), `"sources": ""`) {
+		t.Errorf("report has no empty sources key:\n%s", readFile(t, rep.Path()))
+	}
+}
+
+// Only sources.<env>.sql files and no -env is still a usage error, and so
+// is a workspace without scripts.
+func TestRunUsageWithoutSources(t *testing.T) {
+	t.Parallel()
+	ws := testWS(t, map[string]string{"scripts/10_a.sql": ""})
+	if err := os.Rename(filepath.Join(ws.Root, "sources.sql"), filepath.Join(ws.Root, "sources.prod.sql")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(ws, Options{}); !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), "pick one with -env") {
+		t.Errorf("only sources.prod.sql: %v", err)
+	}
+	if err := Validate(ws, Options{Env: "prod"}); err != nil {
+		t.Errorf("-env prod: %v", err)
+	}
+	empty := testWS(t, nil)
+	if err := os.Remove(filepath.Join(empty.Root, "sources.sql")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(empty, Options{}); !errors.Is(err, ErrUsage) || !strings.Contains(err.Error(), "no scripts") {
+		t.Errorf("no scripts: %v", err)
 	}
 }
 

@@ -58,7 +58,7 @@
 // Results of issue #11 are in docs/architecture.md, "Catalog load time".
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { CDP, Page, newPage, norm } from "./lib/cdp.mjs";
@@ -388,7 +388,7 @@ function watcher(db) {
 }
 
 async function measure(opts, env) {
-  execFileSync(env.bin, ["init", env.ws], { stdio: "ignore" });
+  mkdirSync(env.ws, { recursive: true });
   const sources = opts.generate ? generate(env, opts.generate) : readFileSync(opts.sources, "utf8");
   writeFileSync(join(env.ws, "sources.sql"), sources);
 

@@ -2,8 +2,8 @@
 # Smoke test an unzipped metis distribution the way a user on a fresh,
 # offline machine would run it. The caller cuts the network first (see the
 # smoke job in .github/workflows/release.yml); this script checks that the
-# cut holds, then runs doctor, a run of the example workspace, and serve,
-# also on a metis.duckdb in SQLite format.
+# cut holds, then runs doctor, a run of the example workspace, and serve:
+# in memory, then with -db on a metis.duckdb in SQLite format.
 #
 # Usage: scripts/smoke.sh DIST EXAMPLE WORKDIR
 #   DIST     the unzipped metis-<version>-<platform> folder
@@ -95,10 +95,30 @@ done
 
 echo "== metis serve"
 # The same serve helpers as the offline UI check. It always stops serve and
-# prints its output.
+# prints its output. Without -db, serve writes nothing into the workspace;
+# its temp folder is under TMPDIR and goes when it stops.
+temp_dirs() { find "$work/tmp" -maxdepth 1 -name 'metis-serve-*' | sort; }
+before="$(cd "$ws" && find . | sort)"
 node "$here/smoke-serve.mjs" "$(native "$dist")" "$(native "$ws")"
+# smoke-serve.mjs itself writes its tampered extension to tmp/tampered.
+after="$(cd "$ws" && find . | grep -v '^\./tmp/tampered' | sort)"
+[ "$before" = "$after" ] || fail "serve without -db changed the workspace: $(diff <(echo "$before") <(echo "$after") || true)"
+# On Windows smoke-serve.mjs kills serve (taskkill /T /F), so its temp
+# folder stays, as after any crash: the next serve must remove it. Elsewhere
+# serve stopped on SIGTERM and removed it itself.
+killed="$(temp_dirs)"
+if [ -n "$windows" ]; then
+  [ "$(printf '%s\n' "$killed" | grep -c .)" -le 1 ] || fail "more than one temp folder after one serve: $killed"
+else
+  [ -z "$killed" ] || fail "serve left its temp folder after SIGTERM: $killed"
+fi
+# A folder left by a serve that crashed: its lock file holds a pid, but no
+# process holds the lock. The next serve must remove it.
+mkdir -m 700 "$work/tmp/metis-serve-crashed"
+echo 1 >"$work/tmp/metis-serve-crashed/metis.lock"
+echo spill >"$work/tmp/metis-serve-crashed/duckdb_temp_storage-0.tmp"
 
-echo "== metis serve on a SQLite-format metis.duckdb"
+echo "== metis serve -db on a SQLite-format metis.duckdb"
 # Opening such a file makes DuckDB load sqlite_scanner. It must come from
 # the distribution, after the offline settings, not from ~/.duckdb or the
 # network (#65). The file is made with the bundled sqlite_scanner.
@@ -113,7 +133,16 @@ CREATE TABLE m.note AS SELECT 'sqlite' AS kind;
 SQL
 )
 head -c 15 "$sqlite_ws/metis.duckdb" | grep -q '^SQLite format 3' || fail "metis.duckdb is not a SQLite file"
-node "$here/smoke-serve.mjs" "$(native "$dist")" "$(native "$sqlite_ws")"
+node "$here/smoke-serve.mjs" "$(native "$dist")" "$(native "$sqlite_ws")" -db "$(native "$sqlite_ws/metis.duckdb")"
+for d in $killed "$work/tmp/metis-serve-crashed"; do
+  [ ! -e "$d" ] || fail "the next serve did not remove the stale temp folder $d"
+done
+left="$(temp_dirs)"
+if [ -n "$windows" ]; then
+  [ "$(printf '%s\n' "$left" | grep -c .)" -le 1 ] || fail "temp folders pile up: $left"
+else
+  [ -z "$left" ] || fail "serve left its temp folder after SIGTERM: $left"
+fi
 
 # Everything metis needs is in the distribution and the workspace. DuckDB's
 # cache folder counts even when empty: a failed download leaves its folders.

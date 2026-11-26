@@ -36,16 +36,23 @@ type Engine interface {
 	Repositories() (flag, sql string)
 }
 
-// Database is the file the engine opens in the workspace root.
+// Database is the file metis serve opened in the workspace root before
+// -db. It is no longer opened by default; metis serve points at -db when
+// it finds one.
 const Database = "metis.duckdb"
 
-// DatabaseName is the name Database is attached under, which
-// current_database() returns and which qualifies its objects (metis.main.x).
+// DatabaseName is the name the engine's database, in memory or
+// Options.Database, is attached under, which current_database() returns and
+// which qualifies its objects (metis.main.x). SQL is the same either way.
 const DatabaseName = "metis"
 
-// bootDBName is the in-memory database the engine stands on while it swaps
-// the boot file for Database. See input.
-const bootDBName = "metis_boot"
+// startupDBName is the in-memory database the DuckDB CLI starts on when no
+// file is named on its command line. See input.
+const startupDBName = "memory"
+
+// tempDirPrefix starts the name of the per-server folder under the OS temp
+// folder (see Server.TempDir).
+const tempDirPrefix = "metis-serve-"
 
 // Host is the only address the API binds to.
 const Host = "127.0.0.1"
@@ -71,6 +78,15 @@ type Options struct {
 	StopTimeout  time.Duration // graceful stop before kill; 0 = DefaultStopTimeout
 	Log          io.Writer     // engine stdout and stderr; nil = discarded
 
+	// Database is the database file attached as DatabaseName, absolute or
+	// relative to the current folder; "" = an in-memory database. DuckDB
+	// creates the file when it is missing; its folder must exist.
+	Database string
+	// SQL lists files that run after the sources file, in this order, on
+	// every start and restart; absolute or relative to the current folder.
+	// Errors that quote them are hidden like those of the sources file.
+	SQL []string
+
 	// OnExit is called, from its own goroutine, when a running engine exits
 	// without Stop or Restart asking for it. err describes the exit and
 	// holds the end of the engine's stderr. Restart starts it again.
@@ -81,7 +97,10 @@ type Options struct {
 type Server struct {
 	eng     Engine
 	root    string
-	sources string
+	sources string    // workspace-relative, "" = none
+	db      string    // absolute path of Options.Database, "" = in memory
+	sql     []sqlFile // Options.SQL
+	tmp     *tempDir  // TempDir and its lock
 	opt     Options
 	token   string
 	client  *http.Client
@@ -96,12 +115,17 @@ type Server struct {
 	stopped bool
 }
 
+// sqlFile is one Options.SQL file: label is the path as given, which names
+// it in errors, path the absolute one the engine reads.
+type sqlFile struct{ label, path string }
+
 var tokenRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // Start launches the engine in the workspace and waits until the API answers
-// with the token. A failure in sources.sql comes back as an error naming the
-// file and carrying DuckDB's message. ctx bounds only the start; the engine
-// lives until Stop.
+// with the token. A failure in the sources file or an Options.SQL file comes
+// back as an error naming the file and carrying DuckDB's message, with the
+// file's text hidden. ctx bounds only the start; the engine lives until
+// Stop. The engine's temp folder (TempDir) is made here and removed by Stop.
 func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) (*Server, error) {
 	if opt.StartTimeout <= 0 {
 		opt.StartTimeout = DefaultStartTimeout
@@ -126,15 +150,36 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 	if !tokenRE.MatchString(token) {
 		return nil, errors.New("token must use only letters, digits, '-' and '_'")
 	}
-	if err := os.MkdirAll(filepath.Join(ws.Root, workspace.TempDir), 0o755); err != nil {
+	var db string
+	if opt.Database != "" {
+		if db, err = filepath.Abs(opt.Database); err != nil {
+			return nil, err
+		}
+	}
+	files := make([]sqlFile, len(opt.SQL))
+	for i, f := range opt.SQL {
+		abs, err := filepath.Abs(f)
+		if err != nil {
+			return nil, err
+		}
+		files[i] = sqlFile{label: f, path: abs}
+	}
+	// Spill files go here, not into the workspace: without a database file
+	// metis serve writes nothing there, and a read-only folder works. The
+	// folders of serves that did not stop cleanly go first (see
+	// sweepTempDirs).
+	tmp, err := newTempDir()
+	if err != nil {
 		return nil, err
 	}
-	removeStaleBootDirs(filepath.Join(ws.Root, workspace.TempDir), time.Now())
 
 	s := &Server{
 		eng:     eng,
 		root:    ws.Root,
 		sources: sources,
+		db:      db,
+		sql:     files,
+		tmp:     tmp,
 		opt:     opt,
 		token:   token,
 		client:  &http.Client{Transport: NewTransport()},
@@ -145,10 +190,18 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 	s.mu.Unlock()
 	if err != nil {
 		s.cancelLife()
+		tmp.remove()
 		return nil, err
 	}
 	return s, nil
 }
+
+// TempDir is the engine's temp folder under the OS temp folder, where
+// DuckDB spills (temp_directory). It lives as long as the Server: restarts
+// keep it, Stop removes it. TMPDIR (TEMP on Windows) moves it. A serve
+// that is killed leaves it behind; the next Start of any serve of the same
+// user removes it.
+func (s *Server) TempDir() string { return s.tmp.path }
 
 // DialTimeout bounds connecting to the API. The engine is on loopback, so a
 // slow connect means it is gone or hung.
@@ -189,9 +242,10 @@ func (s *Server) Running() bool {
 }
 
 // Restart kills the engine, without waiting for a running query, and starts
-// it again with the same token and, if possible, the same port. sources.sql
-// runs again; session state (SET, temp tables) is lost. It also brings back
-// an engine that exited or failed to restart before.
+// it again with the same token and, if possible, the same port. The sources
+// file and the Options.SQL files run again; session state (SET, temp
+// tables) and an in-memory database are lost. It also brings back an engine
+// that exited or failed to restart before.
 func (s *Server) Restart(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -211,15 +265,22 @@ func (s *Server) Restart(ctx context.Context) error {
 
 // Stop ends the engine: it closes stdin so DuckDB exits on its own, and kills
 // it after StopTimeout, for example when a query is still running. It also
-// aborts a start or restart in progress. Calling it again is a no-op.
+// aborts a start or restart in progress, and removes TempDir. Calling it
+// again is a no-op.
 func (s *Server) Stop() {
 	s.cancelLife()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stopped {
+		return
+	}
 	s.stopped = true
 	if p := s.cur.Swap(nil); p != nil {
 		p.stop(s.opt.StopTimeout)
 	}
+	// Best effort: an engine that outlived its kill (see killWait) may
+	// still hold a spill file on Windows.
+	s.tmp.remove()
 }
 
 // bindAttempts covers two cases: a free port taken by someone else between
@@ -271,13 +332,56 @@ const (
 	markerPreamble = "metis: preamble done"
 	markerLoaded   = "metis: httpserver loaded"
 	markerLocked   = "metis: repositories forbidden"
-	markerBoot     = "metis: boot database detached"
 	markerOpened   = "metis: database opened"
 	markerDatabase = "metis: database attached"
 	markerSources  = "metis: sources done"
 )
 
-var markers = []string{markerPreamble, markerLoaded, markerLocked, markerBoot, markerOpened, markerDatabase, markerSources}
+// sqlMarker follows the i-th Options.SQL file, from 0.
+func sqlMarker(i int) string { return fmt.Sprintf("metis: sql %d done", i+1) }
+
+// step is a marker on the engine's stdin, and what broke when the engine
+// exited after the marker before it but before this one.
+type step struct{ marker, failed string }
+
+// steps lists the markers of input in order.
+func (s *Server) steps() []step {
+	sources := "duckdb failed"
+	if s.sources != "" {
+		sources = s.sources + " failed"
+	}
+	db := s.dbLabel()
+	st := []step{
+		{markerPreamble, "duckdb failed to start"},
+		{markerLoaded, "duckdb failed to load httpserver"},
+		{markerLocked, "duckdb failed to forbid new extension repositories"},
+		{markerOpened, "duckdb failed to open " + db},
+		{markerDatabase, "duckdb failed to make " + db + " the default database"},
+		{markerSources, sources},
+	}
+	for i, f := range s.sql {
+		st = append(st, step{sqlMarker(i), f.label + " failed"})
+	}
+	return st
+}
+
+// markers lists the marker lines of input.
+func (s *Server) markers() []string {
+	var m []string
+	for _, st := range s.steps() {
+		m = append(m, st.marker)
+	}
+	return m
+}
+
+// dbLabel names the database in errors: the database file as given, or the
+// in-memory database.
+func (s *Server) dbLabel() string {
+	if s.db == "" {
+		return "the in-memory database"
+	}
+	return s.opt.Database
+}
 
 var (
 	errBind         = errors.New("API port is taken")
@@ -305,43 +409,54 @@ const tokenVar = "metis_api_key"
 //     go back. Without it, SQL from sources.sql or the API could still run
 //     CREATE EXTENSION REPOSITORY with a key of its own, which writes a
 //     trust file and makes extensions signed with that key loadable.
-//  5. Database, sources.sql, httpserve_start.
+//  5. The database, the sources file, the Options.SQL files,
+//     httpserve_start.
 //
-// sources.sql runs between redact markers: DuckDB errors that quote it are
-// hidden from every output (see startProcess).
+// The sources file and each Options.SQL file run between redact markers:
+// DuckDB errors that quote them are hidden from every output (see
+// startProcess).
 //
-// Database is attached only after the preamble: opening it is enough to make
-// DuckDB load extensions (a SQLite file loads sqlite_scanner), and before
-// the preamble that would come from ~/.duckdb or the network (#65), and
-// before step 1 even unsigned. It must still be the default database of
-// every connection, not only of the CLI one: httpserver runs each request on
-// a new connection, and USE is per connection. DuckDB has no SQL to set the
-// instance's default database. On 1.5, new connections get the startup
-// database's name, even after it is detached; 2.0.1 moves the default to the
-// oldest database left on DETACH, which is Database here (both checked by
-// TestRealDatabaseIsDefault). So the engine starts on an empty boot file
-// named "metis" (see startProcess), steps onto an in-memory database,
-// detaches the boot file, and attaches Database under the same name.
+// The database (a file, or a new in-memory one) is attached only after the
+// preamble: opening a file is enough to make DuckDB load extensions (a
+// SQLite file loads sqlite_scanner), and before the preamble that would come
+// from ~/.duckdb or the network (#65), and before step 1 even unsigned. So
+// no file is named on the command line: the engine starts on its own
+// in-memory database, "memory", which opens nothing. The database must
+// still be the default database of every connection, not only of the CLI
+// one: httpserver runs each request on a new connection, and USE is per
+// connection. DuckDB has no SQL to set the instance's default database, but
+// 2.0.1 moves the default to the oldest database left on DETACH
+// (TestRealDatabaseIsDefault). So the engine attaches the database as
+// "metis", steps onto it and detaches "memory"; new connections then start
+// in "metis". Paths go on stdin, never on the command line, where Windows
+// mangles non-ANSI characters.
 func (s *Server) input(port int) string {
 	_, first := s.eng.Repositories()
-	return first +
-		s.eng.Preamble(filepath.Join(s.root, workspace.TempDir)) +
+	db := engine.Quote(":memory:")
+	if s.db != "" {
+		db = engine.Quote(filepath.ToSlash(s.db))
+	}
+	in := first +
+		s.eng.Preamble(s.tmp.path) +
 		".print " + markerPreamble + "\n" +
 		engine.Load("httpserver") + "\n" +
 		".print " + markerLoaded + "\n" +
 		"SET allow_extension_repositories = 'forbidden';\n" +
 		".print " + markerLocked + "\n" +
-		"ATTACH ':memory:' AS " + bootDBName + ";\n" +
-		"USE " + bootDBName + ";\n" +
-		"DETACH " + DatabaseName + ";\n" +
-		".print " + markerBoot + "\n" +
-		"ATTACH " + engine.Quote(Database) + " AS " + DatabaseName + ";\n" +
+		"ATTACH " + db + " AS " + DatabaseName + ";\n" +
 		".print " + markerOpened + "\n" +
 		"USE " + DatabaseName + ";\n" +
-		"DETACH " + bootDBName + ";\n" +
-		".print " + markerDatabase + "\n" +
-		redact.Wrap(s.sources, ".read "+engine.Quote(s.sources)+"\n") +
-		".print " + markerSources + "\n" +
+		"DETACH " + startupDBName + ";\n" +
+		".print " + markerDatabase + "\n"
+	if s.sources != "" {
+		in += redact.Wrap(s.sources, ".read "+engine.Quote(s.sources)+"\n")
+	}
+	in += ".print " + markerSources + "\n"
+	for i, f := range s.sql {
+		in += redact.Wrap(f.label, ".read "+engine.Quote(filepath.ToSlash(f.path))+"\n") +
+			".print " + sqlMarker(i) + "\n"
+	}
+	return in +
 		"SET VARIABLE " + tokenVar + " = " + engine.Quote(s.token) + ";\n" +
 		fmt.Sprintf("SELECT httpserve_start(%s, %d, getvariable('%s')) AS httpserver;\n", engine.Quote(Host), port, tokenVar) +
 		"RESET VARIABLE " + tokenVar + ";\n"
@@ -352,27 +467,12 @@ func (s *Server) input(port int) string {
 const killWait = 10 * time.Second
 
 func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
-	// The boot file (see input) gets a fresh folder per engine: DuckDB
-	// creates the file, so opening it loads nothing, and a second serve on
-	// the workspace gets its own and fails on Database instead. The engine
-	// detaches it right after the preamble; the folder is removed when the
-	// engine has exited.
-	tmp := filepath.Join(s.root, workspace.TempDir)
-	if err := os.MkdirAll(tmp, 0o755); err != nil { // tmp/ may be gone since Start
-		return nil, err
-	}
-	boot, err := os.MkdirTemp(tmp, bootDirPrefix)
-	if err != nil {
-		return nil, fmt.Errorf("create the engine's boot folder: %w", err)
-	}
 	// The engine outlives ctx, which covers only the start. Its own context
-	// is cancelled by kill, which also arms the command's WaitDelay.
+	// is cancelled by kill, which also arms the command's WaitDelay. No
+	// database on the command line: see input.
 	pctx, pcancel := context.WithCancel(context.Background())
-	// Relative to the workspace, the engine's working folder, like the old
-	// "metis.duckdb" argument: no long or non-ANSI absolute path on the
-	// command line on Windows.
 	flag, _ := s.eng.Repositories()
-	cmd := s.eng.Command(pctx, s.root, flag, filepath.Join(workspace.TempDir, filepath.Base(boot), DatabaseName))
+	cmd := s.eng.Command(pctx, s.root, flag)
 	cmd.Env = withoutForeground(cmd.Env)
 	if cmd.WaitDelay == 0 {
 		// A grandchild holding stdout (".shell cmd &" in sources.sql, or
@@ -387,27 +487,32 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 		done:   make(chan struct{}),
 		stdout: &tail{},
 		stderr: &tail{},
-		steps:  &stepWriter{},
+		steps:  &stepWriter{known: s.markers()},
 	}
 	out := &lockedWriter{w: s.opt.Log}
 	// Everything the engine prints passes the redact writers first, so the
-	// text of sources.sql reaches neither Log nor the tails exitError
-	// quotes. sources.sql is read again on every start, as it may have
-	// changed since the last one.
-	hide := redact.New(redact.File{Label: s.sources, Path: filepath.Join(s.root, s.sources)})
+	// text of the sources and SQL files reaches neither Log nor the tails
+	// exitError quotes. They are read again on every start, as they may
+	// have changed since the last one.
+	var files []redact.File
+	if s.sources != "" {
+		files = append(files, redact.File{Label: s.sources, Path: filepath.Join(s.root, s.sources)})
+	}
+	for _, f := range s.sql {
+		files = append(files, redact.File{Label: f.label, Path: f.path})
+	}
+	hide := redact.New(files...)
 	hideOut := hide.Writer(io.MultiWriter(p.stdout, p.steps, out))
 	hideErr := hide.Writer(io.MultiWriter(p.stderr, out))
 	cmd.Stdout, cmd.Stderr = hideOut, hideErr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		pcancel()
-		_ = os.RemoveAll(boot)
 		return nil, err
 	}
 	p.stdin = stdin
 	if err := cmd.Start(); err != nil {
 		pcancel()
-		_ = os.RemoveAll(boot)
 		return nil, fmt.Errorf("start duckdb: %w", err)
 	}
 	go func() {
@@ -416,10 +521,6 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 		// is still in the writers.
 		hideOut.Flush()
 		hideErr.Flush()
-		// Before done, so that a clean Stop or Restart leaves no folder. A
-		// failure (Windows: a scanner holding the file) leaves it to
-		// removeStaleBootDirs.
-		_ = os.RemoveAll(boot)
 		p.mu.Lock()
 		p.err = err
 		close(p.done)
@@ -518,52 +619,23 @@ func (s *Server) ping(ctx context.Context, url, nonce string) (bool, error) {
 	return resp.StatusCode == http.StatusOK && bytes.Contains(body, []byte(nonce)), nil
 }
 
-// startError explains why the engine exited before its API answered.
+// startError explains why the engine exited before its API answered: the
+// step after the last marker it printed.
 func (s *Server) startError(p *process) error {
-	switch {
-	case strings.Contains(p.stderr.String(), "Failed to start HTTP server"):
+	if strings.Contains(p.stderr.String(), "Failed to start HTTP server") {
 		return errBind
-	case p.steps.seen(markerSources):
-		return p.exitError("engine failed to start the httpserver API")
-	case p.steps.seen(markerDatabase):
-		return p.exitError(s.sources + " failed")
-	case p.steps.seen(markerOpened):
-		return p.exitError("duckdb failed to make " + Database + " the default database")
-	case p.steps.seen(markerBoot):
-		return p.exitError("duckdb failed to open " + Database)
-	case p.steps.seen(markerLocked):
-		return p.exitError("duckdb failed to switch from its boot database to " + Database)
-	case p.steps.seen(markerLoaded):
-		return p.exitError("duckdb failed to forbid new extension repositories")
-	case p.steps.seen(markerPreamble):
-		return p.exitError("duckdb failed to load httpserver")
-	default:
-		return p.exitError("duckdb failed to start")
 	}
-}
-
-// bootDirPrefix starts the name of each engine's boot folder in tmp/.
-const bootDirPrefix = "engine-"
-
-// staleBootAge is when a boot folder is surely not needed any more: an engine
-// detaches its boot file within seconds of starting.
-const staleBootAge = 10 * time.Minute
-
-// removeStaleBootDirs removes boot folders an engine left behind because
-// metis did not outlive it (killed, crashed). A younger folder may belong to
-// a serve that is starting in the same workspace right now. An older one may
-// still belong to a running engine, as mtime is all it checks; removing it is
-// safe because the engine detached the boot file within seconds of starting
-// and never opens it again (TestRealLiveEngineSurvivesBootCleanup). That
-// holds as long as input detaches the boot database before sources.sql.
-// Errors are ignored: the folders are small and the next start tries again.
-func removeStaleBootDirs(tmp string, now time.Time) {
-	dirs, _ := filepath.Glob(filepath.Join(tmp, bootDirPrefix+"*"))
-	for _, d := range dirs {
-		if fi, err := os.Stat(d); err == nil && fi.IsDir() && now.Sub(fi.ModTime()) > staleBootAge {
-			_ = os.RemoveAll(d)
+	steps := s.steps()
+	for i := len(steps) - 1; i >= 0; i-- {
+		if !p.steps.seen(steps[i].marker) {
+			continue
 		}
+		if i == len(steps)-1 {
+			return p.exitError("engine failed to start the httpserver API")
+		}
+		return p.exitError(steps[i+1].failed)
 	}
+	return p.exitError(steps[0].failed)
 }
 
 // NewToken returns 32 random bytes, hex encoded.
@@ -679,7 +751,7 @@ func (p *process) exitError(msg string) error {
 	}
 	out := strings.TrimSpace(p.stderr.String())
 	if out == "" {
-		out = strings.TrimSpace(stripMarkers(p.stdout.String()))
+		out = strings.TrimSpace(stripMarkers(p.stdout.String(), p.steps.known))
 	}
 	if out != "" {
 		msg += ":\n" + out
@@ -687,7 +759,7 @@ func (p *process) exitError(msg string) error {
 	return errors.New(msg)
 }
 
-func stripMarkers(s string) string {
+func stripMarkers(s string, markers []string) string {
 	var keep []string
 	for _, line := range strings.Split(s, "\n") {
 		if !slices.Contains(markers, line) {
@@ -700,6 +772,8 @@ func stripMarkers(s string) string {
 // stepWriter watches stdout as it streams and remembers which marker lines
 // went by, however much output follows them.
 type stepWriter struct {
+	known []string // the marker lines to look for; set before use
+
 	mu       sync.Mutex
 	line     []byte
 	overflow bool // current line is longer than any marker
@@ -715,7 +789,7 @@ func (w *stepWriter) Write(b []byte) (int, error) {
 		if c == '\n' {
 			if !w.overflow {
 				line := strings.TrimSuffix(string(w.line), "\r")
-				if slices.Contains(markers, line) {
+				if slices.Contains(w.known, line) {
 					if w.marks == nil {
 						w.marks = map[string]bool{}
 					}

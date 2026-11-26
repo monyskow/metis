@@ -68,3 +68,38 @@ func TestShopExample(t *testing.T) {
 		}
 	}
 }
+
+// A folder with only a script and no sources.sql runs on the real engine.
+func TestRealRunWithoutSources(t *testing.T) {
+	home := os.Getenv(engine.HomeEnv)
+	if home == "" {
+		t.Skipf("%s not set", engine.HomeEnv)
+	}
+	eng, err := engine.New(home)
+	if err != nil {
+		t.Skipf("no usable engine: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "COPY (SELECT 42 AS answer) TO 'data/raw/answer.parquet' (FORMAT parquet);\n"
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "10_a.sql"), []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspace.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := runner.Run(context.Background(), eng, ws, runner.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Status != runner.StatusOK || rep.Sources != "" {
+		log, _ := os.ReadFile(filepath.Join(dir, rep.Log))
+		t.Fatalf("status %s, sources %q\n%s", rep.Status, rep.Sources, log)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "raw", "answer.parquet")); err != nil {
+		t.Error(err)
+	}
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Check that the metis UI makes no outbound request.
 //
-// Runs `metis serve -no-open` from a built distribution on a fresh workspace,
+// Runs `metis serve -no-open` from a built distribution on an empty folder,
 // drives the UI in headless Chrome over the DevTools protocol (load, create a
 // profile, run a query, see the result, open a notebook), then stops serve
 // with SIGTERM and expects a clean exit. Fails on:
@@ -46,7 +46,6 @@
 // On Windows there is no SIGTERM: serve is stopped with taskkill /T /F. A
 // clean shutdown (CTRL+BREAK) is checked by TestWindowsShutdown in cmd/metis.
 
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -558,11 +557,9 @@ async function checkStop(serve, failures) {
 async function check(opts, env, rec, proxyHits, failures) {
   log(`metis ${env.bin}`);
   log(`chrome ${env.chrome}`);
-  try {
-    execFileSync(env.bin, ["init", env.ws], { stdio: "ignore" });
-  } catch (e) {
-    throw new SetupError(`metis init: ${e.message}`);
-  }
+  // An empty folder, as for "metis" run anywhere: no sources.sql, an
+  // in-memory database.
+  mkdirSync(env.ws, { recursive: true });
   env.proxy = await denyAllProxy(proxyHits);
   env.serve = startServe(env.bin, env.ws);
   const url = await env.serve.waitURL(120_000);

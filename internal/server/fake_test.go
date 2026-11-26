@@ -35,13 +35,14 @@ import (
 //	-- fake: pids <file>           (append the pid)
 //	-- fake: dumpstdin <file>      (append every stdin line)
 //
-// It must be started on the boot file (tmp/engine-*/metis, relative, an existing
-// folder). ATTACH of metis.duckdb fails like a locked file when
-// metis.duckdb holds "fake: locked", DETACH of the boot file fails when it
-// holds "fake: nodetach", and USE metis fails when it holds "fake: nouse".
-// It must get fakeFlag (from Repositories) and stdin must start with
-// fakeFirst. LOAD httpserver comes before sources.sql, so it fails when
-// fakeNoLoadEnv is set in the test's environment.
+// It must be started with fakeFlag (from Repositories) as its last
+// argument and no database file on the command line, and stdin must start
+// with fakeFirst. "ATTACH '<file>' AS metis" fails like a locked file when
+// the file holds "fake: locked"; with that file attached, USE metis fails
+// when it holds "fake: nouse" and DETACH memory when it holds
+// "fake: nodetach". ATTACH ':memory:' always works. LOAD httpserver comes
+// before sources.sql, so it fails when fakeNoLoadEnv is set in the test's
+// environment.
 //
 // The API answers POST with 200 when X-API-Key matches, 401 otherwise. A
 // "SELECT '<x>' AS metis_ready" query gets <x> back, like DuckDB would.
@@ -75,6 +76,7 @@ var (
 	setToken   = regexp.MustCompile(`^SET VARIABLE metis_api_key = '([^']*)';$`)
 	serveCall  = regexp.MustCompile(`httpserve_start\('([^']*)', (\d+), getvariable\('metis_api_key'\)\)`)
 	readyQuery = regexp.MustCompile(`^SELECT '([^']*)' AS metis_ready$`)
+	attachDB   = regexp.MustCompile(`^ATTACH '([^']*)' AS ` + DatabaseName + `;$`)
 )
 
 func runFake() int {
@@ -82,23 +84,23 @@ func runFake() int {
 		fmt.Fprintln(os.Stderr, "fake:", foregroundEnv, "must not reach the engine")
 		return 95
 	}
-	boot := os.Args[len(os.Args)-1]
-	if fi, err := os.Stat(filepath.Dir(boot)); err != nil || !fi.IsDir() || filepath.IsAbs(boot) ||
-		filepath.Base(boot) != DatabaseName ||
-		!strings.HasPrefix(filepath.Base(filepath.Dir(boot)), bootDirPrefix) {
-		fmt.Fprintln(os.Stderr, "fake: expected tmp/engine-*/"+DatabaseName, "(relative) as last argument, got", os.Args)
-		return 94
-	}
-	if os.Args[len(os.Args)-2] != fakeFlag {
-		fmt.Fprintln(os.Stderr, "fake: expected", fakeFlag, "before the boot file, got", os.Args)
+	if os.Args[len(os.Args)-1] != fakeFlag {
+		fmt.Fprintln(os.Stderr, "fake: expected", fakeFlag, "as the last argument and no database, got", os.Args)
 		return 93
 	}
 	var (
-		dump, bindfail, token string
-		bindfailN             int
-		hang, first           bool
-		exitAfter             time.Duration
+		dump, bindfail, token, db string
+		bindfailN                 int
+		hang, first               bool
+		exitAfter                 time.Duration
 	)
+	dbHolds := func(s string) bool {
+		if db == "" {
+			return false
+		}
+		b, _ := os.ReadFile(db)
+		return strings.Contains(string(b), s)
+	}
 	_, noload := os.LookupEnv(fakeNoLoadEnv)
 	var out io.Writer = os.Stdout
 	in := bufio.NewScanner(os.Stdin)
@@ -175,18 +177,21 @@ func runFake() int {
 					appendFile(dump, "-- start\n")
 				}
 			}
-		case line == "DETACH "+DatabaseName+";":
-			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: nodetach") {
+		case line == "DETACH "+startupDBName+";":
+			if dbHolds("fake: nodetach") {
 				fmt.Fprintln(os.Stderr, "Binder Error: cannot detach")
 				return 1
 			}
 		case line == "USE "+DatabaseName+";":
-			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: nouse") {
+			if dbHolds("fake: nouse") {
 				fmt.Fprintln(os.Stderr, "Catalog Error: cannot use")
 				return 1
 			}
-		case line == "ATTACH '"+Database+"' AS "+DatabaseName+";":
-			if b, _ := os.ReadFile(Database); strings.Contains(string(b), "fake: locked") {
+		case attachDB.MatchString(line):
+			if path := attachDB.FindStringSubmatch(line)[1]; path != ":memory:" {
+				db = path
+			}
+			if dbHolds("fake: locked") {
 				fmt.Fprintln(os.Stderr, "IO Error: Could not set lock on file: Conflicting lock is held in fake")
 				return 1
 			}

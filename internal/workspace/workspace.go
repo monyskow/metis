@@ -1,5 +1,5 @@
-// Package workspace implements the workspace folder convention: sources.sql,
-// numbered scripts grouped into stages, and the data/ tree.
+// Package workspace implements the workspace folder convention: an optional
+// sources.sql, numbered scripts grouped into stages, and the data/ tree.
 package workspace
 
 import (
@@ -21,7 +21,8 @@ const (
 	TempDir    = "tmp"
 )
 
-// Workspace is a folder with sources.sql at its root.
+// Workspace is the folder metis works in. Any folder is one; sources.sql,
+// scripts/ and data/ are optional.
 type Workspace struct {
 	Root string
 }
@@ -29,42 +30,41 @@ type Workspace struct {
 // IsIOError reports whether err is a file system error other than a missing
 // file: permission denied, an I/O error, too many open files. Workspace
 // functions return those as *fs.PathError with the real cause. Every other
-// error they return is about the arguments or the workspace contents (not a
-// workspace, missing sources file, unknown script). Callers use this to tell
-// exit code 1 from 2.
+// error they return is about the arguments or the workspace contents (no
+// such folder, missing sources file, unknown script). Callers use this to
+// tell exit code 1 from 2.
 func IsIOError(err error) bool {
 	var pe *fs.PathError
 	return errors.As(err, &pe) && !errors.Is(err, fs.ErrNotExist)
 }
 
-// Open checks that dir is a workspace. A folder that cannot be read gives
-// the real error, not "not a workspace".
+// Open returns the workspace in dir, which must be an existing folder. A
+// folder that cannot be read gives the real error.
 func Open(dir string) (*Workspace, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(root)
+	_, err = os.ReadDir(root)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return nil, fmt.Errorf("%s is not a workspace: no such folder", root)
+		return nil, fmt.Errorf("workspace folder %s does not exist", root)
 	case err != nil:
 		if st, serr := os.Stat(root); serr == nil && !st.IsDir() {
-			return nil, fmt.Errorf("%s is not a workspace: not a folder", root)
+			return nil, fmt.Errorf("workspace %s is not a folder", root)
 		}
 		return nil, err // permission or I/O error: keep the real cause
 	}
-	// A deployed workspace may carry only sources.<env>.sql.
-	for _, e := range entries {
-		if ok, _ := filepath.Match("sources*.sql", e.Name()); ok {
-			return &Workspace{Root: root}, nil
-		}
-	}
-	return nil, fmt.Errorf("%s is not a workspace: no sources.sql (create one with metis init)", root)
+	return &Workspace{Root: root}, nil
 }
 
-// SourcesFile returns the workspace-relative init file for env: sources.sql
-// when env is empty, sources.<env>.sql otherwise.
+// SourcesFile returns the workspace-relative init file for env:
+// sources.sql when env is empty, sources.<env>.sql otherwise. A missing
+// sources.sql is fine and gives "", no init file, unless the folder has
+// sources.<env>.sql files: a deployed workspace that carries only those
+// and runs without -env would run without its connections, which is
+// likely a mistake, so that is an error. A missing sources.<env>.sql is
+// always an error.
 func (w *Workspace) SourcesFile(env string) (string, error) {
 	name := "sources.sql"
 	if env != "" {
@@ -73,13 +73,40 @@ func (w *Workspace) SourcesFile(env string) (string, error) {
 		}
 		name = "sources." + env + ".sql"
 	}
-	if _, err := os.Stat(filepath.Join(w.Root, name)); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("%s not found in %s", name, w.Root)
-		}
+	_, err := os.Stat(filepath.Join(w.Root, name))
+	switch {
+	case err == nil:
+		return name, nil
+	case !errors.Is(err, fs.ErrNotExist):
 		return "", err // permission or I/O error: keep the real cause
+	case env != "":
+		return "", fmt.Errorf("%s not found in %s", name, w.Root)
 	}
-	return name, nil
+	envs, err := w.envSources()
+	if err != nil {
+		return "", err
+	}
+	if len(envs) > 0 {
+		return "", fmt.Errorf("no sources.sql in %s, only %s: pick one with -env",
+			w.Root, strings.Join(envs, ", "))
+	}
+	return "", nil
+}
+
+// envSources lists the sources.<env>.sql files in the root, sorted.
+func (w *Workspace) envSources() ([]string, error) {
+	entries, err := os.ReadDir(w.Root)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if ok, _ := filepath.Match("sources.?*.sql", e.Name()); ok && !e.IsDir() {
+			out = append(out, e.Name())
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // Script is one SQL file. Path is workspace-relative with forward slashes.

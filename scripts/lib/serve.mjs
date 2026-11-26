@@ -39,14 +39,15 @@ export function findDist(dist) {
   return { dist: resolve(dist), bin, duckdb: join(dist, "bin", `duckdb${exe}`) };
 }
 
-// startServe runs `metis serve -no-open` on workspace ws. output() is
+// startServe runs `metis serve -w ws -no-open`, plus the serve flags in
+// extra (for example ["-db", file]), from the current folder. output() is
 // stdout and stderr in the order they came. The URL line is looked for in
 // each stream on its own, so a chunk of one never splits a line of the
 // other; only the last, unfinished line of each is kept for that, and
 // nothing once the URL is found. url and readyAt are set as soon as the
 // line is there.
-export function startServe(bin, ws) {
-  const { p, exited } = start(bin, ["serve", "-w", ws, "-no-open"], { stdio: ["ignore", "pipe", "pipe"] });
+export function startServe(bin, ws, extra = []) {
+  const { p, exited } = start(bin, ["serve", "-w", ws, "-no-open", ...extra], { stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   let found;
   const ready = new Promise((r) => (found = r));
@@ -80,6 +81,15 @@ export function startServe(bin, ws) {
     throw new SetupError(`metis serve did not print its URL${why}\n${out}`);
   };
   return s;
+}
+
+// uiKey returns the UI key of the serve at url, from the env.js it hands
+// the browser. The key is new on every start and stored nowhere.
+export async function uiKey(url) {
+  const r = await fetch(`${url}env.js`, { signal: AbortSignal.timeout(30_000) });
+  const m = (await r.text()).match(/"DUCK_UI_EXTERNAL_API_KEY":\s*"([^"]+)"/);
+  if (r.status !== 200 || !m) throw new SetupError(`no UI key in ${url}env.js (HTTP ${r.status})`);
+  return m[1];
 }
 
 // stopServe ends metis serve and returns how: "taskkill" on Windows, which

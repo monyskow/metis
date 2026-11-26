@@ -83,15 +83,25 @@ type Hider struct {
 }
 
 // New reads files. A file that cannot be read still gets its LINE text
-// hidden; only its literals are unknown.
+// hidden; only its literals are unknown. Files whose labels are the same
+// once made printable (see Wrap) share their literals, so each one's are
+// hidden while either runs.
 func New(files ...File) *Hider {
 	h := &Hider{literals: map[string][]string{}}
+	seen := map[string]map[string]bool{}
 	for _, f := range files {
-		var lits []string
-		if b, err := os.ReadFile(f.Path); err == nil {
-			lits = Literals(string(b))
+		label := clean(f.Label)
+		if seen[label] == nil {
+			seen[label] = map[string]bool{}
 		}
-		h.literals[clean(f.Label)] = lits
+		if b, err := os.ReadFile(f.Path); err == nil {
+			for _, l := range Literals(string(b)) {
+				seen[label][l] = true
+			}
+		}
+	}
+	for label, lits := range seen {
+		h.literals[label] = sorted(lits)
 	}
 	return h
 }

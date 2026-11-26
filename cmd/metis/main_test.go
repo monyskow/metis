@@ -103,14 +103,17 @@ func TestRun(t *testing.T) {
 		wantStdout string
 		wantStderr string
 	}{
-		{name: "no args", wantCode: exitUsage, wantStderr: "Usage:"},
 		{name: "unknown command", args: []string{"frobnicate"}, wantCode: exitUsage, wantStderr: `unknown command "frobnicate"`},
+		{name: "typo of a command", args: []string{"rnu"}, wantCode: exitUsage, wantStderr: `unknown command "rnu"`},
+		{name: "flag first is serve", args: []string{"-port", "70000"}, wantCode: exitUsage, wantStderr: "bad -port 70000"},
+		{name: "flag first is serve, help", args: []string{"-no-open", "-h"}, wantCode: exitOK, wantStderr: "Usage: metis [serve]"},
 		{name: "help", args: []string{"help"}, wantCode: exitOK, wantStdout: "Usage:"},
 		{name: "dash h", args: []string{"-h"}, wantCode: exitOK, wantStdout: "metis run"},
 		{name: "init without dir", args: []string{"init"}, wantCode: exitUsage, wantStderr: "Usage: metis init"},
 		{name: "run bad stage filter", args: []string{"run", "-w", notWS, "-stage-filter", "x"}, wantCode: exitUsage, wantStderr: "bad -stage-filter"},
 		{name: "run bad flag", args: []string{"run", "-nope"}, wantCode: exitUsage},
-		{name: "run not a workspace", args: []string{"run", "-w", notWS}, wantCode: exitUsage, wantStderr: "not a workspace"},
+		{name: "run without scripts", args: []string{"run", "-w", notWS}, wantCode: exitUsage, wantStderr: "no scripts"},
+		{name: "run workspace missing", args: []string{"run", "-w", filepath.Join(notWS, "nope")}, wantCode: exitUsage, wantStderr: "does not exist"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

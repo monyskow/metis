@@ -18,7 +18,6 @@ import (
 	"strings"
 
 	"github.com/monyskow/metis/internal/engine"
-	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/ui"
 	"github.com/monyskow/metis/internal/workspace"
 )
@@ -30,6 +29,7 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	dir := fs.String("w", ".", "workspace `dir`")
 	env := fs.String("env", "", "check sources.`<name>`.sql instead of sources.sql")
+	db := fs.String("db", "", "check the database `file` metis serve -db would open (relative to the current folder)")
 	if err := fs.Parse(args); err != nil {
 		return parseExit(err)
 	}
@@ -65,8 +65,14 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		row("workspace", "NONE: "+err.Error())
 	} else {
 		ok = doctorWorkspace(ws, *env, row, sub) && ok
-		if runs {
-			ok = doctorDatabase(ctx, eng, ws.Root, sub) && ok
+		if *db == "" {
+			sub("database", databaseNote(ws.Root))
+		} else {
+			var dbEng *engine.Engine
+			if runs {
+				dbEng = eng
+			}
+			ok = doctorDatabase(ctx, dbEng, *db, sub) && ok
 		}
 	}
 
@@ -165,10 +171,13 @@ func trustStatus(file, want string) (string, bool) {
 func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v string)) bool {
 	row("workspace", ws.Root)
 	ok := true
-	if src, err := ws.SourcesFile(env); err != nil {
+	switch src, err := ws.SourcesFile(env); {
+	case err != nil:
 		sub("sources", "MISSING: "+err.Error())
 		ok = false
-	} else {
+	case src == "":
+		sub("sources", "none")
+	default:
 		sub("sources", src)
 	}
 	scripts, err := ws.Scripts(nil)
@@ -195,27 +204,52 @@ func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v str
 // bundled engine cannot open.
 const upgradeHint = "https://github.com/monyskow/metis/blob/main/docs/upgrading.md"
 
-// doctorDatabase checks that the engine can open metis.duckdb, the file
-// metis serve opens. A file written by a newer DuckDB (2.x storage, opened
-// by 1.5.x) fails here instead of at serve. The file is attached read-only
-// from an in-memory database after the offline settings, so doctor never
-// creates or changes it, and a missing file is fine: serve creates it.
-func doctorDatabase(ctx context.Context, eng *engine.Engine, root string, sub func(k, v string)) bool {
-	fi, err := os.Stat(filepath.Join(root, server.Database))
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		sub("database", server.Database+" none yet (metis serve creates it)")
-		return true
-	case err != nil:
-		sub("database", server.Database+" CANNOT OPEN: "+err.Error())
-		return false
-	case fi.IsDir():
-		sub("database", server.Database+" CANNOT OPEN: it is a folder")
+// databaseNote is the database line without -db: serve then starts in
+// memory. A metis.duckdb in the workspace, which serve opened before -db,
+// gets a hint.
+func databaseNote(root string) string {
+	if p, ok := oldDatabase(root); ok {
+		return "in memory; found " + p + ", check it with -db " + p
+	}
+	return "in memory (metis serve -db <file> opens a file)"
+}
+
+// doctorDatabase checks that the engine can open db, the -db file of metis
+// serve. A file written by a newer DuckDB fails here instead of at serve.
+// The file is attached read-only from an in-memory database after the
+// offline settings, so doctor never creates or changes it, and a missing
+// file is fine when its folder exists: serve creates it. eng is nil when
+// the engine does not run: then only the checks without it are made.
+func doctorDatabase(ctx context.Context, eng *engine.Engine, db string, sub func(k, v string)) bool {
+	if err := checkDatabaseFlag(db); err != nil {
+		sub("database", db+" CANNOT OPEN: "+err.Error())
 		return false
 	}
-	cmd := eng.Command(ctx, root, "-list", "-noheader")
+	fi, err := os.Stat(db)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		sub("database", db+" none yet (metis serve -db creates it)")
+		return true
+	case err != nil:
+		sub("database", db+" CANNOT OPEN: "+err.Error())
+		return false
+	case fi.IsDir():
+		sub("database", db+" CANNOT OPEN: it is a folder")
+		return false
+	}
+	if eng == nil {
+		// The engine row already counts as the problem.
+		sub("database", db+" not checked: duckdb does not run")
+		return true
+	}
+	abs, err := filepath.Abs(db)
+	if err != nil {
+		sub("database", db+" CANNOT OPEN: "+err.Error())
+		return false
+	}
+	cmd := eng.Command(ctx, "", "-list", "-noheader")
 	cmd.Stdin = strings.NewReader(eng.Preamble(os.TempDir()) +
-		"ATTACH " + engine.Quote(server.Database) + " AS metis_doctor (READ_ONLY);\n" +
+		"ATTACH " + engine.Quote(filepath.ToSlash(abs)) + " AS metis_doctor (READ_ONLY);\n" +
 		"SELECT (SELECT count(*) FROM duckdb_tables() WHERE database_name = 'metis_doctor')" +
 		" + (SELECT count(*) FROM duckdb_views() WHERE database_name = 'metis_doctor' AND NOT internal)" +
 		" + (SELECT count(*) FROM duckdb_sequences() WHERE database_name = 'metis_doctor')" +
@@ -230,13 +264,13 @@ func doctorDatabase(ctx context.Context, eng *engine.Engine, root string, sub fu
 			msg = err.Error()
 		}
 		status, ok, hint := openFailure(msg)
-		sub("database", server.Database+" "+status)
+		sub("database", db+" "+status)
 		if hint {
 			sub("", "see "+upgradeHint)
 		}
 		return ok
 	}
-	sub("database", server.Database+" "+contentSummary(stdout.String()))
+	sub("database", db+" "+contentSummary(stdout.String()))
 	return true
 }
 
@@ -256,7 +290,7 @@ var inUseTexts = []string{
 }
 
 // openFailure turns DuckDB's output for a failed ATTACH into the status
-// after "metis.duckdb", whether doctor still passes, and whether the hint
+// after the file name, whether doctor still passes, and whether the hint
 // to docs/upgrading.md applies.
 func openFailure(msg string) (status string, ok, hint bool) {
 	for _, s := range inUseTexts {

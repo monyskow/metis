@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,9 @@ import (
 func TestMain(m *testing.M) {
 	if os.Getenv(fakeEnv) == "1" {
 		os.Exit(runFake())
+	}
+	if os.Getenv(holdTempEnv) == "1" {
+		os.Exit(holdTempDir())
 	}
 	os.Exit(m.Run())
 }
@@ -129,14 +133,16 @@ func TestStartServesAPI(t *testing.T) {
 	if !strings.HasSuffix(string(got), want) {
 		t.Errorf("stdin after sources:\n%s\nwant suffix:\n%s", got, want)
 	}
-	if _, err := os.Stat(filepath.Join(ws.Root, workspace.TempDir)); err != nil {
-		t.Errorf("tmp/ not created: %v", err)
-	}
+	assertTempDir(t, s, ws)
 
 	s.Stop()
 	if s.Running() {
 		t.Error("running after Stop")
 	}
+	if _, err := os.Stat(s.TempDir()); err == nil {
+		t.Errorf("temp folder %s left after Stop", s.TempDir())
+	}
+	assertOnly(t, ws.Root, "sources.sql")
 	waitDown(t, s.Addr())
 	s.Stop() // no-op
 	if err := s.Restart(context.Background()); !errors.Is(err, ErrStopped) {
@@ -174,17 +180,84 @@ func TestStartEnvSources(t *testing.T) {
 	}
 }
 
+// assertTempDir checks the engine's temp folder: under the OS temp folder,
+// outside the workspace, readable by the user only, and the spill folder in
+// the preamble.
+func assertTempDir(t *testing.T, s *Server, ws *workspace.Workspace) {
+	t.Helper()
+	tmp := s.TempDir()
+	fi, err := os.Stat(tmp)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("temp folder %s: %v", tmp, err)
+	}
+	if !strings.HasPrefix(filepath.Base(tmp), tempDirPrefix) || filepath.Dir(tmp) != filepath.Clean(os.TempDir()) {
+		t.Errorf("temp folder %s is not %s* in %s", tmp, tempDirPrefix, os.TempDir())
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
+		t.Errorf("temp folder mode %v, want 0700", fi.Mode().Perm())
+	}
+	if !strings.Contains(s.input(1), "SET temp_directory = '"+filepath.ToSlash(tmp)+"';") {
+		t.Errorf("preamble does not spill to %s:\n%s", tmp, s.input(1))
+	}
+	if rel, err := filepath.Rel(ws.Root, tmp); err == nil && !strings.HasPrefix(rel, "..") {
+		t.Errorf("temp folder %s is inside the workspace", tmp)
+	}
+}
+
+// assertOnly fails unless dir holds exactly names: serve writes nothing
+// into the workspace.
+func assertOnly(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	if !slices.Equal(got, names) {
+		t.Errorf("%s holds %v, want %v", dir, got, names)
+	}
+}
+
+// tempDirs lists the serve temp folders under the OS temp folder.
+func tempDirs(t *testing.T) []string {
+	t.Helper()
+	dirs, err := filepath.Glob(filepath.Join(os.TempDir(), tempDirPrefix+"*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dirs
+}
+
+// withTempDir points the OS temp folder at a fresh one for this test, so
+// leftover temp folders can be counted.
+func withTempDir(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	if runtime.GOOS == "windows" {
+		t.Setenv("TMP", dir)
+		t.Setenv("TEMP", dir)
+	}
+}
+
 func TestStartErrors(t *testing.T) {
 	tests := []struct {
 		name, sources, db string
+		sql               []string // bodies of Options.SQL files a.sql, b.sql, ...
 		want              []string
 	}{
-		{"sources", "SELECT 1;\n-- fake: fail 1\n", "", []string{"sources.sql failed", "exit status 1", "Catalog Error: boom"}},
-		{"load", "SELECT 1;\n", "", []string{"duckdb failed to load httpserver", "Extension httpserver not found"}},
-		{"forbid", "SELECT 1;\n", "", []string{"duckdb failed to forbid new extension repositories", "cannot forbid"}},
-		{"database", "SELECT 1;\n", "fake: locked", []string{"duckdb failed to open " + Database, "exit status 1", "Conflicting lock"}},
-		{"default", "SELECT 1;\n", "fake: nouse", []string{"duckdb failed to make " + Database + " the default database", "cannot use"}},
-		{"boot", "SELECT 1;\n", "fake: nodetach", []string{"duckdb failed to switch from its boot database to " + Database, "cannot detach"}},
+		{"sources", "SELECT 1;\n-- fake: fail 1\n", "", nil, []string{"sources.sql failed", "exit status 1", "Catalog Error: boom"}},
+		{"load", "SELECT 1;\n", "", nil, []string{"duckdb failed to load httpserver", "Extension httpserver not found"}},
+		{"forbid", "SELECT 1;\n", "", nil, []string{"duckdb failed to forbid new extension repositories", "cannot forbid"}},
+		{"database", "SELECT 1;\n", "fake: locked", nil, []string{"duckdb failed to open db/my.duckdb", "exit status 1", "Conflicting lock"}},
+		{"use", "SELECT 1;\n", "fake: nouse", nil, []string{"duckdb failed to make db/my.duckdb the default database", "cannot use"}},
+		{"detach", "SELECT 1;\n", "fake: nodetach", nil, []string{"duckdb failed to make db/my.duckdb the default database", "cannot detach"}},
+		{"first sql", "SELECT 1;\n", "", []string{"-- fake: fail 2\n", "SELECT 1;\n"}, []string{"a.sql failed", "exit status 2", "Catalog Error: boom"}},
+		{"second sql", "SELECT 1;\n", "", []string{"SELECT 1;\n", "-- fake: fail 2\n"}, []string{"b.sql failed", "exit status 2"}},
+		{"sql after no sources", "", "", []string{"-- fake: fail 1\n"}, []string{"a.sql failed"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -194,13 +267,33 @@ func TestStartErrors(t *testing.T) {
 			case "forbid":
 				t.Setenv(fakeNoForbidEnv, "1")
 			}
+			withTempDir(t)
 			ws := testWS(t, tt.sources)
-			if tt.db != "" {
-				if err := os.WriteFile(filepath.Join(ws.Root, Database), []byte(tt.db), 0o644); err != nil {
+			if tt.sources == "" {
+				if err := os.Remove(filepath.Join(ws.Root, "sources.sql")); err != nil {
 					t.Fatal(err)
 				}
 			}
-			_, err := Start(context.Background(), fakeEngine{}, ws, Options{})
+			cwd := t.TempDir()
+			t.Chdir(cwd)
+			var opt Options
+			if tt.db != "" {
+				if err := os.Mkdir("db", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				opt.Database = filepath.Join("db", "my.duckdb")
+				if err := os.WriteFile(opt.Database, []byte(tt.db), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, body := range tt.sql {
+				name := string(rune('a'+i)) + ".sql"
+				if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				opt.SQL = append(opt.SQL, name)
+			}
+			_, err := Start(context.Background(), fakeEngine{}, ws, opt)
 			if err == nil {
 				t.Fatal("no error")
 			}
@@ -212,56 +305,131 @@ func TestStartErrors(t *testing.T) {
 			if strings.Contains(err.Error(), "metis:") {
 				t.Errorf("error leaks markers: %q", err)
 			}
-			assertNoBootDirs(t, ws)
+			if left := tempDirs(t); len(left) > 0 {
+				t.Errorf("temp folders left after a failed start: %v", left)
+			}
 		})
 	}
 }
 
-// assertNoBootDirs fails if an engine's boot folder is left in tmp/.
-func assertNoBootDirs(t *testing.T, ws *workspace.Workspace) {
-	t.Helper()
-	left, err := filepath.Glob(filepath.Join(ws.Root, workspace.TempDir, "engine-*"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(left) > 0 {
-		t.Errorf("boot folders left: %v", left)
-	}
-}
-
-// The database is attached after the preamble, never named on the command
-// line (#65), and every engine gets its own boot folder, removed when it ends.
+// No database file is named on the command line (#65; the fake refuses
+// one): the engine starts in memory and attaches the database after the
+// preamble, in memory by default. A restart keeps the temp folder.
 func TestStartAttachesDatabaseAfterPreamble(t *testing.T) {
+	withTempDir(t)
 	ws := testWS(t, "SELECT 1;\n")
 	s := start(t, ws, Options{})
-	boots, _ := filepath.Glob(filepath.Join(ws.Root, workspace.TempDir, "engine-*"))
-	if len(boots) != 1 {
-		t.Errorf("boot folders while running: %v, want one", boots)
-	}
 	if err := s.Restart(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	boots2, _ := filepath.Glob(filepath.Join(ws.Root, workspace.TempDir, "engine-*"))
-	if len(boots2) != 1 || slices.Equal(boots, boots2) {
-		t.Errorf("boot folders after restart: %v, before: %v; want one new one", boots2, boots)
-	}
-	// tmp/ deleted while serve runs (git clean -fdX): Restart still works.
-	if err := os.RemoveAll(filepath.Join(ws.Root, workspace.TempDir)); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Restart(context.Background()); err != nil {
-		t.Fatalf("restart without tmp/: %v", err)
+	if dirs := tempDirs(t); len(dirs) != 1 || dirs[0] != s.TempDir() {
+		t.Errorf("temp folders after restart: %v, want only %s", dirs, s.TempDir())
 	}
 	s.Stop()
-	assertNoBootDirs(t, ws)
+	if dirs := tempDirs(t); len(dirs) > 0 {
+		t.Errorf("temp folders after Stop: %v", dirs)
+	}
+	assertOnly(t, ws.Root, "sources.sql")
 
 	in := s.input(1234)
 	preamble := strings.Index(in, markerPreamble)
-	attach := strings.Index(in, "ATTACH '"+Database+"' AS "+DatabaseName+";")
+	attach := strings.Index(in, "ATTACH ':memory:' AS "+DatabaseName+";")
 	use := strings.Index(in, "USE "+DatabaseName+";")
+	detach := strings.Index(in, "DETACH "+startupDBName+";")
 	sources := strings.Index(in, ".read ")
-	if preamble < 0 || attach < preamble || use < attach || sources < use {
-		t.Errorf("want preamble, ATTACH, USE, .read in that order:\n%s", in)
+	if preamble < 0 || attach < preamble || use < attach || detach < use || sources < detach {
+		t.Errorf("want preamble, ATTACH, USE, DETACH, .read in that order:\n%s", in)
+	}
+}
+
+// -db: a file relative to the current folder, attached by its absolute
+// path, with forward slashes.
+func TestStartDatabaseFile(t *testing.T) {
+	ws := testWS(t, "SELECT 1;\n")
+	t.Chdir(t.TempDir())
+	s := start(t, ws, Options{Database: "my.duckdb"})
+	abs, err := filepath.Abs("my.duckdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ATTACH '" + filepath.ToSlash(abs) + "' AS " + DatabaseName + ";"
+	if !strings.Contains(s.input(1), want) {
+		t.Errorf("stdin lacks %q:\n%s", want, s.input(1))
+	}
+	if strings.Contains(s.input(1), "ATTACH ':memory:'") {
+		t.Errorf("stdin attaches memory too:\n%s", s.input(1))
+	}
+}
+
+// Without sources.sql the engine starts with no sources .read and no hide
+// markers.
+func TestStartWithoutSources(t *testing.T) {
+	ws := testWS(t, "")
+	if err := os.Remove(filepath.Join(ws.Root, "sources.sql")); err != nil {
+		t.Fatal(err)
+	}
+	s := start(t, ws, Options{})
+	if code := query(t, s, s.Token()); code != http.StatusOK {
+		t.Errorf("status %d", code)
+	}
+	in := s.input(1)
+	if strings.Contains(in, ".read ") || strings.Contains(in, "metis: hide") {
+		t.Errorf("stdin reads a sources file:\n%s", in)
+	}
+	s.Stop()
+	assertOnly(t, ws.Root)
+	if err := os.WriteFile(filepath.Join(ws.Root, "sources.prod.sql"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Start(context.Background(), fakeEngine{}, ws, Options{}); err == nil || !strings.Contains(err.Error(), "-env") {
+		t.Errorf("only sources.prod.sql: %v", err)
+	}
+}
+
+// The SQL files run after the sources file, in the order given, each
+// between hide markers, and again on every restart.
+func TestStartSQLFiles(t *testing.T) {
+	dir := t.TempDir()
+	order := filepath.Join(dir, "order")
+	ws := testWS(t, "-- fake: pids "+order+"\n")
+	t.Chdir(dir)
+	for _, f := range []string{"b.sql", "a.sql"} {
+		if err := os.WriteFile(f, []byte("-- fake: pids "+order+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := start(t, ws, Options{SQL: []string{"b.sql", "a.sql", "b.sql"}})
+	in := s.input(1)
+	last := strings.Index(in, ".print "+markerSources)
+	for i, f := range []string{"b.sql", "a.sql", "b.sql"} {
+		abs := filepath.ToSlash(filepath.Join(dir, f))
+		read := strings.Index(in[last:], "metis: hide begin "+f+"\n")
+		if read < 0 {
+			t.Fatalf("file %d (%s) missing or out of order:\n%s", i, f, in)
+		}
+		last += read
+		if !strings.HasPrefix(in[last:], "metis: hide begin "+f+"\n.output stderr\n.print metis: hide begin "+f+"\n.output\n.read '"+abs+"'\n") {
+			t.Errorf("file %d is not read by its absolute path between markers:\n%s", i, in[last:])
+		}
+	}
+	if httpCall := strings.Index(in, "httpserve_start("); httpCall < last {
+		t.Errorf("httpserve_start before the SQL files:\n%s", in)
+	}
+	if p := pids(t, order); len(p) != 4 {
+		t.Errorf("sources and SQL files ran %d times, want 4", len(p))
+	}
+	if err := s.Restart(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p := pids(t, order); len(p) != 8 {
+		t.Errorf("after restart: %d runs, want 8", len(p))
+	}
+	// A file gone at restart fails the restart, naming the file.
+	if err := os.Remove("a.sql"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restart(context.Background()); err == nil || !strings.HasPrefix(err.Error(), "a.sql failed") {
+		t.Errorf("restart without a.sql: %v", err)
 	}
 }
 
@@ -270,7 +438,8 @@ func TestStartAttachesDatabaseAfterPreamble(t *testing.T) {
 // and only then the database, sources.sql and the API.
 func TestInputOrder(t *testing.T) {
 	ws := testWS(t, "SELECT 1;\n")
-	s := &Server{eng: fakeEngine{}, root: ws.Root, sources: "sources.sql", token: "tok"}
+	s := &Server{eng: fakeEngine{}, root: ws.Root, sources: "sources.sql", token: "tok", tmp: &tempDir{path: "/t"},
+		sql: []sqlFile{{label: "setup.sql", path: "/x/setup.sql"}}}
 	in := s.input(1234)
 	steps := []string{
 		fakeFirst,
@@ -280,9 +449,11 @@ func TestInputOrder(t *testing.T) {
 		".print " + markerLoaded,
 		"SET allow_extension_repositories = 'forbidden';",
 		".print " + markerLocked,
-		"DETACH " + DatabaseName + ";",
-		"ATTACH '" + Database + "' AS " + DatabaseName + ";",
-		".read ",
+		"ATTACH ':memory:' AS " + DatabaseName + ";",
+		"DETACH " + startupDBName + ";",
+		".read 'sources.sql'",
+		".read '/x/setup.sql'",
+		".print metis: sql 1 done",
 		"httpserve_start(",
 	}
 	if !strings.HasPrefix(in, fakeFirst+"\n") {
@@ -582,35 +753,8 @@ func TestRestartKeepsFixedPort(t *testing.T) {
 	}
 }
 
-func TestRemoveStaleBootDirs(t *testing.T) {
-	tmp := t.TempDir()
-	now := time.Now()
-	mk := func(name string, age time.Duration) string {
-		d := filepath.Join(tmp, name)
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(d, DatabaseName), []byte("x"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(d, now.Add(-age), now.Add(-age)); err != nil {
-			t.Fatal(err)
-		}
-		return d
-	}
-	stale := mk(bootDirPrefix+"1", staleBootAge+time.Minute)
-	young := mk(bootDirPrefix+"2", time.Second) // a serve starting right now
-	other := mk("keep", staleBootAge+time.Minute)
-	removeStaleBootDirs(tmp, now)
-	for d, want := range map[string]bool{stale: false, young: true, other: true} {
-		if _, err := os.Stat(d); (err == nil) != want {
-			t.Errorf("%s: exists %v, want %v", filepath.Base(d), err == nil, want)
-		}
-	}
-}
-
 func TestStepWriter(t *testing.T) {
-	var w stepWriter
+	w := stepWriter{known: []string{markerPreamble, markerSources, sqlMarker(0)}}
 	_, _ = w.Write([]byte(strings.Repeat("y", 1000) + "\nmetis: pre"))
 	_, _ = w.Write([]byte("amble done\r\n" + strings.Repeat("z", 100000)))
 	_, _ = w.Write([]byte("metis: sources done\n")) // tail of a long line, not a marker
@@ -619,6 +763,10 @@ func TestStepWriter(t *testing.T) {
 	}
 	if w.seen(markerSources) {
 		t.Error("marker at the end of a long line taken as a marker")
+	}
+	_, _ = w.Write([]byte("\nmetis: sql 1 done\nmetis: sql 2 done\n"))
+	if !w.seen(sqlMarker(0)) || w.seen(sqlMarker(1)) {
+		t.Error("only known markers count")
 	}
 }
 

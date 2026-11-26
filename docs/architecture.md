@@ -14,6 +14,7 @@ duckdb CLI process  ───  LOAD httpserver FROM query_farm; httpserve_start(
    └─ reads data/**/*.parquet, csv, xlsx; writes with COPY TO
 
 metis serve  = start both of the above, open browser, stop both on exit
+               (also plain "metis"; in-memory database unless -db <file>)
 metis run    = one duckdb process per script, log to stdout and logs/, exit code
 ```
 
@@ -58,9 +59,13 @@ The tool folder is read-only at runtime. Nothing is written into it.
 
 ## Workspace layout
 
+Any folder is a workspace; every entry below is optional. `metis init`
+creates `sources.sql`, an example script and `.gitignore`, but nothing
+needs it: `metis` alone serves the current folder.
+
 ```
 <workspace>/
-  sources.sql            # LOAD + ATTACH statements, the "connections"
+  sources.sql            # optional: LOAD + ATTACH statements, the "connections"
   sources.<env>.sql      # optional per-environment variants, picked with -env
   scripts/
     10_extract_erp.sql   # numeric prefix = stage
@@ -72,15 +77,22 @@ The tool folder is read-only at runtime. Nothing is written into it.
   logs/
     run-<timestamp>.log
     run-<timestamp>.json
-  metis.duckdb           # optional cache: views over parquet; safe to delete
-  .gitignore             # data/, logs/, sources*.sql, metis.duckdb
+  tmp/                   # metis run only: DuckDB spill files
+  metis.duckdb           # optional cache, opened by metis serve -db metis.duckdb; safe to delete
+  .gitignore             # data/, logs/, tmp/, sources*.sql, *.duckdb
 ```
 
 Rules:
 - All paths in scripts are relative to the workspace root. metis sets the
   working directory of every duckdb process to the workspace.
 - Forward slashes everywhere. DuckDB accepts them on Windows.
-- `sources.sql` is executed first in every process, before the script.
+- `sources.sql` is executed first in every process, before the script,
+  when the workspace has one. Without it there are no connections, which
+  is fine for scripts over files. Two cases stay errors (exit 2): `-env
+  <name>` without `sources.<name>.sql`, and a folder that has only
+  `sources.<name>.sql` files and no `-env` (a deployed workspace run
+  without its connections is likely a mistake). The report's `sources`
+  is then `""` and the log line says `sources none`.
 - Scripts are plain DuckDB SQL plus CLI dot commands (`.read`, `.print`).
 - `metis run` creates `data/raw`, `data/stage`, `data/mart`, `logs/` and
   `tmp/` when missing, because `COPY TO` does not create folders. Any other
@@ -199,13 +211,16 @@ The same for every command.
 
 | Code | Meaning | When |
 |---|---|---|
-| 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `-h`. `serve`: stopped with CTRL+C or SIGTERM after the UI was up |
-| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/` or the sources file cannot be read (permission, I/O). `serve`: the same engine and file problems, the UI not embedded in the binary, the engine failed to start, the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created |
-| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter` or `-port`, not a workspace (folder missing, not a folder, or no `sources*.sql`), `sources.<env>.sql` missing, unknown script, no script matches the stage filter, a script path with a quote. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows) |
+| 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/` or the sources file cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file or a `-sql` file, or a `-db` file DuckDB cannot open), the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created |
+| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter` or `-port`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
 | 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
 Rule of thumb: 2 means changing the command line (or the workspace files
-it names) fixes it; anything else that goes wrong is 1. Arguments are
+it names) fixes it; anything else that goes wrong is 1. A folder without
+`sources.sql` is not an error (until #75 it was "not a workspace", exit 2),
+and `metis` with no arguments serves the current folder (until #75 it
+printed the usage and exited 2). Arguments are
 checked before metis looks for DuckDB, so a bad argument gives 2 even on
 a machine where the engine is missing. Codes outside
 this table come from the OS, not from metis: a second CTRL+C or a
@@ -239,7 +254,7 @@ running in parallel interleave.
 metis messages:
 
 ```
-run <run id> in <workspace>, sources <file>, <n> stage(s), parallel <n>
+run <run id> in <workspace>, sources <file>, <n> stage(s), parallel <n>     <file> is none without one
 stage <n>: <n> script(s)
 start <script>
 <script>: <error>                                  DuckDB could not be started
@@ -352,7 +367,7 @@ cancelled. Indented UTF-8 JSON.
 | `duckdb_version` | string | DuckDB version, `v1.5.0` |
 | `platform` | string | DuckDB platform, `linux_amd64`; empty when unknown |
 | `workspace` | string | Absolute workspace path, OS separators |
-| `sources` | string | Sources file used, relative to the workspace |
+| `sources` | string | Sources file used, relative to the workspace; `""` when the workspace has none |
 | `status` | string | `ok`, `failed` or `cancelled`; matches the exit code 0, 1, 130 |
 | `start`, `end` | string | RFC 3339 time with local offset and fraction |
 | `log` | string | The run's log, relative to the workspace, forward slashes |
@@ -383,13 +398,55 @@ Compatibility rules:
 ## `metis serve`
 
 ```
-metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
+metis serve [-w <dir>] [-env <name>] [-db <file>] [-sql <file>]... [-port <ui-port>] [-no-open]
+metis [flags]     # the same: no command, or a flag first, is serve
 ```
 
-1. Generate a random token.
+The workspace is any existing folder (`-w`, default the current one);
+`sources.sql` is optional (see [metis run](#metis-run) for the two cases
+that stay exit 2). `-db` and `-sql` paths are relative to the current
+folder, not to `-w`, like any other file argument, and are checked before
+anything starts: a missing `-sql` file, or a missing folder for `-db`, is
+exit 2. When `-db` is not given and the workspace has a `metis.duckdb`
+(which serve opened by default before #75), metis prints
+`found metis.duckdb, not opened; use -db metis.duckdb`, with the path as
+`-db` takes it from the current folder: relative when the workspace is at
+or below it (`-w shop` gives `-db shop/metis.duckdb`), absolute otherwise,
+and quoted for the shell when it has spaces or other special characters
+(single quotes on unix, double quotes on Windows). `doctor` says the same.
+When the workspace is the tool folder (a double click on `metis.exe`), it
+warns that files written there are lost when the tool is replaced;
+`metis run` warns the same. On Windows, `metis` started with no arguments
+on a console of its own (`GetConsoleProcessList` returns 1: a double click
+in Explorer) waits for Enter before it exits with an error, so the window
+does not close before the message can be read. Started from a shell, Task
+Scheduler or with redirected stdin it never waits.
+
+1. Generate a random token, and create the engine's temp folder,
+   `<OS temp>/metis-serve-<random>/` (`os.MkdirTemp`: mode 0700). It is the
+   engine's `temp_directory`, where DuckDB spills big sorts, joins and
+   in-memory tables; it lives as long as the `metis serve` (restarts keep
+   it) and is removed when it stops. `TMPDIR` (on Windows `TEMP` or `TMP`)
+   moves it, for example off a RAM-backed `/tmp`. So without `-db` serve
+   writes nothing into the workspace and works in a read-only folder.
+   - A metis that does not stop cleanly (kill -9, a crash, `taskkill /F`,
+     a closed console) cannot remove its folder, and spill files can be
+     large. So each serve holds `metis.lock` in its folder locked for its
+     whole life (`flock` on unix, `LockFileEx` on Windows; the OS drops the
+     lock when the process ends, however it ends) and writes its pid into
+     it once locked. Every start first sweeps `<OS temp>/metis-serve-*`:
+     a folder (not a symlink) owned by the current user (on Windows: the
+     user, or the token's default owner, which is the Administrators
+     group for an elevated administrator) whose lock can be taken belongs
+     to a dead serve and is removed. Age alone decides nothing, as a
+     long-running serve is alive. A folder with no lock file or an empty
+     one may be a serve between creating the folder and taking its lock,
+     so it is removed only after a minute. `TestSweepTempDirs` and
+     `TestSweepAfterKill` (`internal/server`) and `scripts/smoke.sh` check
+     it.
 2. Start the engine (package `internal/server`):
    ```
-   duckdb -bail -batch -init <null device> -unsigned tmp/engine-<random>/metis   # cwd = workspace
+   duckdb -bail -batch -init <null device> -unsigned     # cwd = workspace, no database argument
    ```
    with stdin (see [Offline extension loading](#offline-extension-loading)
    for the first lines and `-unsigned`):
@@ -398,60 +455,79 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    SET allow_unsigned_extensions = false;
    SET VARIABLE metis_unsigned_check = CASE WHEN ... THEN error(...) END;
    RESET VARIABLE metis_unsigned_check;
-   SET extension_directories = [...];   -- offline settings, as in metis run
+   SET extension_directories = [...];   -- offline settings, as in metis run;
+   SET temp_directory = '<OS temp>/metis-serve-<random>';
    .print metis: preamble done
    LOAD httpserver FROM query_farm;
-   SET allow_extension_repositories = 'forbidden';
    .print metis: httpserver loaded
-   ATTACH ':memory:' AS metis_boot;
-   USE metis_boot;
-   DETACH metis;
-   .print metis: boot database detached
-   ATTACH 'metis.duckdb' AS metis;
+   SET allow_extension_repositories = 'forbidden';
+   .print metis: repositories forbidden
+   ATTACH ':memory:' AS metis;          -- or ATTACH '<absolute -db path>' AS metis
    .print metis: database opened
    USE metis;
-   DETACH metis_boot;
+   DETACH memory;
    .print metis: database attached
-   .print metis: hide begin sources.sql   -- on stdout and stderr, as in metis run
-   .read 'sources.sql'
+   .print metis: hide begin sources.sql   -- on stdout and stderr, as in metis run;
+   .read 'sources.sql'                    -- only when there is one
    .print metis: hide end
    .print metis: sources done
+   .print metis: hide begin setup.sql     -- each -sql file, in order
+   .read '<absolute path of setup.sql>'
+   .print metis: hide end
+   .print metis: sql 1 done
    SELECT httpserve_start('127.0.0.1', <api-port>, '<token>') AS httpserver;
    ```
    The alias keeps the token out of the result header DuckDB prints, which
    `metis serve` shows in the terminal.
-   - `metis.duckdb` is attached after the offline settings, never named on
-     the command line: DuckDB opens a command-line database before it reads
-     stdin, and opening can load extensions (a SQLite-format file loads
-     `sqlite_scanner`), which would then come from `~/.duckdb` or the
-     network (#65).
-   - It must still be the default database of every connection. httpserver
-     runs each request on a new connection, and `USE` is per connection: a
-     plain `ATTACH ...; USE metis;` leaves requests in `memory`, so
-     `CREATE TABLE x` from Duck-UI would be lost on restart. DuckDB 1.5 has
-     no SQL to set the instance's default database (`search_path` and
-     `schema` are per connection; `SET GLOBAL search_path` is refused); new
-     connections get the name of the startup database, even after it is
-     detached. So the engine starts on an empty boot file named `metis`,
-     which DuckDB creates (opening it loads nothing), swaps it for
-     `metis.duckdb` under the same name, and requests land there:
-     `current_database()` is `metis`, `SHOW DATABASES` lists `metis` and
-     what `sources.sql` attaches, as before. This relies on how DuckDB
-     picks the default database, which is not a documented interface: it
-     is verified on v1.5.6 and on v2.0.1 with the Query.Farm httpserver
-     (#58). 2.0.1 moves the default to the oldest database left on
-     `DETACH`, which is `metis.duckdb` here too. When the DuckDB pin
-     moves, run `TestRealDatabaseIsDefault` (`internal/server`) on the
-     new build before anything else.
-     Each engine gets its own boot folder, `tmp/engine-<random>/`, passed
-     relative to the workspace, and removed when it exits. Folders left by
-     a metis that was killed are removed by
-     the next `metis serve` once they are 10 minutes old. Age is all it
-     checks, so it may remove the folder of an engine still running; that
-     is harmless because the engine detached its boot file right after
-     starting and never opens it again.
-   - WAL replay happens at the `ATTACH`, and DuckDB checkpoints attached
-     databases on exit as it did the startup one.
+   - The database is in memory unless `-db` names a file. Either way it is
+     attached as `metis`, so SQL is the same with and without `-db`
+     (`metis.main.t`, `current_database()`). DuckDB creates a missing
+     `-db` file. An in-memory database starts empty on every start and
+     restart; `sources.sql` and the `-sql` files fill it again.
+   - No database is named on the command line: DuckDB opens a command-line
+     database before it reads stdin, and opening can load extensions (a
+     SQLite-format file loads `sqlite_scanner`), which would then come from
+     `~/.duckdb` or the network (#65). The `-db` file is attached after the
+     offline settings, by its absolute path with forward slashes, on stdin.
+     Paths never go on the command line, where Windows passes them in the
+     ANSI code page and mangles other characters; stdin is UTF-8.
+   - The database must still be the default database of every connection.
+     httpserver runs each request on a new connection, and `USE` is per
+     connection: a plain `ATTACH ...; USE metis;` leaves requests in
+     `memory`, so `CREATE TABLE x` from Duck-UI would not land in `metis`.
+     DuckDB has no SQL to set the instance's default database
+     (`search_path` and `schema` are per connection; `SET GLOBAL
+     search_path` is refused). DuckDB 2.0.1 moves the default to the
+     oldest database left on `DETACH`. So the engine starts on its own
+     in-memory database, `memory`, which opens nothing, attaches `metis`,
+     and detaches `memory`: new connections start in `metis`,
+     `SHOW DATABASES` lists `metis` and what `sources.sql` attaches, as
+     before. This relies on how DuckDB picks the default database, which
+     is not a documented interface: it is verified on v2.0.1 with the
+     Query.Farm httpserver, for `:memory:` and for a file. When the DuckDB
+     pin moves, run `TestRealDatabaseIsDefault` and
+     `TestRealDatabaseFile` (`internal/server`) on the new build before
+     anything else. Until #75 the engine started on an empty boot file
+     named `metis` under `tmp/engine-<random>/` and swapped it for
+     `metis.duckdb`; DuckDB 1.5 kept the startup database's name as the
+     default after `DETACH`, so it needed that. On 2.0.1 starting on
+     `:memory:` is enough (checked: every new httpserver connection
+     reports `current_database()` `metis`), and the boot folder is gone.
+   - The sources file and each `-sql` file run between hide markers,
+     labelled with the file name as given, so a failing statement is
+     reported and hidden the same way: `LINE n: <setup.sql text hidden>`
+     and its quoted strings as `<hidden>` (package `internal/redact`, see
+     [metis run](#metis-run)). Each start reads the files again for their
+     strings. Two files whose labels clean to the same word share their
+     strings.
+   - The `-sql` files run on every start and restart, after the sources
+     file, so their connections are there. With `-db` they run again
+     against the same file: they must be safe to repeat
+     (`CREATE OR REPLACE`, `IF NOT EXISTS`). A path with a quote or a line
+     break is refused (exit 2): the CLI's `.read` has no escape for a
+     quote.
+   - With `-db`, WAL replay happens at the `ATTACH`, and DuckDB
+     checkpoints attached databases on exit.
    `<api-port>` is chosen free on loopback; if another program takes it
    before DuckDB binds, metis retries with a new port. Auth is the
    `X-API-Key` header, which is what Duck-UI sends when an API key is
@@ -473,13 +549,15 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    - Ready means a query with the token returns 200 and a random value it
      selected (`/ping` answers without a token, and a foreign service on the
      port could answer 200, so neither proves anything). If DuckDB exits first,
-     the `.print` markers tell which step broke: the swap from the boot
-     database, attaching `metis.duckdb` (for example locked by another
-     process: "duckdb failed to open metis.duckdb" with DuckDB's message),
-     making it the default (`USE`, `DETACH metis_boot`), `sources.sql` (reported with the file name and DuckDB's message), or
-     `LOAD httpserver`.
+     the `.print` markers tell which step broke: `LOAD httpserver`,
+     forbidding new repositories, attaching the `-db` file (for example
+     locked by another process: "duckdb failed to open data.duckdb" with
+     DuckDB's message), making it the default (`USE`, `DETACH memory`),
+     `sources.sql` or a `-sql` file ("setup.sql failed" with DuckDB's
+     message, its text hidden), or `httpserve_start`.
    - Restart (the only cancel, see limits) kills the process and starts it
-     again with the same token and port; `sources.sql` runs again. If the
+     again with the same token and port; `sources.sql` and the `-sql`
+     files run again, an in-memory database starts empty. If the
      port was picked automatically and is taken meanwhile, the engine moves
      to a new free port, so the `/api/` proxy reads the address per request.
    - httpserver handles one connection at a time and keeps idle
@@ -619,8 +697,9 @@ metis serve [-w <dir>] [-env <name>] [-port <ui-port>] [-no-open]
    a running query at worst (on Windows the job object ends it at once,
    see [Shutdown on Windows](#shutdown-on-windows)).
 6. When stdin is a terminal, typing `r` and Enter restarts the engine:
-   the only way to cancel a stuck query (issue #8). sources.sql runs again,
-   temp tables and `SET` settings are lost. The UI has no restart button.
+   the only way to cancel a stuck query (issue #8). sources.sql and the
+   `-sql` files run again, temp tables, `SET` settings and an in-memory
+   database are lost. The UI has no restart button.
    The restart runs in the background; another `r` meanwhile is refused.
    As a background job (`metis serve &`) metis ignores SIGTTIN, so reading
    the terminal fails instead of stopping the process, and the key is
@@ -892,15 +971,16 @@ are allowed. So the serve engine, and doctor's `httpserver` check, start
 with `-unsigned` and begin with `engine.Repositories`: set the directory,
 turn unsigned extensions off (DuckDB lets it go off, never back on), and
 stop if it is still on. Nothing loads before that: the engine starts on an
-in-memory database or a boot file DuckDB creates itself, and the offline
-settings come next. After `LOAD httpserver FROM query_farm`, `SET
-allow_extension_repositories = 'forbidden'` (one-way too) stops SQL from
-`sources.sql` or the API from adding a repository with a key of its own
+in-memory database, and the offline settings come next. After `LOAD
+httpserver FROM query_farm`, `SET allow_extension_repositories =
+'forbidden'` (one-way too) stops SQL from the `-db` file, `sources.sql`,
+the `-sql` files or the API from adding a repository with a key of its own
 (`CREATE EXTENSION REPOSITORY ... USING PUBLIC KEY`), which would make
 extensions signed with that key loadable. Other settings still work, so
 there is no `lock_configuration`. `metis run` never gets `-unsigned`.
-Tests: `TestRealLockedDown` and `TestRealReadOnlyTrustFolder`
-(`internal/server`) and the serve part of `scripts/smoke.sh`.
+Tests: `TestRealLockedDown`, `TestRealSQLFileLockedDown` and
+`TestRealReadOnlyTrustFolder` (`internal/server`) and the serve part of
+`scripts/smoke.sh`.
 
 ## Platform matrix
 
@@ -959,16 +1039,18 @@ runs SQL with filesystem access.
   The UI key is separate from the engine token so the browser (and
   Duck-UI's IndexedDB, where it stores connections) never holds a key that
   works on the engine port directly.
-- The UI key is stable per workspace: `uiserver.LoadOrCreateKey` keeps it
-  in `tmp/ui.key` (git-ignored, mode 0600; whoever can read it can read
-  `sources.sql` too). A tab stays open across a restart of `metis serve`
-  and keeps the key from the `env.js` it loaded, so with a new key every
-  run its next query fails until reloaded (checked in headless Chrome).
-  With the stored key it just works. A wrong key (another workspace on the
-  same port, a deleted key file) gets 403 with "this page belongs to an
-  earlier metis session. Reload the page.", which Duck-UI shows as is; it
-  replaces the text of a 401 with "Authentication failed - check your
-  credentials".
+- The UI key is new on every start of `metis serve` and stored nowhere
+  (until #75 it was kept in `tmp/ui.key` in the workspace, so a tab
+  survived a restart of metis; serve now writes nothing there). A tab
+  keeps the key from the `env.js` it loaded, so after a restart of metis
+  (not of the engine, which keeps the UI key) its next query fails until
+  the page is reloaded (checked in headless Chrome). A wrong key (an
+  earlier metis session, another workspace on the same port) gets 403
+  with "this page belongs to an earlier metis session. Reload the page.",
+  which Duck-UI shows as is; it replaces the text of a 401 with
+  "Authentication failed - check your credentials". Scripts that query
+  `/api/` read the key from `env.js` as the browser does
+  (`scripts/lib/serve.mjs`).
 - `env.js` holds the UI key, so no other site may read it:
   `Cross-Origin-Resource-Policy: same-origin` stops `<script src>` from
   another origin, and requests marked `Sec-Fetch-Site: cross-site` or

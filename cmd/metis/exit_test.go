@@ -43,6 +43,8 @@ func TestBadArgsBeforeEngine(t *testing.T) {
 		{"run unknown script", []string{"run", "-w", ws, "scripts/99_nope.sql"}, "not found"},
 		{"run no stage match", []string{"run", "-w", ws, "-stage-filter", "50"}, "stage filter"},
 		{"serve unknown env", []string{"serve", "-w", ws, "-env", "prdo"}, "sources.prdo.sql"},
+		{"serve missing -sql", []string{"serve", "-w", ws, "-sql", filepath.Join(ws, "nope.sql")}, "nope.sql not found"},
+		{"serve -db folder missing", []string{"-w", ws, "-db", filepath.Join(ws, "nope", "x.duckdb")}, "does not exist"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -93,6 +95,27 @@ func TestWorkspacePermissionExit(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A -db whose folder cannot be looked at is a failure (1) that names the
+// flag and keeps the real cause.
+func TestServeDatabasePermissionExit(t *testing.T) {
+	skipUnlessUnixUser(t)
+	withUI(t, fakeUI)
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	locked := filepath.Join(t.TempDir(), "locked")
+	if err := os.MkdirAll(filepath.Join(locked, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	db := filepath.Join(locked, "sub", "x.duckdb")
+	code, stderr := runCode(t, "serve", "-w", newWorkspace(t), "-db", db)
+	if code != exitFailed || !strings.Contains(stderr, "-db "+db+": ") || !strings.Contains(stderr, "permission denied") {
+		t.Errorf("code = %d, stderr = %q; want %d naming -db with the permission error", code, stderr, exitFailed)
 	}
 }
 

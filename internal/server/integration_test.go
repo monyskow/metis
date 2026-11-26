@@ -106,12 +106,13 @@ func TestRealServe(t *testing.T) {
 	if body := mustPost(t, s, "SELECT current_database() AS db"); !strings.Contains(body, "metis") {
 		t.Errorf("database %q, want metis", body)
 	}
-	if _, err := os.Stat(filepath.Join(ws.Root, server.Database)); err != nil {
-		t.Errorf("%s not created: %v", server.Database, err)
+	if _, err := os.Stat(filepath.Join(ws.Root, server.Database)); err == nil {
+		t.Errorf("%s created without -db", server.Database)
 	}
-	// Spilling and relative paths go to the workspace.
-	if body := mustPost(t, s, "SELECT current_setting('temp_directory') AS t"); !strings.Contains(body, "/tmp") {
-		t.Errorf("temp_directory %q", body)
+	// Spilling goes to the serve temp folder, relative paths to the
+	// workspace.
+	if body := mustPost(t, s, "SELECT current_setting('temp_directory') AS t"); !strings.Contains(body, filepath.ToSlash(s.TempDir())) {
+		t.Errorf("temp_directory %q, want %s", body, s.TempDir())
 	}
 	mustPost(t, s, "CREATE TEMP TABLE session_state AS SELECT 1 AS x")
 
@@ -218,18 +219,25 @@ func TestRealMissingHTTPServer(t *testing.T) {
 func TestRealDatabaseLocked(t *testing.T) {
 	eng := realEngine(t)
 	ws := realWS(t, "")
-	s, err := server.Start(context.Background(), eng, ws, server.Options{})
+	db := filepath.Join(t.TempDir(), "shared.duckdb")
+	s, err := server.Start(context.Background(), eng, ws, server.Options{Database: db})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Stop()
-	_, err = server.Start(context.Background(), eng, ws, server.Options{})
+	// Two in-memory engines on one workspace are fine.
+	other, err := server.Start(context.Background(), eng, ws, server.Options{})
+	if err != nil {
+		t.Fatalf("second in-memory engine: %v", err)
+	}
+	other.Stop()
+	_, err = server.Start(context.Background(), eng, ws, server.Options{Database: db})
 	if err == nil {
-		t.Fatal("second engine on the same metis.duckdb started")
+		t.Fatal("second engine on the same -db file started")
 	}
 	t.Logf("error: %v", err)
-	if !strings.HasPrefix(err.Error(), "duckdb failed to open "+server.Database) {
-		t.Errorf("error does not blame %s: %v", server.Database, err)
+	if !strings.HasPrefix(err.Error(), "duckdb failed to open "+db) {
+		t.Errorf("error does not blame %s: %v", db, err)
 	}
 	// Unix names the holder; Windows has its own text (see doctor's inUseTexts).
 	if runtime.GOOS != "windows" && !strings.Contains(err.Error(), "Conflicting lock is held in") {

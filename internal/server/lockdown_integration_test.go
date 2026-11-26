@@ -55,6 +55,27 @@ func sameSums(a, b map[string]string) bool {
 	return true
 }
 
+// A -sql file runs after 'forbidden' too: it cannot undo the lock-down
+// either, and the start fails naming the file.
+func TestRealSQLFileLockedDown(t *testing.T) {
+	eng := realEngine(t)
+	dir := t.TempDir()
+	for _, sql := range []string{
+		"SET allow_unsigned_extensions = true;",
+		"SET allow_extension_repositories = 'allowed';",
+		"CREATE EXTENSION REPOSITORY own WITH PREFIX 'http://127.0.0.1:9' USING PUBLIC KEY '" + foreignKey + "';",
+	} {
+		f := filepath.Join(dir, "unlock.sql")
+		if err := os.WriteFile(f, []byte(sql+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := server.Start(context.Background(), eng, realWS(t, ""), server.Options{SQL: []string{f}})
+		if err == nil || !strings.HasPrefix(err.Error(), f+" failed") {
+			t.Errorf("%s: start error %v, want %s failed", sql, err, f)
+		}
+	}
+}
+
 // mustFail posts sql and fails the test if the engine runs it.
 func mustFail(t *testing.T, s *server.Server, sql string) {
 	t.Helper()

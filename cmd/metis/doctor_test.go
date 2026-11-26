@@ -30,15 +30,88 @@ func realEngine(t *testing.T) *engine.Engine {
 	return eng
 }
 
-// doctorDB runs doctorDatabase on root and returns its result and output.
+// doctorDB runs doctorDatabase on root/metis.duckdb, as -db would, and
+// returns its result and output.
 func doctorDB(t *testing.T, eng *engine.Engine, root string) (bool, string) {
 	t.Helper()
 	var out strings.Builder
 	sub := func(k, v string) { fmt.Fprintf(&out, "  %-18s %s\n", k, v) }
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	ok := doctorDatabase(ctx, eng, root, sub)
+	ok := doctorDatabase(ctx, eng, filepath.Join(root, server.Database), sub)
 	return ok, out.String()
+}
+
+// Without -db, doctor says serve starts in memory, with a hint when the
+// workspace has a metis.duckdb. A -db whose folder is missing is a problem.
+// Without sources.sql the workspace is still fine.
+func TestDoctorWorkspaceWithoutSources(t *testing.T) {
+	t.Setenv(engine.HomeEnv, t.TempDir()) // no engine: the rows still show
+	dir := t.TempDir()
+	var stdout, stderr strings.Builder
+	run(context.Background(), []string{"doctor", "-w", dir}, &stdout, &stderr)
+	wantLine(t, stdout.String(), "workspace    "+dir)
+	wantLine(t, stdout.String(), "  sources            none\n")
+	wantLine(t, stdout.String(), "  database           in memory (metis serve -db <file> opens a file)")
+	if strings.Contains(stdout.String(), "workspace    NONE") || strings.Contains(stdout.String(), "sources            MISSING") {
+		t.Errorf("a folder without sources.sql reported as a problem:\n%s", &stdout)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, server.Database), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	t.Chdir(dir)
+	run(context.Background(), []string{"doctor"}, &stdout, &stderr)
+	wantLine(t, stdout.String(), "in memory; found metis.duckdb, check it with -db metis.duckdb\n")
+	// From the parent folder with -w, the -db hint is relative to it.
+	t.Chdir(filepath.Dir(dir))
+	stdout.Reset()
+	run(context.Background(), []string{"doctor", "-w", filepath.Base(dir)}, &stdout, &stderr)
+	in := filepath.Join(filepath.Base(dir), "metis.duckdb")
+	wantLine(t, stdout.String(), "in memory; found "+in+", check it with -db "+in+"\n")
+
+	if err := os.WriteFile(filepath.Join(dir, "sources.prod.sql"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, server.Database)); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	run(context.Background(), []string{"doctor", "-w", dir}, &stdout, &stderr)
+	wantLine(t, stdout.String(), "sources            MISSING: no sources.sql in "+dir+", only sources.prod.sql: pick one with -env")
+}
+
+// doctor -db without a working engine still makes the checks that need no
+// engine, and says when it could not open the file.
+func TestDoctorDatabaseWithoutEngine(t *testing.T) {
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	dir := t.TempDir()
+	file := filepath.Join(dir, "data.duckdb")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ db, want string }{
+		{file, file + " not checked: duckdb does not run"},
+		{filepath.Join(dir, "new.duckdb"), "new.duckdb none yet"},
+		{filepath.Join(dir, "nope", "x.duckdb"), "CANNOT OPEN: -db " + filepath.Join(dir, "nope", "x.duckdb") + ": folder "},
+		{dir, "CANNOT OPEN: -db " + dir + " is a folder"},
+	} {
+		var stdout, stderr strings.Builder
+		run(context.Background(), []string{"doctor", "-w", dir, "-db", c.db}, &stdout, &stderr)
+		wantLine(t, stdout.String(), "  database           ")
+		wantLine(t, stdout.String(), c.want)
+	}
+}
+
+func TestDoctorDatabaseNoFolder(t *testing.T) {
+	var out strings.Builder
+	sub := func(k, v string) { fmt.Fprintf(&out, "  %-18s %s\n", k, v) }
+	db := filepath.Join(t.TempDir(), "nope", "x.duckdb")
+	if doctorDatabase(context.Background(), nil, db, sub) {
+		t.Errorf("-db in a missing folder passed:\n%s", &out)
+	}
+	wantLine(t, out.String(), "CANNOT OPEN: -db "+db+": folder ")
 }
 
 func wantLine(t *testing.T, out, want string) {
@@ -174,7 +247,7 @@ func TestDoctorDatabaseFolder(t *testing.T) {
 	if ok {
 		t.Fatalf("a folder named %s not reported:\n%s", server.Database, out)
 	}
-	wantLine(t, out, "CANNOT OPEN: it is a folder")
+	wantLine(t, out, "CANNOT OPEN: -db "+filepath.Join(root, server.Database)+" is a folder")
 }
 
 func TestDoctorDatabaseNotDuckDB(t *testing.T) {

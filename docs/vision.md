@@ -24,14 +24,17 @@ connection at a time, single-threaded script) is not.
 ## What metis is
 
 - A folder you unzip. One binary, the DuckDB CLI, the extensions it needs
-  and a web UI. No installer, no runtime, no writes outside its own folder
-  and the workspace.
-- A **workspace** convention: a folder with `sources.sql`, numbered SQL
-  scripts and a `data/` tree of Parquet files. Copy the folder to another
+  and a web UI. No installer, no runtime, no writes outside the workspace,
+  except the spill folder of `metis serve` under the system temp folder,
+  which it removes when it stops.
+- A **workspace** convention: any folder works. It may hold `sources.sql`
+  (the connections), numbered SQL scripts and a `data/` tree of Parquet
+  files; none of it is needed to open the UI. Copy the folder to another
   server and it works there.
-- Two commands. `metis serve` opens the web UI for exploring and ad hoc
-  queries. `metis run` executes scripts headless with a log, for cron or
-  the task scheduler.
+- Two commands. `metis` (short for `metis serve`) opens the web UI for
+  exploring and ad hoc queries, on an in-memory database unless `-db`
+  names a file. `metis run` executes scripts headless with a log, for cron
+  or the task scheduler.
 - Plain DuckDB SQL. `ATTACH` is the connection, `COPY ... TO` is the store,
   `FROM 'file.parquet'` is the load. Nothing to learn beyond DuckDB docs.
 
@@ -54,7 +57,9 @@ on a server reached over SSH. Not a team portal.
 ## Principles
 
 - **The tool is stateless, the workspace is everything.** The tool never
-  stores state outside the workspace. Upgrading the tool is replacing a zip.
+  stores state outside the workspace. The one exception is temporary:
+  `metis serve` spills to a folder of its own under the system temp
+  folder and removes it on exit. Upgrading the tool is replacing a zip.
 - **Plain DuckDB SQL, no DSL.** The only text transformation metis may ever
   apply to a script is `${VAR}` substitution from the environment, and only
   if it proves necessary.
