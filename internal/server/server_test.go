@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -26,7 +27,17 @@ func TestMain(m *testing.M) {
 	if os.Getenv(holdTempEnv) == "1" {
 		os.Exit(holdTempDir())
 	}
-	os.Exit(m.Run())
+	// One private temp root for the whole run, so no test sweeps or counts
+	// what other processes left in the shared temp folder.
+	root, err := os.MkdirTemp("", "metis-server-test-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	tempRoot = func() string { return root }
+	code := m.Run()
+	_ = os.RemoveAll(root)
+	os.Exit(code)
 }
 
 func TestHelperProcess(t *testing.T) {
@@ -191,8 +202,8 @@ func assertTempDir(t *testing.T, s *Server, ws *workspace.Workspace) {
 	if err != nil || !fi.IsDir() {
 		t.Fatalf("temp folder %s: %v", tmp, err)
 	}
-	if !strings.HasPrefix(filepath.Base(tmp), tempDirPrefix) || filepath.Dir(tmp) != filepath.Clean(os.TempDir()) {
-		t.Errorf("temp folder %s is not %s* in %s", tmp, tempDirPrefix, os.TempDir())
+	if !strings.HasPrefix(filepath.Base(tmp), tempDirPrefix) || filepath.Dir(tmp) != filepath.Clean(tempRoot()) {
+		t.Errorf("temp folder %s is not %s* in %s", tmp, tempDirPrefix, tempRoot())
 	}
 	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
 		t.Errorf("temp folder mode %v, want 0700", fi.Mode().Perm())
@@ -225,18 +236,22 @@ func assertOnly(t *testing.T, dir string, names ...string) {
 // tempDirs lists the serve temp folders under the OS temp folder.
 func tempDirs(t *testing.T) []string {
 	t.Helper()
-	dirs, err := filepath.Glob(filepath.Join(os.TempDir(), tempDirPrefix+"*"))
+	dirs, err := filepath.Glob(filepath.Join(tempRoot(), tempDirPrefix+"*"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return dirs
 }
 
-// withTempDir points the OS temp folder at a fresh one for this test, so
-// leftover temp folders can be counted.
+// withTempDir points the serve temp root at a fresh folder for this test, so
+// leftover temp folders can be counted. The TMPDIR variables follow for the
+// engine process, but tempRoot is what the serve uses.
 func withTempDir(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
+	previous := tempRoot
+	tempRoot = func() string { return dir }
+	t.Cleanup(func() { tempRoot = previous })
 	t.Setenv("TMPDIR", dir)
 	if runtime.GOOS == "windows" {
 		t.Setenv("TMP", dir)

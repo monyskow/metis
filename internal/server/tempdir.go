@@ -35,12 +35,18 @@ type tempDir struct {
 	lock *os.File
 }
 
+// tempRoot returns the folder that holds the serves' temp folders. It is a
+// variable so tests can use a folder of their own: on Windows a process
+// running as SYSTEM gets C:\Windows\SystemTemp whatever TMP and TEMP say.
+var tempRoot = os.TempDir
+
 // newTempDir sweeps the temp folders of serves that are gone, then creates
 // one for this serve under the OS temp folder, readable by the user only
 // (MkdirTemp), and locks it.
 func newTempDir() (*tempDir, error) {
-	sweepTempDirs(os.TempDir(), time.Now())
-	dir, err := os.MkdirTemp("", tempDirPrefix)
+	root := tempRoot()
+	sweepTempDirs(root, time.Now())
+	dir, err := os.MkdirTemp(root, tempDirPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("create the engine's temp folder: %w", err)
 	}

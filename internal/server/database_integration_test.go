@@ -47,6 +47,7 @@ func emptyHome(t *testing.T) string {
 func emptyTemp(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	server.SetTempRoot(t, dir)
 	t.Setenv("TMPDIR", dir)
 	if runtime.GOOS == "windows" {
 		t.Setenv("TMP", dir)
