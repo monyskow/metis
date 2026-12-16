@@ -93,11 +93,12 @@ func mustFail(t *testing.T, s *server.Server, sql string) {
 // The serve engine starts with -unsigned (#58). Once it serves, SQL through
 // the API must not be able to load an extension DuckDB's or Query.Farm's
 // keys did not sign, or to trust a key of its own. Nothing is written to
-// HOME or the tool folder.
+// HOME or the tool folder, also by INSTALL with the network on (#103).
 func TestRealLockedDown(t *testing.T) {
 	eng := realEngine(t)
 	home := emptyHome(t)
 	before := treeSums(t, eng.RepoDir)
+	extBefore := treeSums(t, eng.ExtDir)
 	// sources.sql runs after 'forbidden' and can still load extensions.
 	ws := realWS(t, "LOAD sqlite_scanner;\n")
 	s, err := server.Start(context.Background(), eng, ws, server.Options{StopTimeout: realStopTimeout})
@@ -148,6 +149,9 @@ func TestRealLockedDown(t *testing.T) {
 
 	// The real mssql and httpserver work after 'forbidden'.
 	mustPost(t, s, "SET extension_directories = ['"+filepath.ToSlash(eng.ExtDir)+"']")
+	mustFail(t, s, "INSTALL fts")
+	mustFail(t, s, "FORCE INSTALL excel")
+	mustFail(t, s, "INSTALL h3 FROM community")
 	mustPost(t, s, "LOAD mssql")
 	if body := mustPost(t, s, "SELECT count(*) AS n FROM duckdb_extensions() WHERE loaded AND extension_name IN ('mssql', 'httpserver', 'sqlite_scanner')"); !strings.Contains(body, `"n":3`) {
 		t.Errorf("loaded extensions: %s, want mssql, httpserver and sqlite_scanner", body)
@@ -157,6 +161,9 @@ func TestRealLockedDown(t *testing.T) {
 	assertEmptyDir(t, home)
 	if after := treeSums(t, eng.RepoDir); !sameSums(before, after) {
 		t.Errorf("%s changed: %v, was %v", eng.RepoDir, after, before)
+	}
+	if after := treeSums(t, eng.ExtDir); !sameSums(extBefore, after) {
+		t.Errorf("%s changed: %v, was %v", eng.ExtDir, after, extBefore)
 	}
 }
 

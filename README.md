@@ -28,6 +28,9 @@ bin/duckdb
 extensions/<duckdb version>/<platform>/*.duckdb_extension
 ```
 
+metis blocks extension downloads: `INSTALL` from DuckDB's repositories
+fails in `metis run` and `metis serve`, also with the network on.
+
 Pinned versions live in [versions.env](versions.env). To try another DuckDB
 release without changing the pin, set `DUCKDB_VERSION`, e.g.
 `DUCKDB_VERSION=v2.0.1 scripts/build.sh`. The extensions follow the same version.

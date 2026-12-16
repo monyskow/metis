@@ -1140,8 +1140,29 @@ an extension through a relative path):
 SET extension_directories = ['<tool>/extensions'];
 SET autoinstall_known_extensions = false;
 SET autoload_known_extensions = true;
+SET http_proxy = '127.0.0.1:0';
 SET temp_directory = '<workspace>/tmp';
 ```
+
+`autoinstall_known_extensions = false` stops only the automatic install.
+An explicit `INSTALL` (plain, `FROM core`, `FROM community`, `FORCE`, or
+`FROM 'http://...'`) still downloads into the first
+`extension_directories` entry, the tool folder (#103). DuckDB 2.0.1 has
+no setting that blocks `INSTALL` and keeps `LOAD`:
+`allow_community_extensions = false` lets `INSTALL fts` through and
+refuses the shipped `mssql`, and `disabled_filesystems = 'HTTPFileSystem'`
+does not cover downloads. So `http_proxy` points at port 0, where nothing
+can listen: every download fails at once with `Could not establish
+connection` and nothing is written, also with the network on. `https://`
+repositories need `httpfs`, which is not shipped. Nothing metis ships
+uses HTTP (`httpserver` only listens), so the proxy changes nothing else.
+The same preamble runs in `metis run`, `metis serve` and `metis doctor`,
+which closes the hole in all three. Unlike the one-way settings below,
+SQL can `RESET http_proxy`; a workspace that wants that closed too sets
+`lock_configuration = true` in a `-sql-after` file. `INSTALL` from a
+local file still copies a signed extension into the folder; it is not a
+download. Tests: `TestRealPreambleBlocksInstall` (`internal/engine`, skips
+without network) and `TestRealLockedDown` (`internal/server`).
 
 Extensions are fetched once, at build time, for the pinned DuckDB version
 and each platform, and placed in the versioned layout DuckDB expects. The
@@ -2177,7 +2198,8 @@ Other findings:
    `.info` into the first entry, the tool folder. Neither that setting
    nor `autoinstall_known_extensions = false` stops an explicit `INSTALL`
    from the built-in repositories. Offline it fails with `Could not
-   establish connection`.
+   establish connection`. Fixed in #103 with `http_proxy` (see
+   [Offline extension loading](#offline-extension-loading)).
 
 ### Could not check
 
