@@ -245,6 +245,8 @@ func withTempDir(t *testing.T) {
 }
 
 func TestStartErrors(t *testing.T) {
+	// The error messages quote the path with the OS separator, so build it the same way.
+	dbPath := filepath.Join("db", "my.duckdb")
 	tests := []struct {
 		name, sources, db string
 		sql               []string // bodies of Options.SQL files a.sql, b.sql, ...
@@ -253,9 +255,9 @@ func TestStartErrors(t *testing.T) {
 		{"sources", "SELECT 1;\n-- fake: fail 1\n", "", nil, []string{"sources.sql failed", "exit status 1", "Catalog Error: boom"}},
 		{"load", "SELECT 1;\n", "", nil, []string{"duckdb failed to load httpserver", "Extension httpserver not found"}},
 		{"forbid", "SELECT 1;\n", "", nil, []string{"duckdb failed to forbid new extension repositories", "cannot forbid"}},
-		{"database", "SELECT 1;\n", "fake: locked", nil, []string{"duckdb failed to open db/my.duckdb", "exit status 1", "Conflicting lock"}},
-		{"use", "SELECT 1;\n", "fake: nouse", nil, []string{"duckdb failed to make db/my.duckdb the default database", "cannot use"}},
-		{"detach", "SELECT 1;\n", "fake: nodetach", nil, []string{"duckdb failed to make db/my.duckdb the default database", "cannot detach"}},
+		{"database", "SELECT 1;\n", "fake: locked", nil, []string{"duckdb failed to open " + dbPath, "exit status 1", "Conflicting lock"}},
+		{"use", "SELECT 1;\n", "fake: nouse", nil, []string{"duckdb failed to make " + dbPath + " the default database", "cannot use"}},
+		{"detach", "SELECT 1;\n", "fake: nodetach", nil, []string{"duckdb failed to make " + dbPath + " the default database", "cannot detach"}},
 		{"first sql", "SELECT 1;\n", "", []string{"-- fake: fail 2\n", "SELECT 1;\n"}, []string{"a.sql failed", "exit status 2", "Catalog Error: boom"}},
 		{"second sql", "SELECT 1;\n", "", []string{"SELECT 1;\n", "-- fake: fail 2\n"}, []string{"b.sql failed", "exit status 2"}},
 		{"sql after no sources", "", "", []string{"-- fake: fail 1\n"}, []string{"a.sql failed"}},
@@ -282,7 +284,7 @@ func TestStartErrors(t *testing.T) {
 				if err := os.Mkdir("db", 0o755); err != nil {
 					t.Fatal(err)
 				}
-				opt.Database = filepath.Join("db", "my.duckdb")
+				opt.Database = dbPath
 				if err := os.WriteFile(opt.Database, []byte(tt.db), 0o644); err != nil {
 					t.Fatal(err)
 				}
