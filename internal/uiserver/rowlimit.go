@@ -223,17 +223,20 @@ const maxCachedSQL = 4 << 10
 // by the wrapped query. The wrapped text holds both the query and the
 // limit, so a different text or limit is a different key. The answer
 // depends only on the engine's parser, so it stays valid while the same
-// engine process runs and nothing changes its parser; the cache starts over
-// on a new engine process (engineSeen) and after a query that may change
-// the parser (reset). It is safe for concurrent use.
+// engine process runs and nothing changes its parser. The cache starts over
+// on a new engine process (engineSeen), and is off while a query that may
+// change the parser runs (beginChange, endChange). It is safe for
+// concurrent use.
 type checkCache struct {
 	max int // most entries
 
-	mu      sync.Mutex
-	entries map[string]*list.Element // key -> element of order
-	order   *list.List               // *checkEntry, most recently used first
-	starts  uint64                   // engine process the answers came from
-	gen     uint64                   // bumped by every reset
+	mu       sync.Mutex
+	entries  map[string]*list.Element // key -> element of order
+	order    *list.List               // *checkEntry, most recently used first
+	starts   uint64                   // engine process the answers came from
+	gen      uint64                   // bumped by every reset
+	changing int                      // queries in flight that may change the parser
+	off      bool                     // off until the next engine process, see endChange
 }
 
 type checkEntry struct {
@@ -255,9 +258,13 @@ func (c *checkCache) engineSeen(starts uint64) uint64 {
 	if starts != c.starts {
 		c.resetLocked()
 		c.starts = starts
+		c.off = false
 	}
 	return c.gen
 }
+
+// usable reports whether the cache may serve and store answers.
+func (c *checkCache) usable() bool { return c.changing == 0 && !c.off }
 
 // get returns the cached answer for key and whether there was one.
 func (c *checkCache) get(key string) (ok, found bool) {
@@ -266,6 +273,9 @@ func (c *checkCache) get(key string) (ok, found bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.usable() {
+		return false, false
+	}
 	el, found := c.entries[key]
 	if !found {
 		return false, false
@@ -275,15 +285,15 @@ func (c *checkCache) get(key string) (ok, found bool) {
 }
 
 // put stores the answer ok for key. A check that started before a reset
-// (gen is older) may have been answered by the engine that went away, so
-// its answer is dropped.
+// (gen is older) may have been answered by another engine process or by
+// the parser before a change, so its answer is dropped.
 func (c *checkCache) put(gen uint64, key string, ok bool) {
 	if len(key) > maxCachedSQL {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if gen != c.gen {
+	if gen != c.gen || !c.usable() {
 		return
 	}
 	if el, found := c.entries[key]; found {
@@ -299,11 +309,30 @@ func (c *checkCache) put(gen uint64, key string, ok bool) {
 	}
 }
 
-// reset empties the cache, after a query that may change the parser.
-func (c *checkCache) reset() {
+// beginChange empties the cache and turns it off before a query that may
+// change the parser goes to the engine. Checks in flight then belong to
+// an old generation, so their answers are dropped.
+func (c *checkCache) beginChange() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.changing++
 	c.resetLocked()
+}
+
+// endChange follows beginChange once the query has ended. Checks that
+// overlapped it may have seen the parser before the change, so the cache
+// starts over again. A query that did not end normally (the browser went
+// away) may still run in the engine, which does not stop an aborted query,
+// and change the parser later: the cache then stays off until the next
+// engine process.
+func (c *checkCache) endChange(ended bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.changing--
+	c.resetLocked()
+	if !ended {
+		c.off = true
+	}
 }
 
 func (c *checkCache) resetLocked() {

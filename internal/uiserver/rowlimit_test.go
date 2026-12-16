@@ -507,7 +507,8 @@ func TestCheckCacheStalePut(t *testing.T) {
 	// engine.
 	c := newCheckCache(10)
 	gen := c.engineSeen(1)
-	c.reset()
+	c.beginChange()
+	c.endChange(true)
 	c.put(gen, "a", true)
 	if _, found := c.get("a"); found {
 		t.Error("stale answer cached")
@@ -557,14 +558,17 @@ func TestRowLimitCacheConcurrent(t *testing.T) {
 	})
 	const workers, perWorker, texts = 8, 20, 5
 	var wg sync.WaitGroup
-	stop := make(chan struct{})
+	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(stopped)
 		for {
 			select {
 			case <-stop:
 				return
 			default:
-				f.h.checks.reset()
+				f.h.checks.beginChange()
+				time.Sleep(time.Millisecond)
+				f.h.checks.endChange(true)
 				time.Sleep(time.Millisecond)
 			}
 		}
@@ -591,10 +595,12 @@ func TestRowLimitCacheConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 	close(stop)
+	<-stopped
 
-	// With the resets over, each text is checked once, then answered from
-	// the cache.
-	f.h.checks.reset()
+	// With the changes over and the cache empty, each text is checked
+	// once, then answered from the cache.
+	f.h.checks.beginChange()
+	f.h.checks.endChange(true)
 	_, before := f.up.queries()
 	for range 2 {
 		for i := range texts {
@@ -603,5 +609,106 @@ func TestRowLimitCacheConcurrent(t *testing.T) {
 	}
 	if _, after := f.up.queries(); after-before != texts {
 		t.Errorf("%d checks for %d texts sent twice, want %d", after-before, texts, texts)
+	}
+}
+
+// parserChangeEngine starts a proxy against a fake engine on which the
+// query LOAD prql runs until release is closed or the request is
+// cancelled; arrived is closed once it runs. The checks say that only
+// texts with "SELECT 1" are single SELECTs.
+func parserChangeEngine(t *testing.T) (f *fixture, arrived, release chan struct{}) {
+	t.Helper()
+	arrived, release = make(chan struct{}), make(chan struct{})
+	f = setup(t, Options{Key: "k", MaxRows: 3}, func(w http.ResponseWriter, r *http.Request) {
+		_, body := f.up.last(t)
+		switch {
+		case isCheck(body):
+			answer(strings.Contains(body, "SELECT 1"))(w, r)
+		case body == "LOAD prql":
+			close(arrived)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			_, _ = io.WriteString(w, `{"meta":[],"data":[],"rows":0}`)
+		default:
+			_, _ = io.WriteString(w, `{"meta":[{"name":"i","type":"INTEGER"}],"data":[[1]],"rows":1}`)
+		}
+	})
+	return f, arrived, release
+}
+
+func TestRowLimitCacheOffDuringParserChange(t *testing.T) {
+	f, arrived, release := parserChangeEngine(t)
+	checksAfter(t, f, "SELECT 1")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req, _ := http.NewRequest("POST", f.ts.URL+"/api/", strings.NewReader("LOAD prql"))
+		req.Header.Set(server.APIKeyHeader, "k")
+		req.Header.Set("format", "JSONCompact")
+		resp, err := f.ts.Client().Do(req)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = resp.Body.Close()
+	}()
+	<-arrived
+	// 1 check for the first SELECT 1, 1 for LOAD. While LOAD runs, the
+	// cache neither serves the old answer nor stores a new one.
+	if n := checksAfter(t, f, "SELECT 1"); n != 3 {
+		t.Errorf("during LOAD: %d checks, want 3", n)
+	}
+	if n := checksAfter(t, f, "SELECT 1"); n != 4 {
+		t.Errorf("during LOAD, again: %d checks, want 4", n)
+	}
+	close(release)
+	<-done
+	if n := checksAfter(t, f, "SELECT 1"); n != 5 {
+		t.Errorf("after LOAD: %d checks, want 5", n)
+	}
+	if n := checksAfter(t, f, "SELECT 1"); n != 5 {
+		t.Errorf("after LOAD, again: %d checks, want 5 (cached)", n)
+	}
+}
+
+func TestRowLimitCacheOffAfterAbortedParserChange(t *testing.T) {
+	// The engine keeps running an aborted query, so the LOAD may take
+	// effect at any later time: no caching until the engine restarts.
+	f, arrived, _ := parserChangeEngine(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req, _ := http.NewRequestWithContext(ctx, "POST", f.ts.URL+"/api/", strings.NewReader("LOAD prql"))
+		req.Header.Set(server.APIKeyHeader, "k")
+		req.Header.Set("format", "JSONCompact")
+		if resp, err := f.ts.Client().Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-arrived
+	cancel()
+	<-done
+	// Wait until the proxy has noticed: endChange runs when serveAPI ends.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.h.checks.mu.Lock()
+		off := f.h.checks.off && f.h.checks.changing == 0
+		f.h.checks.mu.Unlock()
+		if off || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	checksAfter(t, f, "SELECT 1")
+	if n := checksAfter(t, f, "SELECT 1"); n != 3 {
+		t.Errorf("after an aborted LOAD: %d checks, want 3 (no caching)", n)
+	}
+	f.eng.starts.Add(1)
+	checksAfter(t, f, "SELECT 1")
+	if n := checksAfter(t, f, "SELECT 1"); n != 4 {
+		t.Errorf("after a restart: %d checks, want 4 (cached again)", n)
 	}
 }

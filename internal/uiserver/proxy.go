@@ -63,12 +63,17 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	if h.maxRows > 0 && r.Method == http.MethodPost && strings.EqualFold(r.Header.Get("format"), "JSONCompact") {
 		t.limited, changesParser = h.limitRows(r, t.addr)
 	}
-	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
 	if changesParser {
-		// After the query has run: a check that started meanwhile belongs
-		// to the old generation and is dropped (see checkCache.put).
-		h.checks.reset()
+		h.checks.beginChange()
+		defer func() {
+			ended := r.Context().Err() == nil
+			if !ended {
+				h.logger.Printf("%s: a query that may change the parser was aborted; the row limit check cache is off until the engine restarts", r.URL.Path)
+			}
+			h.checks.endChange(ended)
+		}()
 	}
+	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
 }
 
 func (h *Handler) newProxy(tr http.RoundTripper) *httputil.ReverseProxy {
