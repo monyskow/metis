@@ -81,6 +81,7 @@ needs it: `metis` alone serves the current folder.
   tmp/                   # metis run only: DuckDB spill files
   metis.duckdb           # optional cache, opened by metis serve -db metis.duckdb; safe to delete
   secrets.json           # optional: passwords stored by metis secret, see Secrets
+  extensions/            # optional: extensions added by hand, v<duckdb version>/<platform>/
   .gitignore             # data/, logs/, tmp/, sources*.sql, secrets.json*, *.duckdb
 ```
 
@@ -1137,7 +1138,7 @@ every process it starts (the path must be absolute: macOS refuses to load
 an extension through a relative path):
 
 ```sql
-SET extension_directories = ['<tool>/extensions'];
+SET extension_directories = ['<tool>/extensions', '<workspace>/extensions'];
 SET autoinstall_known_extensions = false;
 SET autoload_known_extensions = true;
 SET http_proxy = '127.0.0.1:0';
@@ -1176,6 +1177,34 @@ sets `lock_configuration = true` in a `-sql-after` file. `INSTALL` from a
 local file still copies a signed extension into the folder; it is not a
 download. Tests: `TestRealPreambleBlocksInstall` (`internal/engine`, skips
 without network) and `TestRealLockedDown` (`internal/server`).
+
+The second entry is the workspace's `extensions/` folder (#109), for
+extensions the user copies there by hand in the same layout
+`v<duckdb version>/<platform>/`. `cmd/metis` sets it (`locateEngine`,
+`engine.Engine.UserExtDir`) for every engine of `metis run`, `metis
+serve` and `metis doctor`; `metis version` has no workspace and no second
+entry, and neither does a workspace that is the tool folder itself.
+DuckDB takes an extension from the first entry that has it, so a
+file there cannot replace a shipped one, and signature checks apply as
+for the tool folder: a signed core extension loads without a `.info`
+file, a community one needs it (see [Spike results (user extension
+folder)](#spike-results-user-extension-folder)). DuckDB neither needs
+nor creates the folder. Both `run` and `serve` allow these extensions;
+the serve lockdown (`allow_unsigned_extensions = false`,
+`allow_extension_repositories = 'forbidden'`) and the `http_proxy` block
+are the same with or without them. `metis doctor` lists every
+`*.duckdb_extension` under the folder and reports a problem for a file
+built for another DuckDB version or platform (left after a metis
+upgrade), a file outside `v<version>/<platform>/`, and one that fails
+`LOAD`; a copy of a shipped extension is listed as not used. It reads the
+version and platform from the path, not from `duckdb_extensions()`,
+whose `install_path` can name the unused copy. Extensions added this way
+are not in `LICENSES/THIRD_PARTY_NOTICES.md`. Tests:
+`TestRealUserExtension*` (`internal/engine`),
+`TestRealRunLoadsUserExtension` (`internal/runner`),
+`TestRealServeLoadsUserExtension` (`internal/server`) and
+`TestDoctorUserExtension*` (`cmd/metis`); the ones that load `fts` fetch
+it with a scratch engine and skip without network.
 
 Extensions are fetched once, at build time, for the pinned DuckDB version
 and each platform, and placed in the versioned layout DuckDB expects. The

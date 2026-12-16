@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,32 +48,35 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if !ui.Available() && version != "dev" {
 		ok = false
 	}
+	// The workspace is opened first: its extensions/ folder is part of
+	// every engine doctor starts, as in run and serve.
+	ws, wsErr := workspace.Open(*dir)
 	endChildrenWithMetis(stderr)
-	eng, err := engine.Locate()
+	eng, err := locateEngine(ws)
 	if eng != nil {
 		row("home", eng.Home)
 	}
-	runs := false // the engine starts, even if an extension is broken
+	var facts engineFacts
 	if err != nil {
 		row("duckdb", "MISSING: "+err.Error())
 		ok = false
 	} else {
 		var engOK bool
-		engOK, runs = doctorEngine(ctx, eng, row, sub)
+		engOK, facts = doctorEngine(ctx, eng, row, sub)
 		ok = engOK && ok
 	}
 
-	ws, err := workspace.Open(*dir)
-	if err != nil {
-		row("workspace", "NONE: "+err.Error())
+	if wsErr != nil {
+		row("workspace", "NONE: "+wsErr.Error())
 	} else {
 		ok = doctorWorkspace(ws, *env, row, sub) && ok
+		ok = doctorUserExtensions(ctx, eng, facts, ws.Root, sub) && ok
 		ok = doctorSecrets(ws.Root, sub) && ok
 		if *db == "" {
 			sub("database", databaseNote(ws.Root))
 		} else {
 			var dbEng *engine.Engine
-			if runs {
+			if facts.runs() {
 				dbEng = eng
 			}
 			ok = doctorDatabase(ctx, dbEng, *db, sub) && ok
@@ -87,24 +91,34 @@ func cmdDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	return exitOK
 }
 
-// doctorEngine reports the engine and its extensions. runs is true when the
-// engine starts and runs SQL, even if an extension is missing.
-func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v string)) (ok, runs bool) {
+// engineFacts is what doctorEngine learned about the engine. It is zero
+// when the engine does not start or run SQL.
+type engineFacts struct {
+	version  string // for example v2.0.1
+	platform string // for example osx_arm64
+}
+
+// runs reports whether the engine starts and runs SQL, even if an
+// extension is missing.
+func (f engineFacts) runs() bool { return f.platform != "" }
+
+// doctorEngine reports the engine and its extensions.
+func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v string)) (bool, engineFacts) {
 	ver, err := eng.Version(ctx)
 	if err != nil {
 		row("duckdb", "BROKEN: "+err.Error())
-		return false, false
+		return false, engineFacts{}
 	}
 	row("duckdb", ver+"  "+eng.Bin)
 	plat, err := eng.Platform(ctx)
 	if err != nil {
 		row("platform", "UNKNOWN: "+firstLine(err.Error()))
-		return false, false
+		return false, engineFacts{}
 	}
 	row("platform", plat)
 	row("extensions", eng.ExtensionPath(ver, plat, "*"))
 
-	ok = true
+	ok := true
 	for _, name := range engine.Extensions {
 		if _, err := os.Stat(eng.ExtensionPath(ver, plat, name)); err != nil {
 			sub(name, "missing")
@@ -119,7 +133,7 @@ func doctorEngine(ctx context.Context, eng *engine.Engine, row, sub func(k, v st
 		sub(name, "ok")
 	}
 	ok = doctorRepositories(eng, row, sub) && ok
-	return ok, true
+	return ok, engineFacts{version: ver, platform: plat}
 }
 
 // unsignedNote explains the -unsigned that metis serve's duckdb shows in the
@@ -201,6 +215,98 @@ func doctorWorkspace(ws *workspace.Workspace, env string, row, sub func(k, v str
 		sub(fmt.Sprintf("stage %d", st.Num), strings.Join(names, ", "))
 	}
 	return ok
+}
+
+// doctorUserExtensions lists the extensions the user copied into the
+// workspace's extensions/ folder. A file built for another DuckDB version
+// or platform (left over from an older metis), one outside the layout LOAD
+// searches, and one that does not load are problems. A missing folder is
+// fine. eng may be nil when facts is zero.
+func doctorUserExtensions(ctx context.Context, eng *engine.Engine, facts engineFacts, root string, sub func(k, v string)) bool {
+	dir := filepath.Join(root, workspace.ExtensionsDir)
+	if eng != nil && sameFolder(dir, eng.ExtDir) {
+		sub("extensions", "the tool folder's own (the workspace is the tool folder)")
+		return true
+	}
+	files, err := userExtensionFiles(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		sub("extensions", "none")
+		return true
+	case err != nil:
+		sub("extensions", "UNREADABLE: "+err.Error())
+		return false
+	}
+	sub("extensions", dir)
+	if len(files) == 0 {
+		sub("", "no *.duckdb_extension files")
+		return true
+	}
+	if !facts.runs() {
+		// The engine row already counts as the problem.
+		sub("", "not checked: duckdb does not run")
+		return true
+	}
+	ok := true
+	for _, rel := range files {
+		status, fileOK := userExtensionStatus(ctx, eng, facts, rel)
+		sub("  "+rel, status)
+		ok = fileOK && ok
+	}
+	return ok
+}
+
+// userExtensionFiles returns the *.duckdb_extension files under dir, as
+// slash-separated paths relative to it, in lexical order.
+func userExtensionFiles(dir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), extensionSuffix) {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return fmt.Errorf("extension %s: %w", path, err)
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	return files, err
+}
+
+const extensionSuffix = ".duckdb_extension"
+
+// extensionNameRE is what a LOAD name may hold; doctor puts the name into
+// SQL unquoted.
+var extensionNameRE = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+// userExtensionStatus checks one file from userExtensionFiles. LOAD finds
+// an extension only at <version>/<platform>/<name>.duckdb_extension, and
+// only for the version and platform of the bundled engine.
+func userExtensionStatus(ctx context.Context, eng *engine.Engine, facts engineFacts, rel string) (string, bool) {
+	want := facts.version + "/" + facts.platform
+	parts := strings.Split(rel, "/")
+	if len(parts) != 3 {
+		return "NOT FOUND BY LOAD: move it to " + want + "/", false
+	}
+	if parts[0] != facts.version || parts[1] != facts.platform {
+		return "OTHER BUILD: for " + parts[0] + "/" + parts[1] + ", this metis needs " + want + "; fetch it again", false
+	}
+	name := strings.TrimSuffix(parts[2], extensionSuffix)
+	if !extensionNameRE.MatchString(name) {
+		return "BAD NAME: LOAD takes letters, digits and _ only", false
+	}
+	if slices.Contains(engine.Extensions, name) {
+		// The tool folder comes first in extension_directories.
+		return "not used: metis ships its own " + name, true
+	}
+	if err := eng.LoadExtension(ctx, name); err != nil {
+		return "LOAD FAILED: " + errorLine(err.Error()), false
+	}
+	return "ok", true
 }
 
 // doctorSecrets reports the workspace's secrets file: how values are kept,

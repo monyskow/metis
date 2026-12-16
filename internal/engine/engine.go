@@ -48,6 +48,14 @@ type Engine struct {
 	ExtDir  string // extensions/, the extension_directories entry
 	RepoDir string // extension_repositories/, trust files of user-provided repositories
 
+	// UserExtDir is the workspace's extensions/ folder, the second
+	// extension_directories entry, or "" for none. It must be absolute,
+	// as ExtDir. DuckDB takes an extension from the first entry that has
+	// it, so a file here cannot replace one metis ships, and signature
+	// checks apply as for the tool folder. DuckDB neither needs nor
+	// creates the folder.
+	UserExtDir string
+
 	// Env holds NAME=value entries added to the environment of every
 	// process the engine starts, after Environ: the decrypted secrets of
 	// the workspace (internal/secret).
@@ -100,6 +108,7 @@ func exeSuffix() string {
 // Preamble is the SQL every metis-started process runs first. It keeps DuckDB
 // from downloading anything and points spilling at tempDir: tmp/ in the
 // workspace for metis run, a folder under the OS temp folder for serve.
+// LOAD looks in the tool folder first, then in UserExtDir when set.
 // extension_directories replaces extension_directory, which DuckDB 2
 // deprecates with a warning on stdout; DuckDB 1.5 accepts both.
 //
@@ -113,12 +122,16 @@ func exeSuffix() string {
 // needs the azure extension, also not shipped. SQL can RESET http_proxy
 // unless lock_configuration is on (see docs/architecture.md).
 func (e *Engine) Preamble(tempDir string) string {
+	dirs := Quote(filepath.ToSlash(e.ExtDir))
+	if e.UserExtDir != "" {
+		dirs += ", " + Quote(filepath.ToSlash(e.UserExtDir))
+	}
 	return fmt.Sprintf(`SET extension_directories = [%s];
 SET autoinstall_known_extensions = false;
 SET autoload_known_extensions = true;
 SET http_proxy = %s;
 SET temp_directory = %s;
-`, Quote(filepath.ToSlash(e.ExtDir)), Quote(blockedProxy), Quote(filepath.ToSlash(tempDir)))
+`, dirs, Quote(blockedProxy), Quote(filepath.ToSlash(tempDir)))
 }
 
 // blockedProxy is the http_proxy of every engine. Port 0 cannot be

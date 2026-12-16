@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,7 +171,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// A missing or broken engine is an install problem, not a bad argument:
 	// no flag of metis run points at it.
 	endChildrenWithMetis(stderr)
-	eng, err := engine.Locate()
+	eng, err := locateEngine(ws)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return exitFailed
@@ -190,6 +191,34 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 	}
 	return runExit(rep, err)
+}
+
+// locateEngine finds the engine as engine.Locate does and, when ws is not
+// nil, adds the workspace's extensions/ folder after the tool folder. run,
+// serve and doctor go through it, so every engine they start can LOAD an
+// extension the user copied there. A workspace that is the tool folder
+// (metis.exe double-clicked) adds nothing: its extensions/ is the first
+// entry already.
+func locateEngine(ws *workspace.Workspace) (*engine.Engine, error) {
+	eng, err := engine.Locate()
+	if eng == nil || ws == nil {
+		return eng, err
+	}
+	dir := filepath.Join(ws.Root, workspace.ExtensionsDir)
+	if !sameFolder(dir, eng.ExtDir) {
+		eng.UserExtDir = dir
+	}
+	return eng, err
+}
+
+// sameFolder reports whether a and b both exist and are the same folder.
+func sameFolder(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && os.SameFile(fa, fb)
 }
 
 // progressOut returns where metis run draws its progress line: stderr when

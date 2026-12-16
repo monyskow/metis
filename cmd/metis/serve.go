@@ -22,7 +22,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/lineout"
 	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/ui"
@@ -175,7 +174,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	defer func() { _ = ln.Close() }()
 	// A missing engine is an install problem, as in metis run.
 	endChildrenWithMetis(stderr)
-	eng, err := engine.Locate()
+	eng, err := locateEngine(ws)
 	if err != nil {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 		return exitFailed
