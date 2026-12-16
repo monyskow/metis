@@ -112,6 +112,20 @@ func TestPreamble(t *testing.T) {
 	}
 }
 
+// The workspace's extensions/ folder comes second, so the tool folder wins.
+func TestPreambleUserExtensions(t *testing.T) {
+	e, err := New(fakeHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.UserExtDir = filepath.Join(t.TempDir(), "it's a workspace", "extensions")
+	want := "SET extension_directories = [" + Quote(filepath.ToSlash(e.ExtDir)) + ", " +
+		Quote(filepath.ToSlash(e.UserExtDir)) + "];"
+	if got := e.Preamble(t.TempDir()); !strings.Contains(got, want) {
+		t.Errorf("preamble lacks %q:\n%s", want, got)
+	}
+}
+
 func TestCommand(t *testing.T) {
 	e, err := New(fakeHome(t))
 	if err != nil {

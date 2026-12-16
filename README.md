@@ -191,6 +191,41 @@ metadata. After CTRL+C metis stops tagging. A file that cannot get it is
 named in the log (`<path>: Parquet metadata not written: <error>`), and
 the run still succeeds.
 
+### Extensions metis does not ship
+
+metis ships `mssql`, `httpserver`, `sqlite_scanner`, `postgres_scanner`,
+`mysql_scanner` and `excel`, and never downloads extensions. To use
+another DuckDB core extension, such as `fts` or `spatial`, copy its file
+by hand into the workspace's `extensions/` folder, in the layout DuckDB
+uses:
+
+```
+<workspace>/extensions/v2.0.1/osx_arm64/fts.duckdb_extension
+```
+
+The version and platform are the ones `metis doctor` shows. Download the
+file on a machine with network from
+`http://extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz`
+(the same version and platform) and unpack it. Then `LOAD fts;` works in
+`metis run` scripts, `sources.sql` and `metis serve`. Some extensions,
+such as `spatial`, never load on their own and always need the `LOAD`.
+
+- Signature checks stay on: a changed or unsigned file is refused.
+  Community extensions also need the `.info` file `INSTALL` writes next
+  to them, so for now only core extensions work by hand.
+- The tool folder is searched first, so a file in `extensions/` cannot
+  replace an extension metis ships. One exception: `httpserver` ships
+  from the Query.Farm repository and loads with `LOAD httpserver FROM
+  query_farm`. A plain `LOAD httpserver` skips the shipped file and would
+  load an `httpserver.duckdb_extension` from `extensions/` (still only a
+  signed one). `metis serve` always loads its own. Don't put an
+  `httpserver` file there; `metis doctor` reports one as a problem.
+- After a metis upgrade with a new DuckDB version, fetch the files again
+  for the new version. `metis doctor` lists the extensions in the folder
+  and flags the ones built for another DuckDB version or platform.
+- Extensions you add are not part of the metis zip and not covered by
+  `LICENSES/THIRD_PARTY_NOTICES.md`. Their licences are yours to check.
+
 ### Credentials
 
 `sources.sql` and `sources.<env>.sql` are git-ignored, so a password can

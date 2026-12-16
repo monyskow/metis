@@ -19,6 +19,10 @@ const (
 	DataDir    = "data"
 	LogsDir    = "logs"
 	TempDir    = "tmp"
+	// ExtensionsDir holds DuckDB extensions the user adds by hand, in
+	// DuckDB's layout v<duckdb version>/<platform>/. Every engine metis
+	// starts for the workspace looks there after the tool folder.
+	ExtensionsDir = "extensions"
 )
 
 // Workspace is the folder metis works in. Any folder is one; sources.sql,
