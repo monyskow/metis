@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"strconv"
@@ -9,22 +11,34 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// processRSS reads the resident pages of pid from /proc/<pid>/statm, whose
-// second field counts them.
-func processRSS(pid int) (uint64, error) {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/statm")
+// processMemory returns VmRSS plus VmSwap of pid from /proc/<pid>/status:
+// its resident memory and what was swapped out of it, so that swapping
+// does not hide growth from the watchdog.
+func processMemory(pid int) (uint64, error) {
+	path := "/proc/" + strconv.Itoa(pid) + "/status"
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return 0, err
 	}
-	fields := strings.Fields(string(b))
-	if len(fields) < 2 {
-		return 0, fmt.Errorf("/proc/%d/statm: unexpected content %q", pid, b)
+	var total uint64
+	found := false
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	for sc.Scan() {
+		name, value, ok := strings.Cut(sc.Text(), ":")
+		if !ok || (name != "VmRSS" && name != "VmSwap") {
+			continue
+		}
+		kb, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(value), " kB"), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %s: %w", path, name, err)
+		}
+		total += kb * 1024
+		found = found || name == "VmRSS"
 	}
-	pages, err := strconv.ParseUint(fields[1], 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("/proc/%d/statm: %w", pid, err)
+	if !found {
+		return 0, fmt.Errorf("%s: no VmRSS line", path)
 	}
-	return pages * uint64(os.Getpagesize()), nil
+	return total, nil
 }
 
 // PhysicalMemory returns the machine's RAM in bytes. A container's memory

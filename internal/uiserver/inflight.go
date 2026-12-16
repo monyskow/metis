@@ -1,4 +1,4 @@
-package main
+package uiserver
 
 import (
 	"bytes"
@@ -8,23 +8,22 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/monyskow/metis/internal/uiserver"
+	"unicode"
 )
 
 // maxTrackedSQL is how much of a query's text inflight keeps. The terminal
 // shows less; the rest of a longer body still goes to the engine.
 const maxTrackedSQL = 64 << 10
 
-// maxShownSQL is how many characters of a query the memory message shows.
+// maxShownSQL is how many characters of a query RunningQueries returns.
 const maxShownSQL = 200
 
-// maxShownQueries is how many running queries the memory message lists.
+// maxShownQueries is how many queries RunningQueries returns.
 const maxShownQueries = 3
 
-// inflight remembers the SQL of the /api/ requests the UI server is
-// forwarding to the engine, so that the memory watchdog's message can name
-// the query that was running when the engine was restarted.
+// inflight remembers the SQL of the /api/ requests the proxy is forwarding
+// to the engine, so that metis serve can name the query that was running
+// when it restarted the engine.
 type inflight struct {
 	mu      sync.Mutex
 	next    uint64
@@ -36,32 +35,22 @@ type trackedQuery struct {
 	since time.Time
 }
 
-// wrap returns h, remembering the SQL of each /api/ request while h serves
-// it.
-func (q *inflight) wrap(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sql := requestSQL(r)
-		if sql == "" {
-			h.ServeHTTP(w, r)
-			return
-		}
-		id := q.add(sql)
-		defer q.remove(id)
-		h.ServeHTTP(w, r)
-	})
+// RunningQueries returns the /api/ queries the proxy is forwarding, the
+// longest running first, at most 3, each as one line of at most 200
+// characters with control characters replaced by "?": the text comes from
+// the browser and goes to the terminal.
+func (h *Handler) RunningQueries() []string {
+	return h.running.queries()
 }
 
 // requestSQL returns the query of an /api/ request: the body of a POST (as
 // Duck-UI sends it) or the q parameter of a GET. The body is put back for
 // the proxy.
 func requestSQL(r *http.Request) string {
-	if !strings.HasPrefix(r.URL.Path, uiserver.APIPrefix) {
-		return ""
-	}
 	if r.Method == http.MethodGet {
 		return r.URL.Query().Get("q")
 	}
-	if r.Method != http.MethodPost || r.Body == nil {
+	if r.Body == nil {
 		return ""
 	}
 	head, err := io.ReadAll(io.LimitReader(r.Body, maxTrackedSQL))
@@ -74,31 +63,23 @@ func requestSQL(r *http.Request) string {
 	return string(head)
 }
 
-type readCloser struct {
-	io.Reader
-	io.Closer
-}
-
-func (q *inflight) add(sql string) uint64 {
+// add remembers sql until the returned func is called.
+func (q *inflight) add(sql string) (done func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.running == nil {
 		q.running = map[uint64]trackedQuery{}
 	}
 	q.next++
-	q.running[q.next] = trackedQuery{sql: sql, since: time.Now()}
-	return q.next
+	id := q.next
+	q.running[id] = trackedQuery{sql: sql, since: time.Now()}
+	return func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		delete(q.running, id)
+	}
 }
 
-func (q *inflight) remove(id uint64) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	delete(q.running, id)
-}
-
-// queries returns the running queries, the longest running first, at most
-// maxShownQueries, each shortened to one line of at most maxShownSQL
-// characters.
 func (q *inflight) queries() []string {
 	q.mu.Lock()
 	all := make([]trackedQuery, 0, len(q.running))
@@ -114,10 +95,17 @@ func (q *inflight) queries() []string {
 	return out
 }
 
-// oneLine joins the words of s with single spaces and cuts the result to
-// limit characters, marking a cut with "...".
+// oneLine joins the words of s with single spaces, replaces characters that
+// are not printable (such as ESC, which would drive the terminal) by "?",
+// and cuts the result to limit characters, marking a cut with "...".
 func oneLine(s string, limit int) string {
 	s = strings.Join(strings.Fields(s), " ")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return '?'
+	}, s)
 	r := []rune(s)
 	if len(r) <= limit {
 		return s

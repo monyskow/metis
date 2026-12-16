@@ -34,14 +34,16 @@ const (
 // MemoryEvent is what the watchdog reports through Options.OnMemory.
 type MemoryEvent struct {
 	Kind  MemoryKind
-	RSS   uint64 // the engine's resident memory in bytes; 0 for MemoryUnreadable
+	PID   int    // the engine process the event is about
+	Used  uint64 // the engine's memory in bytes (see processMemory); 0 for MemoryUnreadable
 	Limit uint64 // Options.MaxMemory
 	Err   error  // MemoryUnreadable only
 }
 
-// readRSS returns the resident memory of a process in bytes. Tests replace
-// it.
-var readRSS = processRSS
+// readMemory returns the memory a process uses in bytes: what the OS counts
+// against the machine's RAM, including memory it compressed or swapped out
+// (see processMemory per platform). Tests replace it.
+var readMemory = processMemory
 
 // watchMemory reads the memory of the engine pid returns (0 = none running)
 // on every tick until ctx ends, and calls report as MemoryEvent describes.
@@ -59,7 +61,7 @@ func watchMemory(ctx context.Context, tick <-chan time.Time, pid func() int, rea
 		if p == 0 {
 			continue
 		}
-		rss, err := read(p)
+		used, err := read(p)
 		if err != nil {
 			// An engine that exits or is restarted between pid and read is
 			// not worth a message; one that keeps running is.
@@ -68,7 +70,7 @@ func watchMemory(ctx context.Context, tick <-chan time.Time, pid func() int, rea
 			}
 			continue
 		}
-		w.check(p, rss, report)
+		w.check(p, used, report)
 	}
 }
 
@@ -94,21 +96,21 @@ func (w *memoryState) unreadable(pid int, err error, report func(MemoryEvent)) {
 		return
 	}
 	w.failed = true
-	report(MemoryEvent{Kind: MemoryUnreadable, Limit: w.limit, Err: err})
+	report(MemoryEvent{Kind: MemoryUnreadable, PID: pid, Limit: w.limit, Err: err})
 }
 
-func (w *memoryState) check(pid int, rss uint64, report func(MemoryEvent)) {
+func (w *memoryState) check(pid int, used uint64, report func(MemoryEvent)) {
 	w.forPID(pid)
 	switch {
-	case rss > w.limit:
+	case used > w.limit:
 		if !w.over {
 			w.over = true
-			report(MemoryEvent{Kind: MemoryOver, RSS: rss, Limit: w.limit})
+			report(MemoryEvent{Kind: MemoryOver, PID: pid, Used: used, Limit: w.limit})
 		}
-	case rss >= w.warnAt:
+	case used >= w.warnAt:
 		if !w.warned {
 			w.warned = true
-			report(MemoryEvent{Kind: MemoryWarning, RSS: rss, Limit: w.limit})
+			report(MemoryEvent{Kind: MemoryWarning, PID: pid, Used: used, Limit: w.limit})
 		}
 	default:
 		w.warned = false

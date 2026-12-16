@@ -15,6 +15,12 @@ import (
 // machine's RAM.
 const defaultMemoryPercent = 80
 
+// spillPercent is DuckDB's memory_limit as a share of the watchdog limit:
+// 60% of the RAM by default. DuckDB's own default, 80% of the RAM, equals
+// the watchdog's, so a big join would get the engine restarted before
+// DuckDB spilled it to disk.
+const spillPercent = 75
+
 // minMaxMemory is the lowest -max-memory other than 0. DuckDB with
 // httpserver loaded uses tens of MB before any query; a lower limit would
 // restart it over and over.
@@ -73,6 +79,20 @@ func maxMemory(flag string, out io.Writer) (uint64, error) {
 	return ram / 100 * defaultMemoryPercent, nil
 }
 
+// duckDBMemoryLimit returns the memory_limit metis sets for the watchdog
+// limit maxMem: 0, DuckDB's own default, when the watchdog is off.
+func duckDBMemoryLimit(maxMem uint64) uint64 {
+	return maxMem / 100 * spillPercent
+}
+
+// memoryBanner is the banner's memory line.
+func memoryBanner(maxMem uint64) string {
+	if maxMem == 0 {
+		return "no limit (-max-memory 0), DuckDB's own memory_limit"
+	}
+	return fmt.Sprintf("restart above %s, DuckDB memory_limit %s", sizeText(maxMem), sizeText(duckDBMemoryLimit(maxMem)))
+}
+
 // sizeText prints n bytes for the terminal, in the units of parseSize:
 // "12.3 GB", or "512 MB" below 1 GB.
 func sizeText(n uint64) string {
@@ -89,10 +109,10 @@ func reportMemory(out io.Writer, ev server.MemoryEvent, running []string) {
 	switch ev.Kind {
 	case server.MemoryWarning:
 		fmt.Fprintf(out, "metis: warning: DuckDB uses %s of memory, over %d%% of the -max-memory limit of %s; at the limit metis restarts it\n",
-			sizeText(ev.RSS), server.MemoryWarnPercent, sizeText(ev.Limit))
+			sizeText(ev.Used), server.MemoryWarnPercent, sizeText(ev.Limit))
 	case server.MemoryOver:
 		fmt.Fprintf(out, "metis: DuckDB uses %s of memory, more than the -max-memory limit of %s; restarting it\n",
-			sizeText(ev.RSS), sizeText(ev.Limit))
+			sizeText(ev.Used), sizeText(ev.Limit))
 		for _, q := range running {
 			fmt.Fprintf(out, "metis: running query: %s\n", q)
 		}

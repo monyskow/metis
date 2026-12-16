@@ -214,7 +214,7 @@ The same for every command.
 | Code | Meaning | When |
 |---|---|---|
 | 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `secret`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
-| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file, a `-sql` or a `-sql-after` file, or a `-db` file DuckDB cannot open), the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file, a `-sql` or a `-sql-after` file, or a `-db` file DuckDB cannot open), the engine died, or a restart for memory failed, with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
 | 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port`, `-max-rows` or `-max-memory`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `run` and `serve`: a stored secret that cannot be decrypted (set by another user, on another machine or another system), a `secrets.json` that is not a valid secrets file. `secret`: a bad name, an empty value, two different values typed, `rm` of a name not stored. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` or `-sql-after` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
 | 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
@@ -469,6 +469,8 @@ Scheduler or with redirected stdin it never waits.
    USE metis;
    DETACH memory;
    .print metis: database attached
+   SET memory_limit = '<bytes>B';         -- 75% of -max-memory; not with -max-memory 0
+   .print metis: memory limit set
    .print metis: hide begin sources.sql   -- on stdout and stderr, as in metis run;
    .read 'sources.sql'                    -- only when there is one
    .print metis: hide end
@@ -777,35 +779,62 @@ Scheduler or with redirected stdin it never waits.
    There is no automatic restart after a crash: a crash from a query that
    runs out of memory would repeat, and the user should see it.
 8. The memory watchdog (issue #83, `internal/server/watchdog.go`) reads
-   the engine's resident memory (RSS) every 250 ms: `ps -o rss=` on macOS
-   (`proc_pidinfo` would need cgo), `/proc/<pid>/statm` on Linux,
-   `K32GetProcessMemoryInfo` (working set) on Windows. The limit is
-   `-max-memory` (DuckDB's units: `8GB` = 8·10⁹, `8GiB` = 8·2³⁰; at least
-   100MB), by default 80% of the physical RAM (`hw.memsize`, `sysinfo`,
-   `GlobalMemoryStatusEx`; a container's cgroup limit is not read);
-   `-max-memory 0` turns it off. At 60% of the limit metis prints one
-   warning line, again only after the engine went below 60% (a new engine
-   counts as below). Above the limit the server reports it once per
-   engine process and the supervise loop restarts the engine the same way
-   as `r` (also without a terminal; skipped while a restart runs). Before
-   the restart it prints the RSS and the limit, the `/api/` queries in
-   flight (oldest first, at most 3, one line of 200 characters each; a
-   wrapper around the UI handler remembers them, `cmd/metis/inflight.go`),
-   that in-memory tables, temp tables and `SET` settings are lost, and to
-   write big results with `COPY TO`. The UI is not changed: the request
-   ends with the usual 502 "the DuckDB engine does not answer". A memory
-   that cannot be read is reported once per engine process.
+   the engine's memory every 250 ms. What it reads is the memory the OS
+   counts against the RAM, including what it compressed or swapped out,
+   because the resident size falls behind under memory pressure, which
+   is when the watchdog matters:
+   - macOS: `phys_footprint` (Activity Monitor's Memory) from the
+     `proc_info` system call that `proc_pid_rusage` wraps, made through
+     `unix.Syscall6` without cgo.
+   - Linux: `VmRSS` plus `VmSwap` from `/proc/<pid>/status`.
+   - Windows: the commit charge (`PagefileUsage` of
+     `K32GetProcessMemoryInfo`), the private memory in RAM or the page
+     file.
+
+   The limit is `-max-memory` (DuckDB's units: `8GB` = 8·10⁹, `8GiB` =
+   8·2³⁰; at least 100MB), by default 80% of the physical RAM
+   (`hw.memsize`, `sysinfo`, `GlobalMemoryStatusEx`; a container's cgroup
+   limit is not read); `-max-memory 0` turns it off. DuckDB's own default
+   `memory_limit` is also 80% of the RAM, so a big join would reach the
+   watchdog before DuckDB spilled it. metis therefore sets `memory_limit`
+   to 75% of the watchdog limit (60% of the RAM by default) on every start
+   and restart, right after the database and before `sources.sql` and the
+   `-sql` files, which can set another value; a `-sql-after` lock comes
+   after it. With `-max-memory 0` metis leaves `memory_limit` alone. The
+   banner shows both values (`memory  restart above 41.2 GB, DuckDB
+   memory_limit 30.9 GB`).
+
+   At 60% of the limit metis prints one warning line, again only after the
+   engine went below 60% (a new engine counts as below). Above the limit
+   the server reports it once per engine process, with its pid, and the
+   supervise loop restarts the engine the same way as `r` (also without a
+   terminal). An event that comes during a restart waits for its end: it
+   restarts the new engine if it is about that one, else it is dropped,
+   as is a late event about an engine that is gone. Without a terminal a
+   failed watchdog restart ends metis with exit 1, as a crash does.
+   Before the restart metis prints the memory and the limit, the `/api/`
+   queries in flight (oldest first, at most 3, one line of 200
+   characters each, non-printable characters shown as `?`; the proxy
+   records them only after the origin and UI key checks,
+   `internal/uiserver/inflight.go`), that in-memory tables, temp tables
+   and `SET` settings are lost, and to write big results with `COPY TO`.
+   The UI is not changed: the request ends with the usual 502 "the DuckDB
+   engine does not answer". A memory that cannot be read is reported once
+   per engine process.
+
    Measured on macOS (M-series, 48 GB, DuckDB 2.0.1) without the
    watchdog: `SELECT repeat('x', 1000) FROM range(n)` through `/api/` with
-   `-max-rows 0` peaks at 3.6 GB RSS for n = 1M (0.8 s) and 10.9 GB for
+   `-max-rows 0` peaks at 3.6 GB for n = 1M (0.8 s) and 10.9 GB for
    n = 4M (4.4 s), about 2.5 GB per GB of JSON, with no DuckDB error
    (`memory_limit` was 38.3 GiB). The answer is a 500 from the byte cap
    or, at 4M, an EOF from httpserver (502). The engine keeps about 80% of
    the peak afterwards (2.9 GB, 8.4 GB) and reuses it for the next such
-   query. Nothing on macOS limits a process's RSS, so a bigger result
-   goes on into memory compression and swap; that was not run. The
-   reading interval follows from this growth: at 4 GB/s a reading every
-   250 ms overshoots the limit by about 1 GB.
+   query. Without memory pressure `phys_footprint` and the resident size
+   differ by under 2% (2.88 against 2.91 GB after n = 1M). Nothing on
+   macOS limits a process's memory, so a bigger result goes on into
+   compression and swap; that was not run. The reading interval follows
+   from this growth: at 4 GB/s a reading every 250 ms overshoots the
+   limit by about 1 GB.
 
 Engine output (DuckDB's messages, the result of `httpserve_start`) goes to
 the terminal prefixed with `duckdb: `. `metis serve` writes no log file;

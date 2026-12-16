@@ -99,7 +99,7 @@ func TestWatchMemoryLoop(t *testing.T) {
 	}()
 	tick <- time.Time{}
 	ev := <-events
-	want := MemoryEvent{Kind: MemoryOver, RSS: 1500, Limit: 1000}
+	want := MemoryEvent{Kind: MemoryOver, PID: 7, Used: 1500, Limit: 1000}
 	if ev != want {
 		t.Errorf("event %+v, want %+v", ev, want)
 	}

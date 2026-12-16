@@ -102,14 +102,20 @@ type Options struct {
 	// holds the end of the engine's stderr. Restart starts it again.
 	OnExit func(err error)
 
-	// MaxMemory is the engine's resident memory in bytes above which the
-	// watchdog reports MemoryOver to OnMemory; 0 = no watchdog. It reads
+	// MaxMemory is the engine's memory use in bytes (see MemoryEvent.Used)
+	// above which the watchdog reports MemoryOver to OnMemory; 0 = no watchdog. It reads
 	// the memory every MemoryInterval and warns at MemoryWarnPercent.
 	MaxMemory uint64
 	// OnMemory receives the watchdog's events, from its own goroutine; it
 	// must not block for long. The watchdog only reports: restarting the
 	// engine is up to the receiver, as for OnExit.
 	OnMemory func(MemoryEvent)
+	// MemoryLimit is set as DuckDB's memory_limit, in bytes, on every
+	// start and restart, before the sources file, so that it or a -sql
+	// file can still change it; 0 = DuckDB's own default (80% of RAM).
+	// metis serve sets it below MaxMemory, so DuckDB spills big joins and
+	// sorts to disk before the watchdog would restart it.
+	MemoryLimit uint64
 }
 
 // Server is a supervised duckdb process serving the httpserver API.
@@ -224,11 +230,12 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 func (s *Server) watchMemory() {
 	t := time.NewTicker(MemoryInterval)
 	defer t.Stop()
-	watchMemory(s.life, t.C, s.pid, readRSS, s.opt.MaxMemory, s.opt.OnMemory)
+	watchMemory(s.life, t.C, s.PID, readMemory, s.opt.MaxMemory, s.opt.OnMemory)
 }
 
-// pid returns the process id of the running engine, 0 when none runs.
-func (s *Server) pid() int {
+// PID returns the process id of the running engine, 0 when none runs. A
+// MemoryEvent with another PID is about an engine that is gone.
+func (s *Server) PID() int {
 	p := s.cur.Load()
 	if p == nil || p.exited() {
 		return 0
@@ -387,6 +394,7 @@ const (
 	markerLocked   = "metis: repositories forbidden"
 	markerOpened   = "metis: database opened"
 	markerDatabase = "metis: database attached"
+	markerMemory   = "metis: memory limit set"
 	markerSources  = "metis: sources done"
 	markerServing  = "metis: httpserver started"
 )
@@ -414,8 +422,11 @@ func (s *Server) steps() []step {
 		{markerLocked, "duckdb failed to forbid new extension repositories"},
 		{markerOpened, "duckdb failed to open " + db},
 		{markerDatabase, "duckdb failed to make " + db + " the default database"},
-		{markerSources, sources},
 	}
+	if s.opt.MemoryLimit > 0 {
+		st = append(st, step{markerMemory, "duckdb failed to set memory_limit"})
+	}
+	st = append(st, step{markerSources, sources})
 	for i, f := range s.sql {
 		st = append(st, step{sqlMarker(i), f.label + " failed"})
 	}
@@ -470,8 +481,8 @@ const tokenVar = "metis_api_key"
 //     go back. Without it, SQL from sources.sql or the API could still run
 //     CREATE EXTENSION REPOSITORY with a key of its own, which writes a
 //     trust file and makes extensions signed with that key loadable.
-//  5. The database, the sources file, the Options.SQL files,
-//     httpserve_start.
+//  5. The database, Options.MemoryLimit, the sources file, the Options.SQL
+//     files, httpserve_start.
 //  6. The Options.SQLAfter files. The API already listens, but the server
 //     is not ready, and the /api/ proxy forwards nothing, until the last
 //     marker went by (see waitReady).
@@ -513,6 +524,10 @@ func (s *Server) input(port int) string {
 		"USE " + DatabaseName + ";\n" +
 		"DETACH " + startupDBName + ";\n" +
 		".print " + markerDatabase + "\n"
+	if s.opt.MemoryLimit > 0 {
+		in += fmt.Sprintf("SET memory_limit = '%dB';\n", s.opt.MemoryLimit) +
+			".print " + markerMemory + "\n"
+	}
 	if s.sources != "" {
 		in += redact.Wrap(s.sources, ".read "+engine.Quote(s.sources)+"\n")
 	}

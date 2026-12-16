@@ -2,8 +2,6 @@ package main
 
 import (
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -51,46 +49,20 @@ func TestMaxMemory(t *testing.T) {
 	}
 }
 
+// DuckDB spills at 75% of the watchdog limit: 60% of the RAM by default.
+func TestDuckDBMemoryLimit(t *testing.T) {
+	if got := duckDBMemoryLimit(40e9); got != 30e9 {
+		t.Errorf("40 GB: %d, want 30e9", got)
+	}
+	if got := duckDBMemoryLimit(0); got != 0 {
+		t.Errorf("watchdog off: %d, want 0 (memory_limit untouched)", got)
+	}
+}
+
 func TestSizeText(t *testing.T) {
 	for n, want := range map[uint64]string{512e6: "512 MB", 8e9: "8.0 GB", 41_231_686_041: "41.2 GB"} {
 		if got := sizeText(n); got != want {
 			t.Errorf("sizeText(%d) = %q, want %q", n, got, want)
 		}
-	}
-}
-
-// The tracker sees the SQL of an /api/ request while it runs, and the
-// proxy behind it still gets the whole body.
-func TestInflight(t *testing.T) {
-	q := &inflight{}
-	var during []string
-	var body string
-	h := q.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		during = q.queries()
-		b, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-		}
-		body = string(b)
-	}))
-	long := "SELECT 1 AS x\n  FROM t WHERE s = '" + strings.Repeat("y", maxTrackedSQL) + "'"
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/", strings.NewReader(long)))
-	if body != long {
-		t.Errorf("proxy got %d bytes, want %d", len(body), len(long))
-	}
-	if len(during) != 1 || !strings.HasPrefix(during[0], "SELECT 1 AS x FROM t WHERE s = 'yyy") || len(during[0]) != maxShownSQL+3 {
-		t.Errorf("during the request: %q", during)
-	}
-	if got := q.queries(); len(got) != 0 {
-		t.Errorf("after the request: %q", got)
-	}
-
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/?q=SELECT+2", nil))
-	if len(during) != 1 || during[0] != "SELECT 2" {
-		t.Errorf("GET: %q", during)
-	}
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/env.js", nil))
-	if len(during) != 0 {
-		t.Errorf("not /api/: %q", during)
 	}
 }

@@ -16,6 +16,7 @@ import (
 // fakeEngine is a restarter whose Restart blocks until release.
 type fakeEngine struct {
 	running  atomic.Bool
+	pid      atomic.Int32 // 1 at first, one more after each good restart
 	restarts atomic.Int32
 	started  chan struct{} // one value per Restart call
 	release  chan error    // the result of the pending Restart
@@ -24,6 +25,7 @@ type fakeEngine struct {
 func newFakeEngine() *fakeEngine {
 	e := &fakeEngine{started: make(chan struct{}, 10), release: make(chan error)}
 	e.running.Store(true)
+	e.pid.Store(1)
 	return e
 }
 
@@ -34,6 +36,9 @@ func (e *fakeEngine) Restart(ctx context.Context) error {
 	select {
 	case err := <-e.release:
 		e.running.Store(err == nil)
+		if err == nil {
+			e.pid.Add(1)
+		}
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
@@ -41,6 +46,8 @@ func (e *fakeEngine) Restart(ctx context.Context) error {
 }
 
 func (e *fakeEngine) Running() bool { return e.running.Load() }
+
+func (e *fakeEngine) PID() int { return int(e.pid.Load()) }
 
 // syncBuffer collects output written from several goroutines.
 type syncBuffer struct {
@@ -225,12 +232,12 @@ func TestSuperviseStopDuringRestart(t *testing.T) {
 func TestSuperviseMemoryOver(t *testing.T) {
 	for _, withKeys := range []bool{true, false} {
 		r := startSupervise(t, withKeys)
-		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, RSS: 9e9, Limit: 8e9}
+		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
 		<-r.eng.started
 		r.out.waitFor(t, "DuckDB uses 9.0 GB of memory, more than the -max-memory limit of 8.0 GB; restarting it\n")
 		r.out.waitFor(t, "metis: running query: SELECT big FROM wide\n")
 		r.out.waitFor(t, "COPY TO")
-		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, RSS: 9e9, Limit: 8e9}
+		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
 		r.eng.release <- nil
 		r.out.waitFor(t, "engine running again")
 		if n := r.eng.restarts.Load(); n != 1 {
@@ -246,7 +253,7 @@ func TestSuperviseMemoryOver(t *testing.T) {
 // A warning is one line and no restart.
 func TestSuperviseMemoryWarning(t *testing.T) {
 	r := startSupervise(t, true)
-	r.memory <- server.MemoryEvent{Kind: server.MemoryWarning, RSS: 5e9, Limit: 8e9}
+	r.memory <- server.MemoryEvent{Kind: server.MemoryWarning, Used: 5e9, Limit: 8e9}
 	r.out.waitFor(t, "metis: warning: DuckDB uses 5.0 GB of memory, over 60% of the -max-memory limit of 8.0 GB; at the limit metis restarts it\n")
 	r.memory <- server.MemoryEvent{Kind: server.MemoryUnreadable, Limit: 8e9, Err: errors.New("ps failed")}
 	r.out.waitFor(t, "cannot read DuckDB's memory use (ps failed)")
@@ -258,6 +265,65 @@ func TestSuperviseMemoryWarning(t *testing.T) {
 	if strings.Contains(r.out.String(), "running query") {
 		t.Errorf("warning names queries:\n%s", r.out.String())
 	}
+}
+
+// Without a terminal, a failed watchdog restart ends metis serve, as a
+// crash does: nobody could bring the engine back.
+func TestSuperviseMemoryRestartFails(t *testing.T) {
+	r := startSupervise(t, false)
+	r.memory <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
+	<-r.eng.started
+	r.eng.release <- errors.New("sources.sql failed (exit status 1)")
+	if c := r.exitCode(t); c != exitFailed {
+		t.Errorf("code = %d, want %d", c, exitFailed)
+	}
+	if !strings.Contains(r.out.String(), "restart failed: sources.sql failed") {
+		t.Errorf("output:\n%s", r.out.String())
+	}
+}
+
+// A MemoryOver that arrives during a restart restarts the new engine once
+// the restart is done, but one about the old engine does not; nor does a
+// late one about an engine that is gone.
+func TestSuperviseMemoryOverDuringRestart(t *testing.T) {
+	over := func(pid int) server.MemoryEvent {
+		return server.MemoryEvent{Kind: server.MemoryOver, PID: pid, Used: 9e9, Limit: 8e9}
+	}
+	t.Run("old engine", func(t *testing.T) {
+		r := startSupervise(t, true)
+		r.keys <- struct{}{}
+		<-r.eng.started
+		r.memory <- over(1)
+		r.eng.release <- nil
+		r.out.waitFor(t, "engine running again")
+		r.memory <- over(1)  // late, the engine is 2 now
+		r.keys <- struct{}{} // a second restart proves the loop has moved on
+		<-r.eng.started
+		r.eng.release <- nil
+		r.cancel()
+		r.exitCode(t)
+		if n := r.eng.restarts.Load(); n != 2 {
+			t.Errorf("%d restarts, want 2 (the keys only)", n)
+		}
+		if strings.Contains(r.out.String(), "-max-memory") {
+			t.Errorf("stale event reported:\n%s", r.out.String())
+		}
+	})
+	t.Run("new engine", func(t *testing.T) {
+		r := startSupervise(t, true)
+		r.keys <- struct{}{}
+		<-r.eng.started
+		r.memory <- over(2) // the new engine, up but not yet reported
+		r.eng.release <- nil
+		<-r.eng.started
+		r.out.waitFor(t, "more than the -max-memory limit")
+		r.eng.release <- nil
+		r.cancel()
+		r.exitCode(t)
+		if n := r.eng.restarts.Load(); n != 2 {
+			t.Errorf("%d restarts, want 2", n)
+		}
+	})
 }
 
 func TestReadRestartKeyErrors(t *testing.T) {

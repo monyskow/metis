@@ -43,8 +43,10 @@ type memoryStatusEx struct {
 	availExtendedVirtual uint64
 }
 
-// processRSS returns the working set of pid, Windows' resident memory.
-func processRSS(pid int) (uint64, error) {
+// processMemory returns the commit charge of pid (PagefileUsage): its
+// private memory, whether in RAM or in the page file. The working set, the
+// resident part, falls behind it once Windows pages the engine out.
+func processMemory(pid int) (uint64, error) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
 		return 0, fmt.Errorf("open process %d: %w", pid, err)
@@ -56,7 +58,7 @@ func processRSS(pid int) (uint64, error) {
 	if r == 0 {
 		return 0, fmt.Errorf("GetProcessMemoryInfo %d: %w", pid, err)
 	}
-	return uint64(c.workingSetSize), nil
+	return uint64(c.pagefileUsage), nil
 }
 
 // PhysicalMemory returns the machine's RAM in bytes.

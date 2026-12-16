@@ -3,6 +3,9 @@ package server_test
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,10 +45,10 @@ func TestRealMemoryWatchdog(t *testing.T) {
 			if ev.Kind == server.MemoryUnreadable {
 				t.Fatalf("unreadable: %v", ev.Err)
 			}
-			if ev.Kind == server.MemoryOver && ev.RSS <= limit {
-				t.Errorf("over with RSS %d <= limit %d", ev.RSS, limit)
+			if ev.Kind == server.MemoryOver && ev.Used <= limit {
+				t.Errorf("over with %d bytes used <= limit %d", ev.Used, limit)
 			}
-			t.Logf("event %d, RSS %d MB", ev.Kind, ev.RSS>>20)
+			t.Logf("event %d, used %d MB", ev.Kind, ev.Used>>20)
 			kinds = append(kinds, ev.Kind)
 		case <-timeout:
 			t.Fatalf("no MemoryOver within 60 s, events %v", kinds)
@@ -58,5 +61,51 @@ func TestRealMemoryWatchdog(t *testing.T) {
 	}
 	if code, body, err := post(context.Background(), s, s.Token(), "SELECT 42 AS answer"); err != nil || code != http.StatusOK {
 		t.Fatalf("after restart: %d %v %s", code, err, body)
+	}
+}
+
+// Options.MemoryLimit becomes DuckDB's memory_limit on every start, before
+// the SQL files: a -sql file can still change it, and a -sql-after file
+// can lock the configuration after it.
+func TestRealMemoryLimit(t *testing.T) {
+	eng := realEngine(t)
+	write := func(name, sql string) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte(sql), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	limit := func(t *testing.T, s *server.Server) string {
+		t.Helper()
+		return mustPost(t, s, "SELECT current_setting('memory_limit') AS m")
+	}
+	cases := []struct {
+		name string
+		opt  server.Options
+		want string
+	}{
+		{"set", server.Options{MemoryLimit: 500 << 20}, `"m":"500.0 MiB"`},
+		{"-sql overrides", server.Options{MemoryLimit: 500 << 20, SQL: []string{write("mem.sql", "SET memory_limit = '1GiB';\n")}}, `"m":"1.0 GiB"`},
+		{"-sql-after locks", server.Options{MemoryLimit: 500 << 20, SQLAfter: []string{write("lock.sql", "SET lock_configuration = true;\n")}}, `"m":"500.0 MiB"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.opt.StopTimeout = realStopTimeout
+			s, err := server.Start(context.Background(), eng, realWS(t, ""), c.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop()
+			if got := limit(t, s); !strings.Contains(got, c.want) {
+				t.Errorf("memory_limit: %s, want %s", got, c.want)
+			}
+			if err := s.Restart(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := limit(t, s); !strings.Contains(got, c.want) {
+				t.Errorf("after restart: %s, want %s", got, c.want)
+			}
+		})
 	}
 }

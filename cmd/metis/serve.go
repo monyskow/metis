@@ -207,7 +207,8 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			default:
 			}
 		},
-		MaxMemory: memLimit,
+		MaxMemory:   memLimit,
+		MemoryLimit: duckDBMemoryLimit(memLimit),
 		OnMemory: func(ev server.MemoryEvent) {
 			select {
 			case memory <- ev:
@@ -225,9 +226,8 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	ref.s.Store(srv)
 
-	queries := &inflight{}
 	hs := &http.Server{
-		Handler:           queries.wrap(h),
+		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No ReadTimeout or WriteTimeout: a query may run for a long time.
@@ -237,7 +237,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	url := "http://" + ln.Addr().String() + "/"
 	keys := readRestartKey(terminalStdin(), errw)
-	fmt.Fprintf(stdout, "\n%s\n", banner(ws.Root, sources, *db, sqlFiles, sqlAfterFiles, srv.TempDir(), url))
+	fmt.Fprintf(stdout, "\n%s\n", banner(ws.Root, sources, *db, sqlFiles, sqlAfterFiles, srv.TempDir(), memoryBanner(memLimit), url))
 	fmt.Fprintln(stdout, "Press CTRL+C to stop.")
 	if keys != nil {
 		fmt.Fprintln(stdout, "Type r and Enter to restart the engine, which cancels a running query.")
@@ -250,7 +250,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}()
 	}
 
-	code = supervise(ctx, srv, served, died, keys, memoryAlerts{memory, queries.queries}, errw)
+	code = supervise(ctx, srv, served, died, keys, memoryAlerts{memory, h.RunningQueries}, errw)
 
 	// The engine goes first, or at the same time: a long query in flight then
 	// ends at once instead of holding the UI server's shutdown.
@@ -271,7 +271,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 // banner is what serve prints once the UI is up, one "name  value" line
 // each. The ui line is what scripts look for (scripts/lib/serve.mjs).
-func banner(root, sources, db string, sql, sqlAfter []string, tmp, url string) string {
+func banner(root, sources, db string, sql, sqlAfter []string, tmp, memory, url string) string {
 	if sources == "" {
 		sources = "none"
 	}
@@ -292,6 +292,7 @@ func banner(root, sources, db string, sql, sqlAfter []string, tmp, url string) s
 	}
 	row("database", db)
 	row("temp", tmp)
+	row("memory", memory)
 	row("ui", url)
 	return b.String()
 }
@@ -421,6 +422,7 @@ func warnToolFolder(root, home string, stderr io.Writer) {
 type restarter interface {
 	Restart(ctx context.Context) error
 	Running() bool
+	PID() int
 }
 
 // memoryAlerts is what supervise needs for the memory watchdog: its
@@ -437,9 +439,25 @@ type memoryAlerts struct {
 // count, and reports engine crashes.
 func supervise(ctx context.Context, eng restarter, served, died <-chan error, keys <-chan struct{}, mem memoryAlerts, out io.Writer) int {
 	var restarting chan error // non-nil while a restart runs
+	// A MemoryOver that came during a restart: about the old engine, or
+	// about the new one once it is up. Decided when the restart ends.
+	var pendingOver *server.MemoryEvent
 	restart := func() {
 		restarting = make(chan error, 1)
 		go func(done chan<- error) { done <- eng.Restart(ctx) }(restarting)
+	}
+	overLimit := func(ev server.MemoryEvent) {
+		// The watchdog reports once per engine process: an event about an
+		// engine that is gone must not restart its successor.
+		if ev.PID != eng.PID() {
+			return
+		}
+		var running []string
+		if mem.running != nil {
+			running = mem.running()
+		}
+		reportMemory(out, ev, running)
+		restart()
 	}
 	for {
 		select {
@@ -469,25 +487,27 @@ func supervise(ctx context.Context, eng restarter, served, died <-chan error, ke
 			fmt.Fprintln(out, "metis: restarting the engine; temp tables and SET settings are lost")
 			restart()
 		case ev := <-mem.events:
-			if ev.Kind != server.MemoryOver {
+			switch {
+			case ev.Kind != server.MemoryOver:
 				reportMemory(out, ev, nil)
-				continue
+			case restarting != nil:
+				pendingOver = &ev
+			default:
+				overLimit(ev)
 			}
-			// A restart already running ends the engine that grew.
-			if restarting != nil {
-				continue
-			}
-			var running []string
-			if mem.running != nil {
-				running = mem.running()
-			}
-			reportMemory(out, ev, running)
-			restart()
 		case err := <-restarting:
 			restarting = nil
+			over := pendingOver
+			pendingOver = nil
 			if err != nil {
-				if ctx.Err() == nil {
-					fmt.Fprintf(out, "metis: restart failed: %s\n", engineError(err))
+				if ctx.Err() != nil {
+					continue // stopping; the ctx case ends the loop
+				}
+				fmt.Fprintf(out, "metis: restart failed: %s\n", engineError(err))
+				if keys == nil {
+					// A watchdog restart failed with nobody to type r:
+					// exit, as for a crash, so a supervisor can step in.
+					return exitFailed
 				}
 				continue
 			}
@@ -499,6 +519,9 @@ func supervise(ctx context.Context, eng restarter, served, died <-chan error, ke
 				}
 			}
 			fmt.Fprintln(out, "metis: engine running again")
+			if over != nil {
+				overLimit(*over)
+			}
 		}
 	}
 }
