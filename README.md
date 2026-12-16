@@ -221,7 +221,10 @@ extensions, such as `spatial`, never load on their own and always need
 the `LOAD`. Running `ext add` again replaces the file. It exits 2 for a
 name neither repository has for this version and platform (a typo, or an
 extension not built for it) and for an extension metis ships, and 1 when
-the download fails (no network).
+the download fails (no network). Some community extensions, such as
+`crypto`, moved to the Query.Farm repository for DuckDB 2: their
+community build downloads, but its `LOAD` fails with a message naming
+that repository, which `ext add` does not use.
 
 A core extension can also be copied by hand: download
 `http://extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz`
