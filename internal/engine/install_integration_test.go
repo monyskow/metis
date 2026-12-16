@@ -74,3 +74,45 @@ func TestRealPreambleBlocksInstall(t *testing.T) {
 	}
 	assertNoFiles(t, e.ExtDir)
 }
+
+// The block must not get in the way of the shipped extensions: LOAD finds
+// them in the extension folder offline, as metis doctor checks.
+func TestRealShippedExtensionsLoadWithBlock(t *testing.T) {
+	home := os.Getenv(HomeEnv)
+	if home == "" {
+		t.Skipf("%s not set", HomeEnv)
+	}
+	e, err := New(home)
+	if err != nil {
+		t.Skipf("no usable engine: %v", err)
+	}
+	for _, name := range Extensions {
+		if err := e.LoadExtension(context.Background(), name); err != nil {
+			t.Errorf("LOAD %s: %v", name, err)
+		}
+	}
+}
+
+// Autoload of a shipped scanner (ATTACH ... TYPE sqlite) still works while
+// the preamble's http_proxy is in force.
+func TestRealAttachSqliteWithBlock(t *testing.T) {
+	home := os.Getenv(HomeEnv)
+	if home == "" {
+		t.Skipf("%s not set", HomeEnv)
+	}
+	e, err := New(home)
+	if err != nil {
+		t.Skipf("no usable engine: %v", err)
+	}
+	db := filepath.ToSlash(filepath.Join(t.TempDir(), "t.db"))
+	out, err := e.query(context.Background(), "ATTACH "+Quote(db)+" AS s (TYPE sqlite);\n"+
+		"CREATE TABLE s.t AS SELECT 7 AS n;\n"+
+		"SELECT n FROM s.t;\n"+
+		"SELECT current_setting('http_proxy');")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Fields(out); len(got) != 2 || got[0] != "7" || got[1] != blockedProxy {
+		t.Errorf("output %q, want 7 and %s", out, blockedProxy)
+	}
+}
