@@ -494,14 +494,14 @@ go test ./...
 
 ### Lint
 
-CI runs golangci-lint v2.11 (see `.github/workflows/ci.yml`). A
+There is no CI, so run golangci-lint before every pull request. A
 golangci-lint binary panics on code newer than the Go it was built with
 ("file requires newer Go version"), so build it with your Go or pin an
 older toolchain. Both commands should report `0 issues.`:
 
 ```sh
 golangci-lint run ./...    # a recent golangci-lint built with your Go
-GOTOOLCHAIN=go1.26.1 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.3 run ./...   # the CI version
+GOTOOLCHAIN=go1.26.1 go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.3 run ./...   # an older pinned version
 ```
 
 ### Offline UI check
