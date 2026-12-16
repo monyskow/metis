@@ -600,6 +600,18 @@ METIS_HOME=dist/metis-dev-osx_arm64 go run ./cmd/metis doctor
 go test ./...
 ```
 
+The real-engine tests skip without `METIS_HOME`. `scripts/build.sh` never
+writes `dist/metis-dev-<platform>`: it writes `dist/metis-<git describe>-<platform>`.
+So the dev folder goes stale when the DuckDB pin in `versions.env` changes,
+and the tests then fail against the old engine. Check it with
+`dist/metis-dev-osx_arm64/bin/duckdb --version` and refresh it from a new build:
+
+```sh
+scripts/build.sh
+rm -rf dist/metis-dev-osx_arm64
+cp -R dist/metis-<version>-osx_arm64 dist/metis-dev-osx_arm64   # the folder build.sh printed
+```
+
 ### Lint
 
 There is no CI, so run golangci-lint before every pull request. A
