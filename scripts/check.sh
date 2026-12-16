@@ -10,7 +10,8 @@
 #   Windows code changed: the tests in the Parallels VM (scripts/test-windows.sh), but only with
 #     CHECK_MERGE=1 or --full, because there is one VM and several branches in progress.
 #     Without either, the rest runs and the script exits 3 when it all passed.
-# Windows code is a *_windows.go or *_windows_test.go file, or a file whose //go:build line
+# go.mod and go.sum count as both. Embedded files and testdata do not count (only .go files do).
+# Windows code is a *_windows.go or *_windows_test.go file (also with a _<goarch> part), or a file whose //go:build line
 # names windows. Linux or Unix code is a *_linux or *_unix file, or a file whose //go:build
 # line names linux or unix or excludes windows.
 # Environment: METIS_HOME (real-engine tests; the dev build of the main worktree is used when it
@@ -62,12 +63,12 @@ done
 	exit 1
 }
 
-# changed_go_files lists the Go files that differ from the merge base, deleted ones included.
-changed_go_files() {
+# changed_files lists the files that differ from the merge base, deleted ones included.
+changed_files() {
 	{
 		git diff --name-only "$merge_base" --
 		git ls-files --others --exclude-standard
-	} | sort -u | grep '\.go$' || true
+	} | sort -u
 }
 
 # build_constraint prints the //go:build expression of a file, as it is now or, for a deleted
@@ -84,14 +85,14 @@ build_constraint() {
 # is_windows_code succeeds for a Go file that is built only for, or also for, Windows by name or constraint.
 is_windows_code() {
 	local file=$1
-	[[ $file =~ _windows(_test)?\.go$ ]] && return 0
+	[[ $file =~ _windows(_(386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm))?(_test)?\.go$ ]] && return 0
 	build_constraint "$file" | grep -Eq '(^|[^![:alnum:]_])windows([^[:alnum:]_]|$)'
 }
 
 # is_unix_code succeeds for a Go file that is built for Linux or Unix by name or constraint.
 is_unix_code() {
 	local file=$1
-	[[ $file =~ _(linux|unix)(_test)?\.go$ ]] && return 0
+	[[ $file =~ _(linux|unix)(_(386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm))?(_test)?\.go$ ]] && return 0
 	build_constraint "$file" | grep -Eq '(^|[^![:alnum:]_])(linux|unix)([^[:alnum:]_]|$)|!windows'
 }
 
@@ -151,14 +152,21 @@ test_in_linux_container() {
 		"$linux_image" go test ./...
 }
 
-changed_files=$(changed_go_files)
+changed_file_list=$(changed_files)
 windows_changed=false
 unix_changed=false
 while IFS= read -r file; do
 	[ -n "$file" ] || continue
+	# A dependency change reaches every system, so it counts as both.
+	if [ "$file" = go.mod ] || [ "$file" = go.sum ]; then
+		windows_changed=true
+		unix_changed=true
+		continue
+	fi
+	[[ $file == *.go ]] || continue
 	if is_windows_code "$file"; then windows_changed=true; fi
 	if is_unix_code "$file"; then unix_changed=true; fi
-done <<<"$changed_files"
+done <<<"$changed_file_list"
 
 resolve_metis_home
 run_step "go test ./..." go test ./...

@@ -9,7 +9,9 @@
 #   WINDOWS_GOARCH        architecture of the test binaries (default amd64: metis ships no
 #                         windows_arm64 build, and the ARM VM runs amd64 under emulation)
 #   METIS_HOME_WINDOWS    folder of a Windows metis build (its bin\duckdb.exe) for the
-#                         real-engine tests, as a path under $HOME; without it they skip
+#                         real-engine tests, as a path under $HOME; without it they skip.
+#                         Those tests run `go build` in the VM, so Go must be installed there
+#   WINDOWS_GO_BIN        folder of go.exe in the VM, added to PATH (default C:\tools\go\bin)
 # Exit codes: 0 all tests passed, 1 a test or a setup step failed.
 # Every run uses its own folder under dist/, so it never touches files of other runs.
 
@@ -41,6 +43,17 @@ ensure_vm_running() {
 	esac
 }
 
+# wait_for_vm_session polls until the VM runs commands in the user session, because right
+# after a start or resume the first exec fails while Windows boots.
+wait_for_vm_session() {
+	local waited=0 timeout_seconds=180
+	until prlctl exec "$vm_name" --current-user cmd /c ver >/dev/null 2>&1; do
+		[ "$waited" -lt "$timeout_seconds" ] || die "VM '$vm_name' did not accept commands within ${timeout_seconds}s"
+		sleep 3
+		waited=$((waited + 3))
+	done
+}
+
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 case "$repo_root" in
@@ -49,13 +62,16 @@ case "$repo_root" in
 esac
 
 ensure_vm_running
+wait_for_vm_session
 
 mkdir -p dist
 out_dir=$(mktemp -d "$repo_root/dist/wintest.XXXXXX")
 trap 'rm -rf "$out_dir"' EXIT
 out_in_home="$repo_in_home/dist/$(basename "$out_dir")"
 
-script="\$ErrorActionPreference='Stop'; \$failed=0"
+# 'Stop' is for the setup only. A test binary that writes to stderr must not abort the run, so
+# it is switched to 'Continue' around the binaries and pass or fail is decided by the exit code.
+script="\$ErrorActionPreference='Stop'; \$failed=0; \$env:Path=\"${WINDOWS_GO_BIN:-C:\\tools\\go\\bin};\$env:Path\""
 if [ -n "${METIS_HOME_WINDOWS:-}" ]; then
 	home_in_home=${METIS_HOME_WINDOWS#"$HOME"/}
 	[ "$home_in_home" != "$METIS_HOME_WINDOWS" ] || die "METIS_HOME_WINDOWS must be under \$HOME"
@@ -81,7 +97,7 @@ while IFS= read -r line; do
 	exe_in_home="$out_in_home/$(basename "$test_exe")"
 	package_in_work=${package_dir#"$repo_root"}
 	# Each binary runs from its package folder in the copy, like `go test` does.
-	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; & '$(to_windows_path "$exe_in_home")'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
+	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; \$ErrorActionPreference='Continue'; & '$(to_windows_path "$exe_in_home")'; \$ErrorActionPreference='Stop'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
 done <<<"$packages"
 script="$script } finally { Set-Location \$env:TEMP; Remove-Item -Recurse -Force \$work -ErrorAction SilentlyContinue }; exit \$failed"
 
