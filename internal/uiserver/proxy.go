@@ -56,6 +56,9 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		textError(w, http.StatusBadGateway, engineDown)
 		return
 	}
+	// Only now, after the origin and key checks: the query text reaches
+	// the terminal when the memory watchdog restarts the engine.
+	defer h.running.add(requestSQL(r))()
 	// Read per request: a restart can move the engine to another port.
 	t := target{addr: h.eng.Addr(), path: r.URL.Path}
 	// Duck-UI sends every query as POST with format JSONCompact.

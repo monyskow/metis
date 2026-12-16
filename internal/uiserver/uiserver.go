@@ -126,6 +126,7 @@ type Handler struct {
 	logger  *log.Logger
 	headers map[string]string
 	etags   sync.Map // file name -> quoted ETag
+	running inflight // /api/ queries in flight, for RunningQueries
 }
 
 // New returns the UI handler for the bundle ui (index.html at its root) and

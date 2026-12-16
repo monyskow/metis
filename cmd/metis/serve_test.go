@@ -210,14 +210,15 @@ func TestWarnToolFolder(t *testing.T) {
 }
 
 func TestBanner(t *testing.T) {
-	got := banner("/ws", "", "", nil, nil, "/tmp/metis-serve-1", "http://127.0.0.1:1/")
-	want := "workspace  /ws\nsources    none\ndatabase   in memory\ntemp       /tmp/metis-serve-1\nui         http://127.0.0.1:1/\n"
+	got := banner("/ws", "", "", nil, nil, "/tmp/metis-serve-1", memoryBanner(40e9), "http://127.0.0.1:1/")
+	want := "workspace  /ws\nsources    none\ndatabase   in memory\ntemp       /tmp/metis-serve-1\n" +
+		"memory     restart above 40.0 GB, DuckDB memory_limit 30.0 GB\nui         http://127.0.0.1:1/\n"
 	if got != want {
 		t.Errorf("banner:\n%s\nwant:\n%s", got, want)
 	}
 	abs, _ := filepath.Abs("x.duckdb")
-	got = banner("/ws", "sources.sql", "x.duckdb", []string{"a.sql", "b.sql"}, []string{"lock.sql"}, "/t", "u")
-	for _, w := range []string{"sources    sources.sql\n", "sql        a.sql\nsql        b.sql\nsql-after  lock.sql\n", "database   " + abs + "\n"} {
+	got = banner("/ws", "sources.sql", "x.duckdb", []string{"a.sql", "b.sql"}, []string{"lock.sql"}, "/t", memoryBanner(0), "u")
+	for _, w := range []string{"sources    sources.sql\n", "sql        a.sql\nsql        b.sql\nsql-after  lock.sql\n", "database   " + abs + "\n", "memory     no limit (-max-memory 0)"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("banner lacks %q:\n%s", w, got)
 		}
