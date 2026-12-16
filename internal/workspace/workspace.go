@@ -49,14 +49,18 @@ func Open(dir string) (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, err = os.ReadDir(root)
+	// Stat before ReadDir: on Windows, ReadDir on a file fails with an error
+	// that matches fs.ErrNotExist, which would hide "is not a folder".
+	st, err := os.Stat(root)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("workspace folder %s does not exist", root)
 	case err != nil:
-		if st, serr := os.Stat(root); serr == nil && !st.IsDir() {
-			return nil, fmt.Errorf("workspace %s is not a folder", root)
-		}
+		return nil, err // permission or I/O error: keep the real cause
+	case !st.IsDir():
+		return nil, fmt.Errorf("workspace %s is not a folder", root)
+	}
+	if _, err := os.ReadDir(root); err != nil {
 		return nil, err // permission or I/O error: keep the real cause
 	}
 	return &Workspace{Root: root}, nil
