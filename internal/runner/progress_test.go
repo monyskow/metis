@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -137,19 +138,46 @@ func TestProgressDrawPadsAndClears(t *testing.T) {
 
 func TestBytesWritten(t *testing.T) {
 	before := workspace.Snapshot{
-		"data/grown":   {Size: 100},
-		"data/shrunk":  {Size: 100},
-		"data/removed": {Size: 100},
-		"data/same":    {Size: 100},
+		"data/grown":     {Size: 100, ModTime: 1},
+		"data/rewritten": {Size: 100, ModTime: 1},
+		"data/shrunk":    {Size: 100, ModTime: 1},
+		"data/removed":   {Size: 100, ModTime: 1},
+		"data/same":      {Size: 100, ModTime: 1},
 	}
 	after := workspace.Snapshot{
-		"data/grown":  {Size: 150},
-		"data/shrunk": {Size: 10},
-		"data/same":   {Size: 100},
-		"data/new":    {Size: 1000},
+		"data/grown":     {Size: 150, ModTime: 2},
+		"data/rewritten": {Size: 100, ModTime: 2}, // overwritten in place, same size
+		"data/shrunk":    {Size: 10, ModTime: 2},
+		"data/same":      {Size: 100, ModTime: 1},
+		"data/new":       {Size: 1000, ModTime: 2},
 	}
-	if got := bytesWritten(before, after); got != 1050 {
-		t.Errorf("bytesWritten = %d, want 1050", got)
+	if got := bytesWritten(before, after); got != 150+100+10+1000 {
+		t.Errorf("bytesWritten = %d, want %d", got, 150+100+10+1000)
+	}
+}
+
+// A rerun that overwrites a file from an earlier run with the same size
+// must show the bytes, not 0 B.
+func TestProgressCountsRewriteInPlace(t *testing.T) {
+	script := "-- fake: writetext data/raw/x.csv\n-- fake: sleep 400ms\n"
+	ws := testWS(t, map[string]string{"scripts/10_a.sql": script})
+	// The fake writes "data:" plus the script path: same length, older mtime.
+	old := filepath.Join(ws.Root, "data", "raw", "x.csv")
+	if err := os.MkdirAll(filepath.Dir(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte(strings.Repeat("x", len("data:scripts/10_a.sql"))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	var term terminal
+	mustRun(t, ws, Options{Out: &term, Progress: &term, progressEvery: 50 * time.Millisecond})
+	want := fmt.Sprintf("stage 10: %d B written", len("data:scripts/10_a.sql"))
+	if !strings.Contains(term.String(), want) {
+		t.Errorf("no %q after a same-size rewrite in:\n%q", want, term.String())
 	}
 }
 

@@ -213,9 +213,11 @@ SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, se
 - Progress (`internal/runner/progress.go`): when stderr is a terminal
   (`term.IsTerminal` in `cmd/metis`), a stage gets one line on stderr,
   redrawn in place with `\r` every 2 s from 2 s on:
-  `stage 10: 1.2 GB written, 0:42 elapsed`. The bytes are the growth of
-  file sizes under `data/` since the stage's first snapshot. A new file
-  counts in full; a file that shrank or was removed counts zero. metis
+  `stage 10: 1.2 GB written, 0:42 elapsed`. The bytes are the current sizes
+  of the files under `data/` that are new, or whose size or mtime changed,
+  since the stage's first snapshot. Counting only growth would show 0 B for
+  a rerun that overwrites its files. A file left alone or removed counts
+  zero. A database file that gets a small insert counts in full. metis
   walks `data/` on each tick. The engine input does not change, because
   DuckDB 2.0.1 has no rows-written count during a `COPY`. Its progress bar
   offers only percent, ETA, bytes and memory, and `COPY` reports its row

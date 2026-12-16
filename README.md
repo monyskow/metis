@@ -131,8 +131,9 @@ exit codes, log line format and report schema are frozen and described in
 
 In a terminal, a stage that runs longer than about 2 seconds shows one
 progress line on stderr, redrawn every 2 seconds, such as
-`stage 10: 1.2 GB written, 0:42 elapsed`. The bytes are how much the files
-under `data/` grew during the stage. DuckDB cannot count rows while a
+`stage 10: 1.2 GB written, 0:42 elapsed`. The bytes are the sizes of the files
+under `data/` that the stage created or changed, so a rerun that
+overwrites its files counts them too. DuckDB cannot count rows while a
 `COPY` runs. The line is wiped before any other output, and it never
 reaches the log or the report. With stderr redirected (scheduled jobs,
 pipes) it is not printed.

@@ -130,14 +130,20 @@ func progressText(stage int, elapsed time.Duration, baseline workspace.Snapshot,
 	return prefix + formatBytes(bytesWritten(baseline, now)) + " written" + suffix
 }
 
-// bytesWritten is how much the files under data/ grew from before to after.
-// A new file counts in full; a file that shrank or was removed counts zero.
-// A rewrite to the same size counts zero too: sizes are all a walk gives
-// without reading the files.
+// bytesWritten is how many bytes the files under data/ that were written
+// between before and after hold. A new file, or one whose size or mtime
+// changed, counts with its full current size: a daily rerun that overwrites
+// last night's files must not show 0 B. Counting only growth would. A file
+// left alone or removed counts zero. A database file in data/ that gets a
+// small insert counts in full too; a walk sees sizes, not which bytes
+// changed.
 func bytesWritten(before, after workspace.Snapshot) int64 {
 	var total int64
 	for path, fi := range after {
-		total += max(fi.Size-before[path].Size, 0)
+		if old, ok := before[path]; ok && old == fi {
+			continue
+		}
+		total += fi.Size
 	}
 	return total
 }
