@@ -303,6 +303,32 @@ func TestSnapshotData(t *testing.T) {
 			}
 		}
 	})
+	// A COPY keeps its output file open until it ends. NTFS updates the
+	// size in the directory listing late for an open file, so a snapshot
+	// that read it there showed 0 B on the progress line (#120).
+	t.Run("live size of a file still open for writing", func(t *testing.T) {
+		ws := newWS(t)
+		dir := filepath.Join(ws.Root, "data")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Create(filepath.Join(dir, "tmp_slow.parquet"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		const size = 1 << 20
+		if _, err := f.Write(make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := ws.SnapshotData()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := snap["data/tmp_slow.parquet"].Size; got != size {
+			t.Errorf("size = %d, want %d", got, size)
+		}
+	})
 }
 
 func TestDiff(t *testing.T) {

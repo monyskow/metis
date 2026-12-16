@@ -219,7 +219,11 @@ SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, se
   since the stage's first snapshot. Counting only growth would show 0 B for
   a rerun that overwrites its files. A file left alone or removed counts
   zero. A database file that gets a small insert counts in full. metis
-  walks `data/` on each tick. The engine input does not change, because
+  walks `data/` on each tick and asks each file for its size
+  (`os.Lstat`). The size in the directory listing is not used: on NTFS
+  it lags for a file another process holds open, such as the output of
+  a running `COPY`. A file renamed or removed between the walk and the
+  `Lstat` is skipped. The engine input does not change, because
   DuckDB 2.0.1 has no rows-written count during a `COPY`. Its progress bar
   offers only percent, ETA, bytes and memory, and `COPY` reports its row
   count only when it finishes. stdout goes through a writer that wipes the
@@ -1728,7 +1732,9 @@ columns, so those two were read through `mssql_scan` only.
    line says `0 B written` until the `COPY` ends. Also seen: for a
    2.2 GB Parquet file, 9 s passed between `ok scripts/10_slow.sql` and
    `stage 10 ok`, which is the Parquet metadata write. The cause is a
-   guess (flushing the freshly written file), not measured.
+   guess (flushing the freshly written file), not measured. The size is
+   fixed for #120: the snapshot of `data/` now reads each file's size
+   with `os.Lstat`. The metadata write is not changed.
 
 ### Open
 

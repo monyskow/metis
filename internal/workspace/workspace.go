@@ -240,8 +240,14 @@ func (w *Workspace) SnapshotData() (Snapshot, error) {
 		if d.IsDir() {
 			return nil
 		}
-		info, err := d.Info()
+		// Not d.Info(): on Windows it is the size in the directory listing,
+		// which NTFS updates late for a file another process holds open, so
+		// a running COPY would show 0 B. Lstat asks the file itself and, like
+		// d.Info(), does not follow symlinks.
+		info, err := os.Lstat(path)
 		if err != nil {
+			// DuckDB renames tmp_ files when a COPY ends, so a file seen by
+			// the walk can be gone by now.
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil
 			}
