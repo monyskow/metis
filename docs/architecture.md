@@ -2059,3 +2059,86 @@ for other reasons.
   the DuckDB types `mssql` returns, which is all the transport sees.
 - `quack_cancel`, reconnects (`quack_enable_reconnects`), and an engine
   restart while a page is attached.
+
+## Spike results (user extension folder)
+
+Checked 2026-12-16 on osx_arm64 (macOS 27.2.1, #100 for #85): the bundled
+CLI v2.0.1 `8d78114e90` from a `scripts/build.sh` folder, with `fts`
+(`623ee80e0b`) and `spatial` (`37bff11aea`) from extensions.duckdb.org and
+the community extension `h3` (v2.0.1), each downloaded by hand and
+unpacked into a second folder in the layout `v2.0.1/osx_arm64/`. Two
+setups, as metis builds them, with the user folder as the second entry:
+`SET extension_directories = ['<tool>/extensions', '<user>']`.
+
+- run: the `metis run` preamble (`engine.Preamble`), no `-unsigned`.
+- serve: `-unsigned`, `engine.Repositories`, the preamble, `LOAD
+  httpserver FROM query_farm`, `allow_extension_repositories =
+  'forbidden'`, as in `server.input`. Read back:
+  `allow_unsigned_extensions = false`.
+
+Each case ran with the network on, and the main ones again under
+`sandbox-exec` with outbound network denied; the results were the same.
+
+**Verdict: yes for core extensions.** A signed core extension copied by
+hand into the second folder loads with a plain `LOAD`, without a `.info`
+file, in both setups, with signature checks on. A community extension
+needs the `.info` file, as for `mssql`.
+
+| Case | run | serve |
+|---|---|---|
+| `fts`, `spatial`, no `.info` | OK | OK |
+| `fts` with the `.info` INSTALL writes | OK | OK |
+| `fts` with one byte changed | refused (A) | refused (A) |
+| `h3`, no `.info` | refused (A) | refused (A) |
+| `h3`, no `.info`, `LOAD h3 FROM community` | refused (B) | refused (B) |
+| `h3` with the `.info` INSTALL writes | OK | OK |
+| `h3` with a `.info` in the `duckdb_write_info` format | OK | OK |
+
+(A) `IO Error: Extension "<user>/v2.0.1/osx_arm64/<name>.duckdb_extension"
+could not be loaded because its signature is either missing or invalid
+and unsigned extensions are disabled by configuration.`
+
+(B) `IO Error: Extension 'h3' was not installed from repository
+'community'`
+
+Other findings:
+
+1. The files downloaded by hand have the same SHA-256 as what `INSTALL
+   fts` and `INSTALL h3 FROM community` fetch on 2.0.1.
+2. Without a `.info`, `duckdb_extensions()` shows the extension with
+   `install_mode` `UNKNOWN` and an empty `installed_from`; with one,
+   `REPOSITORY` and `core` or `community`.
+3. The first `extension_directories` entry wins. With a changed `excel`
+   in the user folder as the second entry, `LOAD excel` loads the shipped
+   one; with the user folder first, it fails with (A). So a user folder
+   second cannot replace a shipped extension. But `install_path` in
+   `duckdb_extensions()` then names the user folder's file, not the one
+   loaded, so `metis doctor` must not rely on it.
+4. `duckdb_write_info` refuses `h3`: it is built for DuckDB's C API
+   (metadata field 3 `C_STRUCT`, not `CPP`). There field 4 is the DuckDB
+   version (`v2.0.1`) and field 5 the lowest C API version (`v1.2.0`),
+   the other way round from `CPP` extensions. A `.info` with the same
+   fields, version 103 from field 4, loads. The Go port for `metis ext
+   add` must handle both kinds.
+5. Autoload works from the second folder: `stem()` loads `fts` without
+   `LOAD`. `spatial` is not autoloaded on 2.0.1 at all, also from a
+   single folder with the `.info` INSTALL writes, so it needs an explicit
+   `LOAD spatial`.
+6. Not caused by a user folder, but found here: with the network on,
+   `INSTALL h3 FROM community` succeeds in the serve setup, after
+   `allow_extension_repositories = 'forbidden'`, and writes `h3` and its
+   `.info` into the first entry, the tool folder. Neither that setting
+   nor `autoinstall_known_extensions = false` stops an explicit `INSTALL`
+   from the built-in repositories. Offline it fails with `Could not
+   establish connection`.
+
+### Could not check
+
+- linux_amd64, linux_arm64 and windows_amd64. Still to check there: the
+  same table; on Windows a user folder path with backslashes, spaces and
+  non-ANSI characters in `extension_directories`, and a folder outside
+  the tool folder (for example under `%APPDATA%`).
+- Other community extensions built for the C++ ABI; only `h3` (C API)
+  was tried.
+- A read-only user folder (only the trust folder was checked read-only,
+  see `TestRealReadOnlyTrustFolder`).
