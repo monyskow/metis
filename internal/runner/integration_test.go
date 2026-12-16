@@ -2,10 +2,13 @@ package runner_test
 
 import (
 	"context"
+	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/runner"
@@ -101,5 +104,85 @@ func TestRealRunWithoutSources(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "data", "raw", "answer.parquet")); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestRealRunWritesParquetMetadata runs the real DuckDB: a script writes
+// Parquet, and parquet_kv_metadata() on the file shows the metis keys, with
+// the sources.sql literal and the secret value hidden. It needs METIS_HOME.
+func TestRealRunWritesParquetMetadata(t *testing.T) {
+	home := os.Getenv(engine.HomeEnv)
+	if home == "" {
+		t.Skipf("%s not set", engine.HomeEnv)
+	}
+	eng, err := engine.New(home)
+	if err != nil {
+		t.Skipf("no usable engine: %v", err)
+	}
+	root := t.TempDir()
+	files := map[string]string{
+		"sources.sql": "SET VARIABLE conn = 'host=db password=PW_real_4242';\n",
+		"scripts/10_a.sql": "-- was 'host=db password=PW_real_4242', token TOKEN_real_4242\n" +
+			"COPY (SELECT range AS id FROM range(1000)) TO 'data/raw/a.parquet' (FORMAT parquet, KV_METADATA {owner: 'team-a'});\n",
+	}
+	for p, b := range files {
+		full := filepath.Join(root, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, err := workspace.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := runner.Run(context.Background(), eng, ws, runner.Options{
+		Hide: []string{"TOKEN_real_4242"}, ToolVersion: "1.2.3", DuckDBVersion: "v2.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Status != runner.StatusOK {
+		log, _ := os.ReadFile(filepath.Join(root, rep.Log))
+		t.Fatalf("status = %s\n%s", rep.Status, log)
+	}
+
+	query := "SELECT (SELECT count(*) FROM 'data/raw/a.parquet') AS n, decode(key) AS k, decode(value) AS v " +
+		"FROM parquet_kv_metadata('data/raw/a.parquet') ORDER BY k;"
+	out, err := eng.Command(context.Background(), root, "-json", "-c", query).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	var rows []struct {
+		N int64  `json:"n"`
+		K string `json:"k"`
+		V string `json:"v"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	got := map[string]string{}
+	for _, r := range rows {
+		if r.N != 1000 {
+			t.Fatalf("%d rows read back, want 1000", r.N)
+		}
+		got[r.K] = r.V
+	}
+	wantQuery := "-- script: scripts/10_a.sql\n-- was '<hidden>', token <hidden>\n" + files["scripts/10_a.sql"][strings.Index(files["scripts/10_a.sql"], "COPY"):]
+	if got[runner.KeyQuery] != wantQuery {
+		t.Errorf("%s = %q, want %q", runner.KeyQuery, got[runner.KeyQuery], wantQuery)
+	}
+	if got["owner"] != "team-a" || got[runner.KeyVersion] != "1.2.3" || got[runner.KeyDuckDBVersion] != "v2.0.1" {
+		t.Errorf("metadata = %v", got)
+	}
+	if _, err := time.Parse(time.RFC3339, got[runner.KeyWrittenAt]); err != nil || !strings.HasSuffix(got[runner.KeyWrittenAt], "Z") {
+		t.Errorf("%s = %q, want UTC RFC 3339", runner.KeyWrittenAt, got[runner.KeyWrittenAt])
+	}
+	for _, secret := range []string{"PW_real_4242", "TOKEN_real_4242"} {
+		if strings.Contains(string(out), secret) {
+			t.Errorf("metadata holds %q", secret)
+		}
 	}
 }

@@ -136,6 +136,38 @@ A metis release that bundles a new DuckDB can change how your scripts
 and database files behave. What to check before and after such an
 upgrade: [docs/upgrading.md](docs/upgrading.md).
 
+### Where a Parquet file came from
+
+After a stage ends `ok`, `metis run` writes key-value metadata into every
+`.parquet` file under `data/` that the stage created or changed. There is
+no flag; it is always on. Keys a script set with `KV_METADATA` stay, and
+the `metis.*` keys of an earlier run are replaced:
+
+| Key | Value |
+|---|---|
+| `metis.query` | The text of every script of the stage, each under a line `-- script: <path>`. String literals of `sources.sql` and the values of [stored secrets](#stored-secrets-metis-secret) show as `<hidden>` |
+| `metis.version` | The metis version |
+| `metis.duckdb_version` | The bundled DuckDB version |
+| `metis.written_at` | When metis wrote the metadata, UTC, RFC 3339 (`2026-12-16T02:30:01Z`) |
+
+`metis.query` lists every script of the stage because metis does not
+parse SQL. Scripts in one stage may run at the same time, so metis cannot
+tell which one wrote the file. Give a script a stage of its own to get its
+text alone.
+
+```sql
+SELECT decode(key) AS key, decode(value) AS value
+FROM parquet_kv_metadata('data/raw/orders.parquet');
+```
+
+metis rewrites only the footer at the end of the file, in place, so this is
+fast even for big files. If metis is killed during that short write, the
+file can be left unreadable; run the stage again. Files outside `data/`,
+files of a failed or cancelled stage and encrypted Parquet files get no
+metadata. A file that cannot get it is named in the log
+(`<path>: Parquet metadata not written: <error>`), and the run still
+succeeds.
+
 ### Credentials
 
 `sources.sql` and `sources.<env>.sql` are git-ignored, so a password can

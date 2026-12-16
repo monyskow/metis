@@ -175,6 +175,25 @@ SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, se
   version, DuckDB version, platform, sources file, and per stage and script:
   status, start, end, exit code, and the data changes. This is the lineage
   record. Its format is in [Stable interface](#stable-interface).
+- Parquet metadata: after a stage ends `ok`, metis writes key-value
+  metadata into each `.parquet` file of the stage's `data/` diff (created
+  or modified): `metis.query`, `metis.version`, `metis.duckdb_version`,
+  `metis.written_at` (UTC, RFC 3339). `metis.query` is the text of every
+  script of the stage, each under `-- script: <path>`, because the diff is
+  per stage and metis does not parse SQL. The text goes through
+  `redact.Hider.Text`: the string literals of the sources file and the
+  secret values become `<hidden>` anywhere in it, stricter than the log,
+  which hides literals only between the markers. Package
+  `internal/parquetkv` rewrites only the footer (Thrift compact
+  `FileMetaData`) in place: every field but `key_value_metadata` (5) is
+  copied byte for byte, existing keys stay, `metis.*` keys are replaced.
+  Data pages are not read, so the cost does not depend on the file size.
+  A crash during the write can leave the file without a valid footer;
+  writing a copy and renaming it would read and write the whole file.
+  Encrypted footers (`PARE`) are left alone. The tagged files' size, mtime
+  and racy hash are updated in the stage's snapshot and its
+  `data_changes`, so the next stage does not report the rewrite. A file
+  that cannot be tagged is logged; the stage stays `ok`.
 - Ordering: scripts are grouped by numeric prefix. Stages run in order.
   Scripts inside a stage run concurrently, up to `--parallel` (default:
   number of CPUs, capped at 4). After a failure no new script starts;
@@ -262,6 +281,9 @@ start <script>
 <script>: <error>                                  DuckDB could not be started
 <status> <script> (exit <code>) in <duration>
 stage <n>: snapshot of data/ failed: <error>
+<path>: Parquet metadata not written: <error>     <path> relative to the workspace
+stage <n>: Parquet metadata not written: <error>  a script of the stage could not be read
+<path>: stat after writing Parquet metadata: <error>
 stage <n> <status> in <duration>, <n> data file(s) changed
 stage <n> <status> in <duration>, data changes not measured     a snapshot failed
 run <run id> <status> in <duration>, report logs/<run id>.json

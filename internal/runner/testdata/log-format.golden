@@ -33,3 +33,12 @@
 <hh:mm:ss> metis: ok scripts/10_a.sql (exit 0) in <dur>
 <hh:mm:ss> metis: stage 10 ok in <dur>, 0 data file(s) changed
 <hh:mm:ss> metis: run run-<ts> ok in <dur>, report logs/run-<ts>.json
+# Parquet metadata not written
+<hh:mm:ss> metis: run run-<ts> in <ws>, sources sources.sql, 1 stage(s), parallel 1
+<hh:mm:ss> metis: stage 10: 1 script(s)
+<hh:mm:ss> metis: start scripts/10_a.sql
+[10_a] -- fake: writetext data/raw/x.parquet
+<hh:mm:ss> metis: ok scripts/10_a.sql (exit 0) in <dur>
+<hh:mm:ss> metis: data/raw/x.parquet: Parquet metadata not written: not a Parquet file (no PAR1 at the end)
+<hh:mm:ss> metis: stage 10 ok in <dur>, 1 data file(s) changed
+<hh:mm:ss> metis: run run-<ts> ok in <dur>, report logs/run-<ts>.json

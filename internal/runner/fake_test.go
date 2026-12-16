@@ -3,6 +3,7 @@ package runner
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -27,7 +28,8 @@ import (
 //	-- fake: stderr oops             (stderr line)
 //	-- fake: partial no newline      (stdout without trailing newline)
 //	-- fake: spam 100 tag            (100 lines, each written in two writes)
-//	-- fake: write data/raw/x.parquet
+//	-- fake: write data/raw/x.parquet       (a file with a Parquet footer)
+//	-- fake: writetext data/raw/x.parquet   (a file without one)
 //	-- fake: remove data/raw/x.parquet
 //	-- fake: copy <src> <dst>        (copy a file, e.g. over sources.sql)
 //	-- fake: samesize data/raw/x.parquet (rewrite, same size and mtime)
@@ -183,6 +185,9 @@ func runFake() int {
 			}
 		case "write":
 			_ = os.MkdirAll(filepath.Dir(arg), 0o755)
+			_ = os.WriteFile(arg, fakeParquet("data:"+script), 0o644)
+		case "writetext":
+			_ = os.MkdirAll(filepath.Dir(arg), 0o755)
 			_ = os.WriteFile(arg, []byte("data:"+script), 0o644)
 		case "samesize":
 			st, err := os.Stat(arg)
@@ -228,4 +233,20 @@ func runFake() int {
 		}
 	}
 	return finish()
+}
+
+// fakeParquet returns body framed as a Parquet file: magic, body, a footer
+// with version 1, no schema, no rows and no row groups, its length and the
+// magic again. It is enough for metis to add key-value metadata.
+func fakeParquet(body string) []byte {
+	footer := []byte{
+		0x15, 0x02, // field 1, i32: version 1
+		0x19, 0x0c, // field 2, list: schema, empty
+		0x16, 0x00, // field 3, i64: num_rows 0
+		0x19, 0x0c, // field 4, list: row_groups, empty
+		0x00, // stop
+	}
+	out := append([]byte("PAR1"+body), footer...)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(footer)))
+	return append(out, "PAR1"...)
 }

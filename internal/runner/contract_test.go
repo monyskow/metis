@@ -106,6 +106,21 @@ func noSourcesRun(t *testing.T) (*Report, string) {
 	return rep, ws.Root
 }
 
+// noFooterRun runs a script that writes a .parquet file without a Parquet
+// footer: metis cannot add its metadata, logs it, and the run stays ok.
+func noFooterRun(t *testing.T) (*Report, string) {
+	t.Helper()
+	ws := testWS(t, map[string]string{"scripts/10_a.sql": "-- fake: writetext data/raw/x.parquet\n"})
+	rep, err := Run(t.Context(), fakeEngine{}, ws, contractOpts)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.Status != StatusOK {
+		t.Fatalf("status = %s, want ok", rep.Status)
+	}
+	return rep, ws.Root
+}
+
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	path := filepath.Join("testdata", name)
@@ -164,6 +179,7 @@ func TestLogFormatContract(t *testing.T) {
 		{"failed run", contractRun},
 		{"snapshot of data/ fails", noSnapshotRun},
 		{"no sources file", noSourcesRun},
+		{"Parquet metadata not written", noFooterRun},
 	} {
 		rep, root := c.run(t)
 		b.WriteString("# " + c.name + "\n" + normalizedLog(t, rep, root))
