@@ -18,7 +18,12 @@ import (
 // or it is killed.
 const holdTempEnv = "METIS_HOLD_TEMPDIR"
 
+// holdRootEnv is the temp root the stand-in uses, as the test sets it.
+const holdRootEnv = "METIS_HOLD_TEMPROOT"
+
 func holdTempDir() int {
+	root := os.Getenv(holdRootEnv)
+	tempRoot = func() string { return root }
 	t, err := newTempDir()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -68,7 +73,7 @@ func exists(path string) bool {
 // and not other names.
 func TestSweepTempDirs(t *testing.T) {
 	withTempDir(t)
-	root := os.TempDir()
+	root := tempRoot()
 	live, err := newTempDir()
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +124,7 @@ func TestSweepTempDirs(t *testing.T) {
 func TestSweepAfterKill(t *testing.T) {
 	withTempDir(t)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
-	cmd.Env = append(os.Environ(), holdTempEnv+"=1")
+	cmd.Env = append(os.Environ(), holdTempEnv+"=1", holdRootEnv+"="+tempRoot())
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
