@@ -678,7 +678,7 @@ func TestExitRightAfterReady(t *testing.T) {
 			continue
 		}
 		select {
-		case <-exited:
+		case <-exited: //nolint:errcheck // only the call matters, not the exit error
 		case <-time.After(5 * time.Second):
 			t.Fatal("engine died after Start succeeded, OnExit not called")
 		}
