@@ -11,9 +11,9 @@
 #     CHECK_MERGE=1 or --full, because there is one VM and several branches in progress.
 #     Without either, the rest runs and the script exits 3 when it all passed.
 # go.mod and go.sum count as both. Embedded files and testdata do not count (only .go files do).
-# Windows code is a *_windows.go or *_windows_test.go file (also with a _<goarch> part), or a file whose //go:build line
-# names windows. Linux or Unix code is a *_linux or *_unix file, or a file whose //go:build
-# line names linux or unix or excludes windows.
+# A .go file counts for a system when it has a system or architecture suffix or a //go:build line
+# and `go list` shows it in that system's build, so !linux counts as Windows code; a deleted file
+# with such a mark counts for both.
 # Environment: METIS_HOME (real-engine tests; the dev build of the main worktree is used when it
 # is unset), METIS_HOME_WINDOWS (see test-windows.sh), CHECK_MERGE=1.
 # Exit codes: 0 all passed, 1 a part failed, 2 bad usage, 3 all passed but the VM tests were
@@ -26,7 +26,7 @@ readonly linux_image="golang:1.25-bookworm"
 readonly go_module_cache_volume="metis-check-gomod"
 
 usage() {
-	sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,/^$/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
 }
 
 full=false
@@ -66,34 +66,38 @@ done
 # changed_files lists the files that differ from the merge base, deleted ones included.
 changed_files() {
 	{
-		git diff --name-only "$merge_base" --
+		git diff --no-renames --name-only "$merge_base" --
 		git ls-files --others --exclude-standard
 	} | sort -u
 }
 
-# build_constraint prints the //go:build expression of a file, as it is now or, for a deleted
-# file, as it was at the merge base.
-build_constraint() {
+# has_platform_marker succeeds for a file with a system or architecture suffix in its name
+# (x_windows.go, x_linux_amd64_test.go) or with a //go:build line. Such a file can differ per system.
+# A deleted file is read from the merge base.
+has_platform_marker() {
 	local file=$1
+	[[ $file =~ _(aix|android|darwin|dragonfly|freebsd|illumos|ios|js|linux|netbsd|openbsd|plan9|solaris|wasip1|windows|386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm)(_test)?\.go$ ]] && return 0
 	if [ -e "$file" ]; then
-		grep -m1 '^//go:build ' "$file" || true
+		grep -q '^//go:build ' "$file"
 	else
-		git show "$merge_base:$file" 2>/dev/null | grep -m1 '^//go:build ' || true
+		git show "$merge_base:$file" 2>/dev/null | grep -q '^//go:build '
 	fi
 }
 
-# is_windows_code succeeds for a Go file that is built only for, or also for, Windows by name or constraint.
-is_windows_code() {
-	local file=$1
-	[[ $file =~ _windows(_(386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm))?(_test)?\.go$ ]] && return 0
-	build_constraint "$file" | grep -Eq '(^|[^![:alnum:]_])windows([^[:alnum:]_]|$)'
+# files_built_for_os prints the absolute paths of the Go files (tests included) that the Go
+# tool builds for the given GOOS, so negated constraints such as !linux are handled too.
+files_built_for_os() {
+	GOOS=$1 go list -e -f '{{range .GoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .TestGoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}' ./...
 }
 
-# is_unix_code succeeds for a Go file that is built for Linux or Unix by name or constraint.
-is_unix_code() {
-	local file=$1
-	[[ $file =~ _(linux|unix)(_(386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm))?(_test)?\.go$ ]] && return 0
-	build_constraint "$file" | grep -Eq '(^|[^![:alnum:]_])(linux|unix)([^[:alnum:]_]|$)|!windows'
+# is_built_for_os <file> <list from files_built_for_os> succeeds for a changed file that has a
+# platform marker and is part of that system's build. A file that no longer exists cannot be
+# looked up, so a deleted or renamed-away file with a marker counts for every system.
+is_built_for_os() {
+	local file=$1 built_files=$2
+	has_platform_marker "$file" || return 1
+	[ -e "$file" ] || return 0
+	grep -qxF "$repo_root/$file" <<<"$built_files"
 }
 
 # resolve_metis_home sets METIS_HOME from the main worktree's dev build when it is unset, and
@@ -164,8 +168,12 @@ while IFS= read -r file; do
 		continue
 	fi
 	[[ $file == *.go ]] || continue
-	if is_windows_code "$file"; then windows_changed=true; fi
-	if is_unix_code "$file"; then unix_changed=true; fi
+	if [ -z "${windows_files+x}" ]; then
+		windows_files=$(files_built_for_os windows)
+		linux_files=$(files_built_for_os linux)
+	fi
+	if is_built_for_os "$file" "$windows_files"; then windows_changed=true; fi
+	if is_built_for_os "$file" "$linux_files"; then unix_changed=true; fi
 done <<<"$changed_file_list"
 
 resolve_metis_home

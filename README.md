@@ -722,17 +722,18 @@ it with `CHECK_MERGE=1`). It always runs `go test ./...`, golangci-lint and
 the branch changed since the merge base with `origin/main` (uncommitted and
 untracked files included):
 
-- A Linux or Unix file (`*_linux.go`, `*_unix.go`, or a `//go:build` line that
-  names linux or unix or excludes windows) adds `go test ./...` in a Linux
+- A Go file with a system suffix (`*_linux.go`, `*_windows_amd64.go`) or a
+  `//go:build` line that `go list` shows in the Linux build adds `go test ./...` in a Linux
   container. It uses the native `golang:1.25-bookworm` image, not
   `--platform linux/amd64`: under Rosetta 6 `internal/server` tests fail
   only because Rosetta creates `~/.cache/rosetta`. The real-engine tests
   skip in the container.
-- A Windows file (`*_windows.go`, `*_windows_test.go`, or a `//go:build` line
-  that names windows) adds the tests in the Parallels VM
+- Such a file that is in the Windows build (so `!linux` counts too) adds the tests in the Parallels VM
   (`scripts/test-windows.sh`), but only with `CHECK_MERGE=1` or `--full`,
   because there is one VM and several branches in progress. Without them the
   rest runs and the script exits with code 3 when it all passed.
+- `go.mod` and `go.sum` count as both. Embedded files and testdata do not
+  count. A deleted or renamed file with such a mark counts as both.
 - `--full` runs everything on all three systems. Use it before a release.
 
 Every part runs even when an earlier one fails, and any failure makes the
@@ -745,7 +746,10 @@ that the real-engine tests are skipped.
 amd64 under emulation), copies the sources to a temporary folder in the VM
 (Windows cannot use the shared `\\Mac\Home` path as the working
 directory) and runs the binaries there. Set `METIS_HOME_WINDOWS` to a
-Windows build folder under `$HOME` to run the real-engine tests too. Test x64
+Windows build folder under `$HOME` to run the real-engine tests too (the folder is copied into the VM as well). They run
+`go build` in the VM, so Go must be installed there and on its PATH (or set
+`WINDOWS_GO_BIN` to the folder of `go.exe`); the script fails early
+otherwise. Test x64
 once on a real machine before a release.
 
 ### Lint

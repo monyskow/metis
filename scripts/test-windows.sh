@@ -11,7 +11,8 @@
 #   METIS_HOME_WINDOWS    folder of a Windows metis build (its bin\duckdb.exe) for the
 #                         real-engine tests, as a path under $HOME; without it they skip.
 #                         Those tests run `go build` in the VM, so Go must be installed there
-#   WINDOWS_GO_BIN        folder of go.exe in the VM, added to PATH (default C:\tools\go\bin)
+#   WINDOWS_GO_BIN        folder of go.exe in the VM, added to PATH when set; otherwise the VM's
+#                         own PATH is used
 # Exit codes: 0 all tests passed, 1 a test or a setup step failed.
 # Every run uses its own folder under dist/, so it never touches files of other runs.
 
@@ -71,11 +72,16 @@ out_in_home="$repo_in_home/dist/$(basename "$out_dir")"
 
 # 'Stop' is for the setup only. A test binary that writes to stderr must not abort the run, so
 # it is switched to 'Continue' around the binaries and pass or fail is decided by the exit code.
-script="\$ErrorActionPreference='Stop'; \$failed=0; \$env:Path=\"${WINDOWS_GO_BIN:-C:\\tools\\go\\bin};\$env:Path\""
+script="\$ErrorActionPreference='Stop'; \$failed=0"
+if [ -n "${WINDOWS_GO_BIN:-}" ]; then
+	script="$script; \$env:Path=\"$WINDOWS_GO_BIN;\$env:Path\""
+fi
 if [ -n "${METIS_HOME_WINDOWS:-}" ]; then
 	home_in_home=${METIS_HOME_WINDOWS#"$HOME"/}
 	[ "$home_in_home" != "$METIS_HOME_WINDOWS" ] || die "METIS_HOME_WINDOWS must be under \$HOME"
-	script="$script; \$env:METIS_HOME='$(to_windows_path "$home_in_home")'"
+	metis_home_on_share=$(to_windows_path "$home_in_home")
+	# The real-engine tests run `go build` in the VM, so fail early when it has no Go.
+	script="$script; if (-not (Get-Command go -ErrorAction SilentlyContinue)) { Write-Error 'METIS_HOME_WINDOWS is set, but go is not on the PATH in the VM (set WINDOWS_GO_BIN or install Go there)'; exit 1 }"
 fi
 
 # Windows cannot use a \\server path as the working directory, and tests that change directory
@@ -87,7 +93,11 @@ work_dir="\$env:TEMP\\metis-check-$(basename "$out_dir")"
 script="$script; \$work=\"$work_dir\""
 script="$script; try { robocopy '$source_on_share' \$work /E /XD '$source_on_share\\dist' '$source_on_share\\.git' '$source_on_share\\.claude' /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$LASTEXITCODE -ge 8) { throw 'copying the sources failed' }"
 
-packages=$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}|{{.ImportPath}}{{end}}' ./...)
+# The engine folder is copied too: DuckDB cannot list directories on the share.
+if [ -n "${metis_home_on_share:-}" ]; then
+	script="$script; robocopy '$metis_home_on_share' \"\$work.home\" /E /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$LASTEXITCODE -ge 8) { throw 'copying METIS_HOME_WINDOWS failed' }; \$env:METIS_HOME=\"\$work.home\""
+fi
+packages=$(GOOS=windows GOARCH="$goarch" go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}|{{.ImportPath}}{{end}}' ./...)
 while IFS= read -r line; do
 	[ -n "$line" ] || continue
 	package_dir=${line%%|*}
@@ -97,9 +107,9 @@ while IFS= read -r line; do
 	exe_in_home="$out_in_home/$(basename "$test_exe")"
 	package_in_work=${package_dir#"$repo_root"}
 	# Each binary runs from its package folder in the copy, like `go test` does.
-	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; \$ErrorActionPreference='Continue'; & '$(to_windows_path "$exe_in_home")'; \$ErrorActionPreference='Stop'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
+	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; \$ErrorActionPreference='Continue'; \$LASTEXITCODE=\$null; if (Test-Path '$(to_windows_path "$exe_in_home")') { & '$(to_windows_path "$exe_in_home")' } else { Write-Host 'test binary missing'; \$LASTEXITCODE=1 }; \$ErrorActionPreference='Stop'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
 done <<<"$packages"
-script="$script } finally { Set-Location \$env:TEMP; Remove-Item -Recurse -Force \$work -ErrorAction SilentlyContinue }; exit \$failed"
+script="$script } finally { Set-Location \$env:TEMP; Remove-Item -Recurse -Force \$work, \"\$work.home\" -ErrorAction SilentlyContinue }; exit \$failed"
 
 # prlctl exec refuses a long command line with a misleading "Unable to open new session",
 # so the commands go into a script file that the VM reads from the share.
