@@ -82,3 +82,25 @@ func TestAddLoadedOldCopyOnWindows(t *testing.T) {
 		t.Errorf("folder holds %v", names)
 	}
 }
+
+// An old extension with the read-only attribute is not loaded, only not
+// writable: Add still replaces it and leaves no .old file.
+func TestAddReplacesReadOnlyOldCopyOnWindows(t *testing.T) {
+	fts := fakeExtension("CPP", "623ee80e0b", "v2.0.1", "osx_arm64")
+	client := fakeRepos(t, map[string][]byte{"extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz": fts})
+	req := request(t, client, "fts")
+	folder := writeOld(t, req)
+	path := filepath.Join(folder, "fts.duckdb_extension")
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Add(context.Background(), req); err != nil {
+		t.Fatalf("Add over a read-only old copy: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, fts) {
+		t.Errorf("extension not replaced: %d bytes, %v", len(got), err)
+	}
+	if names := folderNames(t, req); len(names) != 2 {
+		t.Errorf("folder holds %v, want the extension and its .info", names)
+	}
+}
