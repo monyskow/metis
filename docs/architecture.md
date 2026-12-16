@@ -1495,8 +1495,9 @@ httpserver `ff40b66`, Duck-UI v2.4.0 (release tarball), SQL Server 2022 in
 Docker. On linux_amd64, linux_arm64 and windows_amd64 the release
 workflow checks offline `LOAD` of all six extensions (linux with no
 network at all), `-init NUL` on Windows, `metis run` and the Duck-UI flow
-through `/api/`; SQL Server, the type list and the 10M-row numbers are not
-repeated there yet (#2).
+through `/api/`. The full checklist on linux_amd64 and windows_amd64,
+with DuckDB v2.0.1, is in [Spike results (linux_amd64 and
+windows_amd64)](#spike-results-linux_amd64-and-windows_amd64).
 
 **Verdict: go** for Duck-UI + httpserver, with the `/api/` proxy, the
 strict CSP and the response cap described under `metis serve`.
@@ -1548,7 +1549,8 @@ strict CSP and the response cap described under `metis serve`.
    | `bit` | `BOOLEAN` | |
    | `xml` | `VARCHAR` | |
 
-   Windows authentication: **not tested** (no domain here). Still open.
+   Windows authentication: **not tested** (no domain here). Still open
+   (#3).
 
 Measured on the same machine (SQL Server under x86 emulation):
 
@@ -1558,8 +1560,187 @@ Measured on the same machine (SQL Server under x86 emulation):
 | Join mssql (1M rows after pushdown) with local Parquet | 0.23 s |
 | Offline `LOAD` of all six extensions from `extension_directory` | OK, signature check on |
 
-Still to do for M0: repeat on linux_amd64 and windows_amd64; Windows
-authentication against a domain SQL Server.
+Still to do for M0: Windows authentication against a domain SQL Server
+(#3). The linux_amd64 and windows_amd64 runs are in the next section.
+
+## Spike results (linux_amd64 and windows_amd64)
+
+Checked 2026-12-16 (#114 and #115, for #2) with the bundles built from
+`main` at `ab45bec`: DuckDB v2.0.1, mssql v0.3.0, Duck-UI v2.4.0. The M0
+checklist, plus what #2 gained since: the user extension folder, the
+`INSTALL` block, `ext add`, `-sql-after` and the memory watchdog. The
+full tables and commands are in the result comments of #114 and #115;
+this section is the summary.
+
+Where it ran:
+
+| | linux_amd64 | windows_amd64 |
+|---|---|---|
+| Host | Apple M5 Pro, 18 cores, 48 GB, macOS | the same Mac |
+| Runs in | Docker Desktop 29.10.1: VM with 18 CPUs, 8.1 GB RAM, 1 GB swap, cgroup v2. amd64 containers (`--platform linux/amd64`) run through Rosetta; the linux_arm64 rows ran native | Parallels VM: Windows 11 ARM64 build 26300, 4 vCPUs, 12 GB RAM. The amd64 binaries run under Windows x64 emulation |
+| Offline means | `--network none` | the VM's network adapter disconnected (`prlctl set --device-set net0 --disconnect`); no firewall rules |
+| SQL Server | `cmf-test-db`: SQL Server 2025 RTM-CU8 Developer on Linux, in Docker on the same Mac. SQL login, read only | the same server, reached from the VM |
+
+**All performance numbers below are emulated**, on both platforms, and
+some were taken while the other platform's run went on on the same Mac
+(marked "shared load"). They show that the paths work and how they
+scale, not what native amd64 hardware does. Native numbers are left to
+the release checklist.
+
+**Verdict: no blocker on either platform.** Every checklist item works.
+The run found four bugs, all on Windows and none in the data path: #117,
+#118, #119, #120. #117 is fixed by #122 and #119 by #123.
+
+### Checklist
+
+| Item | linux_amd64 | windows_amd64 | Notes |
+|---|---|---|---|
+| Offline `LOAD` of the six shipped extensions | OK | OK | Linux: `scripts/smoke.sh` passes as a non-root user (doctor, run, serve in memory and with `-db`, lockdown refusals, tool folder and HOME unchanged). Windows: also from a tool folder at `C:\metis-spike\Zażółć gęślą\metis tool`. `LOAD httpserver FROM query_farm` fails in `metis run` with `'query_farm' is not a known repository name`, as expected: only serve and doctor register that repository |
+| `ATTACH` SQL Server, join with local Parquet | OK | OK | `CREATE SECRET` with `PASSWORD getenv('ERP_PASS')`, `TRUST_SERVER_CERTIFICATE true`, `READ_ONLY`. On Windows the value came from `metis secret set` (DPAPI), piped in on stdin. The password is not in the run log (checked on Linux). Numbers below |
+| `COPY` 10M rows to Parquet zstd | OK | OK | Numbers below |
+| mssql type list (M0 table) | OK, 2 differences | OK, 1 difference | See [Type list](#type-list) |
+| Duck-UI through `/api/`, offline (`check-offline-ui.mjs`) | OK | OK, but the script says FAIL | Linux: Debian Chromium headless. Windows: Edge. No page or worker request left 127.0.0.1 on either; the expected `excel`/`ducklake` fetches and the zod CSP report only. The Windows FAIL comes from Edge's own background traffic to `edge.microsoft.com` and `www.bing.com`, which reached the script's deny-all proxy: its list of known browser hosts has only Google hosts |
+| `metis serve` stops on CTRL+C (#37) | | OK | A real `CTRL_C_EVENT` sent to serve's console: `metis: stopping`, exit 0 in 0.72 to 0.87 s (4 runs), no `duckdb.exe` left. `TestWindowsShutdown` passes |
+| `-init NUL` | | OK | With a `.duckdbrc` that prints a marker: plain `duckdb.exe` prints it, `-init NUL` and `metis run` do not |
+| User extension folder (#100) | OK, also linux_arm64 | OK | Same as the osx_arm64 table in [Spike results (user extension folder)](#spike-results-user-extension-folder): `fts` without `.info` loads, a changed `fts` and `h3` without `.info` are refused, `h3` with the `.info` from `ext add` loads. Windows: also from a folder under `%APPDATA%` |
+| Paths with spaces and non-ANSI characters | | OK | Workspaces `C:\metis-spike\Zażółć gęślą\ws` and `%APPDATA%\metis-spike ws`, the tool folder above: `ext add`, run, serve, doctor and `LOAD` from both `extension_directories` entries; paths print correctly |
+| `INSTALL` blocked by `http_proxy` (#103) | OK, also linux_arm64 | OK | Every `INSTALL` form fails with `Could not establish connection`: run exits 1, `/api/` answers 500. Tool folder unchanged, no `~/.duckdb`, shipped extensions still `LOAD`. Takes 1 to 3.5 s, see [Findings](#findings) |
+| Workspace `extensions/` (#109) | OK, also linux_arm64 | OK | A copied `fts` loads in run and serve under the lockdown; a copied `h3` without `.info` is refused and doctor reports `LOAD FAILED` |
+| `metis ext add fts`, `h3` (#110) | OK, also linux_arm64 | OK, one bug | Linux: all four files mode 644 under `umask 077`. Both: a shipped or unknown name exits 2; both extensions load offline in run and serve, doctor lists them `ok`. Re-running `ext add` while serve has the file loaded: #119 |
+| Progress line (#24) | | redraw OK, size wrong | Redraws in place and is wiped cleanly in conhost and Windows Terminal (screenshots). Shows `0 B written` while a `COPY` runs: #120 |
+| `-sql-after` tests (#91, #97) | pass | pass | `TestRealSQLAfterLocksFileAccess`, `TestRealRowLimitLocked`, `internal/uiserver` |
+| Memory watchdog, `-max-memory 2GB` (#83, #99) | OK | OK | See [Findings](#findings) |
+| Out of memory with `-max-memory 0` | as documented | partly checked | See [Findings](#findings) |
+| Container memory limit in the banner | OK, cgroup v2 | | `--memory 512m`: `restart above 429 MB, DuckDB memory_limit 322 MB`; `1g`: 858/644 MB; `4g`: 3.4/2.6 GB; `16g` (above the VM) and no limit: 6.7/5.0 GB from the VM's RAM |
+| `go test ./internal/server/ ./internal/uiserver/ ./cmd/metis/` | 6 fail, only under Rosetta | fail: #117, #118 | See [Findings](#findings) |
+| Windows authentication | | not checked | #3, no domain |
+
+### Numbers
+
+All emulated. `COPY` of generated rows, 5 columns (`BIGINT`, `INTEGER`,
+`DECIMAL(18,2)`, `TIMESTAMP`, `VARCHAR`), zstd, the bundled CLI with the
+metis preamble. Linux: `/usr/bin/time`, 3 runs per size (100M once),
+shared load. Windows: the peak working set of `duckdb.exe` sampled every
+100 ms, 6 runs on an idle host.
+
+| Rows | linux_amd64 | windows_amd64 |
+|---|---|---|
+| 10k | 0.31 s, peak RSS 119 to 122 MB, 0.09 MB file | |
+| 100k | 0.34 s, 131 to 133 MB, 0.7 MB | |
+| 1M | 0.50 to 0.55 s, ~2M rows/s, 133 to 136 MB, 6.3 MB | |
+| 10M | 2.01 to 2.18 s, **~4.8M rows/s**, 135 to 140 MB, 62.7 MB | 2.61 to 2.98 s, **~3.6M rows/s**, working set 65 to 66 MB (private bytes 50 to 51 MB), 52.5 MB |
+| 100M | 21.9 s, ~4.6M rows/s, 145 MB, 626 MB | |
+
+`range()` is a single-threaded source, so these measure one emulated
+core, not DuckDB's parallel writer. Under shared load the Windows 10M
+`COPY` took 4.7 to 27.4 s. The file sizes differ between the platforms;
+why was not checked.
+
+From SQL Server, both client and server emulated:
+
+| Test | linux_amd64 | windows_amd64 (shared load) |
+|---|---|---|
+| `COPY (FROM erp.dbo.<table> LIMIT n)`, 11 columns | 10k: 0.57 s; 1M: 1.25 s, ~0.8M rows/s; 10M: 7.73 s, ~1.3M rows/s, peak RSS 183 MB, 46.9 MB file (10.5 s inside `metis run`) | |
+| Join with local Parquet | 1.1M rows (3 columns pushed down) with a 10M-row Parquet file, 23,905 rows out: 0.70 s cold, 0.28 s warm. As a `metis run` workspace (`sources.sql` and two stages): 15.0 s, peak RSS 361 MB | 11.3M rows (filter pushed down) with a 91k-row Parquet file, 1.88M rows out: 3.77 s |
+
+### Type list
+
+Read with `mssql_scan('SELECT CAST(... AS <type>)')` (a row of maximum
+values, of minimum values, of NULLs, and an ordinary one), and through
+`ATTACH` from columns of existing tables. No test tables were created:
+the database was read only. Everything matches the [M0
+table](#spike-results-m0), values exact and NULLs NULL, with two
+differences that are mssql behaviour, not metis bugs:
+
+1. `datetime2(7)` comes back as `TIMESTAMP` (microseconds) through
+   `mssql_scan` and as `TIMESTAMP_NS` through `ATTACH`. So through
+   `mssql_scan`, `0001-01-01` comes back as `0001-01-01 00:00:00`, not
+   NULL. Seen on both platforms.
+2. mssql v0.3.0 reports sized text columns as the alias types
+   `mssql_nvarchar(n)` and `mssql_varchar(n)` (`DESCRIBE`, `typeof()` =
+   `MSSQL_NVARCHAR(300)`); `nvarchar(max)` stays `VARCHAR`. `CREATE TABLE
+   AS` and Parquet store them as plain `VARCHAR`. Seen on Linux. What
+   `/api/` returns as their column type was not checked.
+
+Also seen: `datetime` `.997` becomes `.996666` (SQL Server's 1/300 s
+tick, cut to microseconds), and `datetime2(0)` attaches as
+`TIMESTAMP_S`. The test database has no `money` or `datetimeoffset`
+columns, so those two were read through `mssql_scan` only.
+
+### Findings
+
+1. **`INSTALL` fails in 1 to 3.5 s, not at once.** The `http_proxy`
+   block refuses every download, but DuckDB retries the request: 1.5 to
+   3.5 s on Linux, 1 to 2 s in run and 1.8 to 2.6 s through `/api/` on
+   Windows, 3.1 s on Windows offline. With `SET http_retries = 0` it is
+   0.38 s on linux_amd64 and 0.02 s on linux_arm64. It is the retry
+   count, not a timeout, so it stays.
+2. **The watchdog reads the right number on both systems.** Serve with
+   `-max-memory 2GB -max-rows 0` and a wide `SELECT` through `/api/`:
+   banner `restart above 2.0 GB, DuckDB memory_limit 1.5 GB`, the 60%
+   warning, the restart with the running query printed, 502 in the UI,
+   and the fourth time within 2 minutes the stop with exit 1 (no
+   terminal). A separate sampler agreed with metis's reading: Linux
+   `VmRSS`+`VmSwap` every 100 ms peaked at 2.1 to 2.4 GB; Windows
+   `PagefileUsage` read 2091 MiB where metis printed 2.2 GB. The engine
+   reaches 2.1 GB in about 1 s, and on Windows answers again 0.3 to
+   0.9 s after a restart.
+3. **Out of memory without the watchdog** (`-max-memory 0`):
+   - Linux, container with `--memory 3g`: DuckDB grows to about 2.6 GB,
+     the kernel kills it, and metis prints only `metis: engine exited
+     (signal: killed)`. Nothing says it was memory. The UI gets 502;
+     without a terminal serve exits 1, as documented in step 7. The
+     container limit did not protect the rest of the Docker VM (8.1 GB):
+     the VM's own OOM killer also stopped the SQL Server container.
+   - Windows, `duckdb.exe` capped at 3 GB of commit with a job object
+     (so the VM itself was not filled): a 2M-row wide query gets HTTP
+     500 with `Serialization Error: Could not serialize value of type
+     VARCHAR` after 3.4 s, the engine survives and answers the next
+     query, and metis prints nothing. A real system-wide out of memory
+     on Windows was not run.
+4. **6 server tests fail under Rosetta only.** On linux_amd64
+   `TestRealDatabaseIsDefault`, `TestRealDatabaseFile`,
+   `TestRealSQLiteDatabase`, `TestRealDatabaseCannotOpen`,
+   `TestRealLockedDown` and `TestRealReadOnlyTrustFolder` fail with
+   `<tmp>/001 holds [.cache], want []`. Rosetta creates
+   `~/.cache/rosetta` for every amd64 process, also for a plain `duckdb
+   -c "SELECT 1"`. The same tests pass native on linux_arm64, so this is
+   not a metis bug and has no issue. Everything else passes, also the
+   tests that skip as root, run as uid 1000.
+5. **Windows test failures.** `TestServeArgs/workspace_is_a_file` (a
+   file as `-w` is reported as missing, #117, also seen with the real
+   binary; fixed by #122) and `TestStartErrors/database`, `/use`, `/detach` (the test
+   expects forward slashes, #118, test only). `TestRealExtAdd` failed
+   once on cleanup with access denied on `fts.duckdb_extension` and
+   passed 4 times after; probably a short-lived handle (Defender or an
+   engine still exiting), a guess, not filed. Skipped on Windows: the
+   Unix permission tests, `TestRealMissingHTTPServer` (needs the symlink
+   privilege), `TestRealReadOnlyTrustFolder` and `serve_e2e_test.go`
+   (`//go:build unix`).
+6. **`ext add` over a loaded extension on Windows** (#119): Windows
+   lets the loaded file be renamed, so the new file is installed, the
+   loaded one stays as `<name>.duckdb_extension.old`, and `ext add`
+   exits 1. Serve keeps working; the next `ext add` after serve stops
+   removes the `.old` file. Fixed by #123: `ext add` now leaves the
+   loaded file in place and asks to stop serve first.
+7. **Progress size on Windows** (#120): the directory listing on NTFS
+   shows a stale size for a file another process holds open, so the
+   line says `0 B written` until the `COPY` ends. Also seen: for a
+   2.2 GB Parquet file, 9 s passed between `ok scripts/10_slow.sql` and
+   `stage 10 ok`, which is the Parquet metadata write. The cause is a
+   guess (flushing the freshly written file), not measured.
+
+### Open
+
+| Item | Tracked in |
+|---|---|
+| Windows authentication against a domain SQL Server | #3 |
+| Performance on native amd64 hardware | release checklist |
+| A real system-wide out of memory on Windows with `-max-memory 0` | no issue |
+| cgroup v1 memory limits (Docker Desktop runs v2 only) | no issue |
+| The `/api/` column type of `mssql_nvarchar(n)` columns | no issue |
+| `check-offline-ui.mjs` with Edge: Edge's background hosts are not in its known list, so it reports FAIL | no issue |
+| linux_arm64 for the items that did not ask for it (the release workflow covers offline `LOAD` and the UI flow there) | no issue |
 
 ## Spike results (DuckDB 2.0.1)
 
@@ -2307,10 +2488,10 @@ Other findings:
 
 ### Could not check
 
-- linux_amd64, linux_arm64 and windows_amd64. Still to check there: the
-  same table; on Windows a user folder path with backslashes, spaces and
-  non-ANSI characters in `extension_directories`, and a folder outside
-  the tool folder (for example under `%APPDATA%`).
+- linux_amd64, linux_arm64 and windows_amd64 were checked later, with
+  the same results, also for Windows paths with spaces and non-ANSI
+  characters and a folder under `%APPDATA%`: see [Spike results
+  (linux_amd64 and windows_amd64)](#spike-results-linux_amd64-and-windows_amd64).
 - Other community extensions built for the C++ ABI; only `h3` (C API)
   was tried.
 - A read-only user folder (only the trust folder was checked read-only,

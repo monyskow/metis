@@ -27,8 +27,10 @@ Done when: a written go/no-go for Duck-UI + httpserver, and measured
 numbers for the mssql dump.
 
 Status 2026-10-16: done on osx_arm64, verdict go. Results in
-architecture.md, "Spike results (M0)". Open: linux and windows runs,
-Windows authentication. If no-go, the fallback decision is between
+architecture.md, "Spike results (M0)". linux_amd64 and windows_amd64
+repeated 2026-12-16 under emulation (#114, #115), see "Spike results
+(linux_amd64 and windows_amd64)". Open: Windows authentication (#3). If
+no-go, the fallback decision is between
 dbxlite + official `ui` and an own minimal UI, and M2 is re-planned.
 
 ## M1: Skeleton and `metis run` (3 to 5 days)
