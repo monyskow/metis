@@ -87,4 +87,4 @@ draft release, check by hand:
 Blockers. Do not publish a release while any of these is open (label
 `release-blocker`):
 
-- metis itself has no licence yet (#82).
+- None open.

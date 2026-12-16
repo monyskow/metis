@@ -52,6 +52,7 @@ metis-<version>-<os>-<arch>/
   README.md
   extension_repositories/
     query_farm.duckdb_extension.repo.json   # trust file: Query.Farm's two public keys
+  LICENSE              # metis, MIT
   LICENSES/            # DuckDB, Mbed TLS, OpenSSL, httpserver, Duck-UI, fonts, THIRD_PARTY_NOTICES.md, sources/ (mysql_scanner LGPL source)
 ```
 

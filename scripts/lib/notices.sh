@@ -192,9 +192,10 @@ notices_write() { # out dir goos goarch list go-license sources-asset
 # Third-party notices
 
 The metis zip ships `metis`, the DuckDB CLI (`bin/duckdb`), DuckDB
-extensions and the Duck-UI web bundle. This file holds the licence texts
-of the third-party code linked into them that has no file of its own in
-this folder. The other files here cover:
+extensions and the Duck-UI web bundle. metis itself is under the MIT
+licence (`LICENSE` next to the `LICENSES` folder). This file holds the
+licence texts of the third-party code linked into them that has no file
+of its own in this folder. The other files here cover:
 
 | File | Component | Licence | Shipped in |
 |---|---|---|---|
