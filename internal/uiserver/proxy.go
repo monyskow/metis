@@ -53,6 +53,9 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// A stopped or crashed engine leaves its old port behind, and another
 	// program may bind it: never send the token there.
 	if !h.eng.Running() {
+		// A restart keeps the address, so engineSeen alone would not notice
+		// it. The engine binary stays the same, so this is only to be safe.
+		h.checks.reset()
 		textError(w, http.StatusBadGateway, engineDown)
 		return
 	}

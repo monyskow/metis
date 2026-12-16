@@ -123,6 +123,7 @@ type Handler struct {
 	maxRows int64
 	proxy   *httputil.ReverseProxy
 	client  *http.Client // the row limit check
+	checks  *checkCache  // answers of the row limit check
 	logger  *log.Logger
 	headers map[string]string
 	etags   sync.Map // file name -> quoted ETag
@@ -163,6 +164,7 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 		key:     opt.Key,
 		max:     opt.MaxResponseBytes,
 		maxRows: opt.MaxRows,
+		checks:  newCheckCache(maxCacheEntries),
 		logger:  log.New(opt.Log, "metis ui: ", log.LstdFlags),
 		headers: map[string]string{
 			"Content-Security-Policy": CSP,

@@ -311,3 +311,240 @@ func TestResultRows(t *testing.T) {
 		}
 	}
 }
+
+// checksAfter sends sql as a UI query and returns how many check requests
+// upstream got in total.
+func checksAfter(t *testing.T, f *fixture, sql string) int {
+	t.Helper()
+	if resp, body := f.do(t, "POST", "/api/", sql, withKey("k"), jsonCompact()); resp.StatusCode != 200 {
+		t.Fatalf("%s: status %d %s", sql, resp.StatusCode, body)
+	}
+	_, checks := f.up.queries()
+	return checks
+}
+
+func TestRowLimitCheckCached(t *testing.T) {
+	e := &rowEngine{check: answer(true), rows: 1}
+	f := setupRows(t, Options{MaxRows: 3}, e)
+	if n := checksAfter(t, f, "SELECT 1"); n != 1 {
+		t.Fatalf("first query: %d checks", n)
+	}
+	// Trailing blanks and semicolons go before the lookup, as before the check.
+	if n := checksAfter(t, f, "SELECT 1 ;\n"); n != 1 {
+		t.Errorf("identical query: %d checks, want no new one", n)
+	}
+	if q, _ := f.up.queries(); len(q) != 2 || q[1] != wrapSQL("SELECT 1", 4) {
+		t.Errorf("a cached answer must still wrap the query: %q", q)
+	}
+	if n := checksAfter(t, f, "SELECT 2"); n != 2 {
+		t.Errorf("other text: %d checks, want 2", n)
+	}
+	f.h.maxRows = 5
+	if n := checksAfter(t, f, "SELECT 1"); n != 3 {
+		t.Errorf("other limit: %d checks, want 3", n)
+	}
+}
+
+func TestRowLimitCheckCachedNo(t *testing.T) {
+	// "Not a single SELECT" is an answer too, and passes the query unchanged.
+	e := &rowEngine{check: answer(false), rows: 1}
+	f := setupRows(t, Options{MaxRows: 3}, e)
+	checksAfter(t, f, "SELECT 1; SELECT 2")
+	if n := checksAfter(t, f, "SELECT 1; SELECT 2"); n != 1 {
+		t.Errorf("%d checks, want 1", n)
+	}
+	if q, _ := f.up.queries(); len(q) != 2 || q[1] != "SELECT 1; SELECT 2" {
+		t.Errorf("queries %q", q)
+	}
+}
+
+func TestRowLimitCheckFailureNotCached(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		check func(http.ResponseWriter, *http.Request)
+	}{
+		{"engine error", func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", 500) }},
+		{"odd answer", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"data":[]}`) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &rowEngine{check: tc.check, rows: 1}
+			f := setupRows(t, Options{MaxRows: 3}, e)
+			checksAfter(t, f, "SELECT 1")
+			if n := checksAfter(t, f, "SELECT 1"); n != 2 {
+				t.Errorf("after a failed check: %d checks, want 2", n)
+			}
+			// Once the engine answers, the answer is used and cached.
+			e.check = answer(true)
+			if n := checksAfter(t, f, "SELECT 1"); n != 3 {
+				t.Errorf("%d checks, want 3", n)
+			}
+			if n := checksAfter(t, f, "SELECT 1"); n != 3 {
+				t.Errorf("%d checks, want 3", n)
+			}
+			if q, _ := f.up.queries(); q[len(q)-1] != wrapSQL("SELECT 1", 4) {
+				t.Errorf("queries %q", q)
+			}
+		})
+	}
+}
+
+func TestRowLimitCheckTimeoutNotCached(t *testing.T) {
+	// A browser that gives up during the check cancels it, like a timeout:
+	// no answer, nothing cached.
+	block := make(chan struct{})
+	e := &rowEngine{check: func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+			answer(true)(w, r)
+		case <-r.Context().Done():
+		}
+	}, rows: 1}
+	f := setupRows(t, Options{MaxRows: 3}, e)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", f.ts.URL+"/api/", strings.NewReader("SELECT 1"))
+	req.Header.Set(server.APIKeyHeader, "k")
+	req.Header.Set("format", "JSONCompact")
+	if resp, err := f.ts.Client().Do(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("request did not fail")
+	}
+	close(block)
+	if n := checksAfter(t, f, "SELECT 1"); n != 2 {
+		t.Errorf("after a cancelled check: %d checks, want 2", n)
+	}
+}
+
+func TestRowLimitCacheClearedWhenEngineDown(t *testing.T) {
+	e := &rowEngine{check: answer(true), rows: 1}
+	f := setupRows(t, Options{MaxRows: 3}, e)
+	checksAfter(t, f, "SELECT 1")
+	f.eng.down.Store(true)
+	if resp, _ := f.do(t, "POST", "/api/", "SELECT 1", withKey("k"), jsonCompact()); resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("engine down: status %d", resp.StatusCode)
+	}
+	f.eng.down.Store(false)
+	if n := checksAfter(t, f, "SELECT 1"); n != 2 {
+		t.Errorf("after a restart: %d checks, want 2", n)
+	}
+}
+
+func TestCheckCacheNewAddress(t *testing.T) {
+	c := newCheckCache(10)
+	gen := c.engineSeen("127.0.0.1:1")
+	c.put(gen, "a", true)
+	if gen := c.engineSeen("127.0.0.1:1"); gen != c.gen {
+		t.Fatal("same address changed the generation")
+	}
+	if _, found := c.get("a"); !found {
+		t.Fatal("answer lost for the same address")
+	}
+	c.engineSeen("127.0.0.1:2")
+	if _, found := c.get("a"); found {
+		t.Error("answer of the old engine kept after the address moved")
+	}
+}
+
+func TestCheckCacheStalePut(t *testing.T) {
+	// A check that started before a reset may have been answered by the old
+	// engine.
+	c := newCheckCache(10)
+	gen := c.engineSeen("x")
+	c.reset()
+	c.put(gen, "a", true)
+	if _, found := c.get("a"); found {
+		t.Error("stale answer cached")
+	}
+}
+
+func TestCheckCacheEviction(t *testing.T) {
+	c := newCheckCache(2)
+	gen := c.engineSeen("x")
+	c.put(gen, "a", true)
+	c.put(gen, "b", false)
+	c.get("a") // a is now the most recently used
+	c.put(gen, "c", true)
+	if _, found := c.get("b"); found {
+		t.Error("least recently used entry b not evicted")
+	}
+	for k, want := range map[string]bool{"a": true, "c": true} {
+		if ok, found := c.get(k); !found || ok != want {
+			t.Errorf("get(%q) = %v, %v", k, ok, found)
+		}
+	}
+	if c.order.Len() != 2 || len(c.entries) != 2 {
+		t.Errorf("%d entries in list, %d in map", c.order.Len(), len(c.entries))
+	}
+}
+
+func TestCheckCacheKeySize(t *testing.T) {
+	c := newCheckCache(10)
+	gen := c.engineSeen("x")
+	long := strings.Repeat("x", maxCachedSQL+1)
+	c.put(gen, long, true)
+	if _, found := c.get(long); found {
+		t.Error("key over maxCachedSQL cached")
+	}
+	edge := long[:maxCachedSQL]
+	c.put(gen, edge, true)
+	if _, found := c.get(edge); !found {
+		t.Error("key of maxCachedSQL bytes not cached")
+	}
+}
+
+func TestRowLimitCacheConcurrent(t *testing.T) {
+	// Run with -race. Every answer works both as a check answer and as a
+	// one-row result, so the fake engine need not tell them apart.
+	f := setup(t, Options{Key: "k", MaxRows: 3}, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"meta":[{"name":"ok","type":"BOOLEAN"}],"data":[[true]],"rows":1}`)
+	})
+	const workers, perWorker, texts = 8, 20, 5
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				f.h.checks.reset()
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range perWorker {
+				req, _ := http.NewRequest("POST", f.ts.URL+"/api/", strings.NewReader(fmt.Sprintf("SELECT %d", (w+i)%texts)))
+				req.Header.Set(server.APIKeyHeader, "k")
+				req.Header.Set("format", "JSONCompact")
+				resp, err := f.ts.Client().Do(req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != 200 {
+					t.Errorf("status %d", resp.StatusCode)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+
+	// With the resets over, each text is checked once, then answered from
+	// the cache.
+	f.h.checks.reset()
+	_, before := f.up.queries()
+	for range 2 {
+		for i := range texts {
+			checksAfter(t, f, fmt.Sprintf("SELECT %d", i))
+		}
+	}
+	if _, after := f.up.queries(); after-before != texts {
+		t.Errorf("%d checks for %d texts sent twice, want %d", after-before, texts, texts)
+	}
+}

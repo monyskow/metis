@@ -2,6 +2,7 @@ package uiserver
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/monyskow/metis/internal/server"
@@ -49,7 +51,7 @@ func (h *Handler) limitRows(r *http.Request, addr string) bool {
 	}
 	sql := trimSQL(string(body))
 	wrapped := wrapSQL(sql, h.maxRows+1)
-	ok, err := h.singleSelect(r.Context(), addr, sql, wrapped)
+	ok, err := h.cachedSingleSelect(r.Context(), addr, sql, wrapped)
 	if err != nil && r.Context().Err() == nil {
 		h.logger.Printf("%s: row limit check: %v", r.URL.Path, err)
 	}
@@ -188,4 +190,122 @@ func (h *Handler) tooManyRowsMessage() string {
 	return fmt.Sprintf("metis: the result has more than %d rows, the limit for the UI. "+
 		"Add LIMIT to the query, write the result to a file with COPY TO, "+
 		"or start metis serve with a higher -max-rows.", h.maxRows)
+}
+
+// maxCacheEntries bounds the check cache. A catalog load sends one DESCRIBE
+// per table, and a reload sends the same texts again, so this covers the
+// catalog of a few thousand tables.
+const maxCacheEntries = 4096
+
+// maxCachedSQL is the longest wrapped query whose check answer is cached,
+// which keeps the cache under about 16 MB. Longer queries are checked every
+// time; they are typed by hand, not sent in bulk by the catalog.
+const maxCachedSQL = 4 << 10
+
+// checkCache keeps the engine's answers to the single SELECT check, keyed
+// by the wrapped query. The wrapped text holds both the query and the
+// limit, so a different text or limit is a different key. The answer
+// depends only on the engine's parser, so it stays valid while the same
+// engine process runs; the cache starts over when the engine may have been
+// replaced (see engineSeen and reset). It is safe for concurrent use.
+type checkCache struct {
+	max int // most entries
+
+	mu      sync.Mutex
+	entries map[string]*list.Element // key -> element of order
+	order   *list.List               // *checkEntry, most recently used first
+	addr    string                   // engine address the answers came from
+	gen     uint64                   // bumped by every reset
+}
+
+type checkEntry struct {
+	key string
+	ok  bool
+}
+
+func newCheckCache(maxEntries int) *checkCache {
+	return &checkCache{max: maxEntries, entries: map[string]*list.Element{}, order: list.New()}
+}
+
+// engineSeen notes the engine address of a request and returns the cache
+// generation to hand to put. A new address means a new engine process, so
+// the cache starts over.
+func (c *checkCache) engineSeen(addr string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if addr != c.addr {
+		c.resetLocked()
+		c.addr = addr
+	}
+	return c.gen
+}
+
+// get returns the cached answer for key and whether there was one.
+func (c *checkCache) get(key string) (ok, found bool) {
+	if len(key) > maxCachedSQL {
+		return false, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, found := c.entries[key]
+	if !found {
+		return false, false
+	}
+	c.order.MoveToFront(el)
+	return el.Value.(*checkEntry).ok, true
+}
+
+// put stores the answer ok for key. A check that started before a reset
+// (gen is older) may have been answered by the engine that went away, so
+// its answer is dropped.
+func (c *checkCache) put(gen uint64, key string, ok bool) {
+	if len(key) > maxCachedSQL {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen != c.gen {
+		return
+	}
+	if el, found := c.entries[key]; found {
+		el.Value.(*checkEntry).ok = ok
+		c.order.MoveToFront(el)
+		return
+	}
+	c.entries[key] = c.order.PushFront(&checkEntry{key: key, ok: ok})
+	if c.order.Len() > c.max {
+		oldest := c.order.Back()
+		c.order.Remove(oldest)
+		delete(c.entries, oldest.Value.(*checkEntry).key)
+	}
+}
+
+// reset empties the cache, for an engine that stopped or restarts.
+func (c *checkCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetLocked()
+}
+
+func (c *checkCache) resetLocked() {
+	c.entries = map[string]*list.Element{}
+	c.order.Init()
+	c.gen++
+}
+
+// cachedSingleSelect answers the single SELECT check from h.checks, or asks
+// the engine at addr and caches its answer. A failed check (HTTP error,
+// timeout, odd answer) is not cached, so the next identical query asks
+// again.
+func (h *Handler) cachedSingleSelect(ctx context.Context, addr, sql, wrapped string) (bool, error) {
+	gen := h.checks.engineSeen(addr)
+	if ok, found := h.checks.get(wrapped); found {
+		return ok, nil
+	}
+	ok, err := h.singleSelect(ctx, addr, sql, wrapped)
+	if err != nil {
+		return false, err
+	}
+	h.checks.put(gen, wrapped, ok)
+	return ok, nil
 }
