@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/engine/enginetest"
 	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/workspace"
@@ -63,4 +64,36 @@ func TestRealServeRefusesChangedUserExtension(t *testing.T) {
 	}
 	t.Cleanup(s.Stop)
 	mustFail(t, s, "LOAD fts")
+}
+
+// Changed copies of httpserver in the workspace's folder, where a plain
+// LOAD and LOAD ... FROM query_farm would find them, do not stop serve:
+// it loads the shipped build from the tool folder, and a later plain LOAD
+// httpserver from the API is a no-op on the loaded one.
+func TestRealServeIgnoresUserCopyOfHTTPServer(t *testing.T) {
+	eng := realEngine(t)
+	ws := realWS(t, "")
+	eng.UserExtDir = filepath.Join(ws.Root, workspace.ExtensionsDir)
+	ctx := context.Background()
+	ver, err := eng.Version(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plat, err := eng.Platform(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipped := eng.ExtensionPath(ver, plat, "httpserver")
+	enginetest.CopyChanged(t, shipped, filepath.Join(eng.UserExtDir, ver, plat, "httpserver.duckdb_extension"))
+	enginetest.CopyChanged(t, shipped, filepath.Join(eng.UserExtDir, ver, plat, "repositories", engine.QueryFarm, "httpserver.duckdb_extension"))
+
+	s, err := server.Start(ctx, eng, ws, server.Options{StopTimeout: realStopTimeout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Stop)
+	mustPost(t, s, "LOAD httpserver")
+	if body := mustPost(t, s, "SELECT 6 * 7 AS answer"); !strings.Contains(body, "42") {
+		t.Errorf("body %q", body)
+	}
 }

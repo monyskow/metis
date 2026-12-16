@@ -44,3 +44,21 @@ func InstallByHand(t testing.TB, eng *engine.Engine, dir, name string) string {
 	}
 	return file
 }
+
+// CopyChanged copies the file src to dst with one byte flipped, creating
+// dst's folders. DuckDB refuses the copy's signature, so a LOAD that
+// succeeds with it in place must have loaded another file.
+func CopyChanged(t testing.TB, src, dst string) {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 0xff
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

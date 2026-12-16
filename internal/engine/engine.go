@@ -51,9 +51,10 @@ type Engine struct {
 	// UserExtDir is the workspace's extensions/ folder, the second
 	// extension_directories entry, or "" for none. It must be absolute,
 	// as ExtDir. DuckDB takes an extension from the first entry that has
-	// it, so a file here cannot replace one metis ships, and signature
-	// checks apply as for the tool folder. DuckDB neither needs nor
-	// creates the folder.
+	// it, so a file here cannot replace one metis ships, except for a
+	// plain LOAD of one shipped from a user-provided repository (see
+	// FromRepository). Signature checks apply as for the tool folder.
+	// DuckDB neither needs nor creates the folder.
 	UserExtDir string
 
 	// Env holds NAME=value entries added to the environment of every
@@ -257,6 +258,15 @@ func (e *Engine) ExtensionPath(version, platform, name string) string {
 		return filepath.Join(e.ExtDir, version, platform, "repositories", repo, file)
 	}
 	return filepath.Join(e.ExtDir, version, platform, file)
+}
+
+// FromRepository reports whether metis ships name from a user-provided
+// repository. Such an extension sits under repositories/<repo>/, so a
+// plain LOAD of the same name does not look at the shipped file and takes
+// one from a later extension_directories entry instead.
+func FromRepository(name string) bool {
+	_, ok := repositories[name]
+	return ok
 }
 
 // Load returns the LOAD statement for name. An extension from a

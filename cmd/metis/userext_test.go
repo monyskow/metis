@@ -147,3 +147,28 @@ func TestDoctorUserExtensionNotUsedIsNotAProblem(t *testing.T) {
 		t.Errorf("exit %d, want %d\n%s", code, exitOK, &stdout)
 	}
 }
+
+// A copy of httpserver is a problem: the shipped one sits under
+// repositories/query_farm/, so a plain LOAD httpserver finds the copy.
+func TestDoctorUserCopyOfRepositoryExtension(t *testing.T) {
+	eng := realEngine(t)
+	t.Setenv(engine.HomeEnv, eng.Home)
+	ctx := context.Background()
+	ver, err := eng.Version(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plat, err := eng.Platform(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "extensions"), ver+"/"+plat+"/httpserver.duckdb_extension")
+	var stdout, stderr strings.Builder
+	code := run(ctx, []string{"doctor", "-w", dir}, &stdout, &stderr)
+	wantLine(t, stdout.String(), "httpserver.duckdb_extension REPLACES SHIPPED: a plain LOAD httpserver loads this file,"+
+		" metis loads its own with LOAD httpserver FROM query_farm; remove it\n")
+	if code != exitFailed {
+		t.Errorf("exit %d, want %d\n%s", code, exitFailed, &stdout)
+	}
+}

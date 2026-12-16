@@ -299,6 +299,12 @@ func userExtensionStatus(ctx context.Context, eng *engine.Engine, facts engineFa
 	if !extensionNameRE.MatchString(name) {
 		return "BAD NAME: LOAD takes letters, digits and _ only", false
 	}
+	if engine.FromRepository(name) {
+		// The shipped file is under repositories/<repo>/, where a plain
+		// LOAD does not look, so this file is what it finds.
+		return "REPLACES SHIPPED: a plain LOAD " + name + " loads this file, metis loads its own with " +
+			strings.TrimSuffix(engine.Load(name), ";") + "; remove it", false
+	}
 	if slices.Contains(engine.Extensions, name) {
 		// The tool folder comes first in extension_directories.
 		return "not used: metis ships its own " + name, true

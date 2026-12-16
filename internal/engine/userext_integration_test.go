@@ -135,3 +135,40 @@ func TestRealUserExtensionInstallIsBlocked(t *testing.T) {
 		}
 	}
 }
+
+// httpserver ships under repositories/query_farm/, so a plain LOAD
+// httpserver does not see the shipped file and reaches a copy in the
+// workspace's folder (metis doctor flags such a copy). LOAD httpserver
+// FROM query_farm, which serve and doctor use, still takes the shipped
+// build: the changed copies in both places of the user folder would fail
+// their signature check.
+func TestRealUserCopyOfRepositoryExtension(t *testing.T) {
+	e := realEngine(t)
+	ctx := context.Background()
+	ver, err := e.Version(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plat, err := e.Platform(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipped := e.ExtensionPath(ver, plat, "httpserver")
+	if _, err := os.Stat(shipped); err != nil {
+		t.Skipf("no shipped httpserver: %v", err)
+	}
+	plain := filepath.Join(e.UserExtDir, ver, plat, "httpserver.duckdb_extension")
+	enginetest.CopyChanged(t, shipped, plain)
+	enginetest.CopyChanged(t, shipped, filepath.Join(e.UserExtDir, ver, plat, "repositories", engine.QueryFarm, "httpserver.duckdb_extension"))
+
+	if err := e.LoadExtension(ctx, "httpserver"); err != nil {
+		t.Fatalf("LOAD httpserver FROM query_farm: %v", err)
+	}
+
+	cmd := e.Command(ctx, "", "-list", "-noheader")
+	cmd.Stdin = strings.NewReader(e.Preamble(t.TempDir()) + "LOAD httpserver;\n")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), filepath.ToSlash(plain)) {
+		t.Errorf("plain LOAD httpserver: %v %s, want a signature error for %s", err, out, plain)
+	}
+}

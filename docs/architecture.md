@@ -1192,17 +1192,32 @@ folder)](#spike-results-user-extension-folder)). DuckDB neither needs
 nor creates the folder. Both `run` and `serve` allow these extensions;
 the serve lockdown (`allow_unsigned_extensions = false`,
 `allow_extension_repositories = 'forbidden'`) and the `http_proxy` block
-are the same with or without them. `metis doctor` lists every
+are the same with or without them. One exception to "cannot replace":
+an extension metis ships from a user-provided repository (`httpserver`)
+sits under `repositories/query_farm/`, where a plain `LOAD httpserver`
+does not look, so that statement loads a signed `httpserver` from the
+user folder's `v<version>/<platform>/` (checked on 2.0.1 with the
+community build, whose init then refuses to run). `LOAD httpserver FROM
+query_farm`, which serve and doctor use, takes the tool folder's build
+first, also with a copy under the user folder's
+`repositories/query_farm/`; after it, a plain `LOAD httpserver` is a
+no-op. Making the plain `LOAD` resolve to the shipped file would need a
+second copy at `v<version>/<platform>/` in the tool folder (a build
+change), so doctor reports such a user file as a problem instead.
+`metis doctor` lists every
 `*.duckdb_extension` under the folder and reports a problem for a file
 built for another DuckDB version or platform (left after a metis
 upgrade), a file outside `v<version>/<platform>/`, and one that fails
-`LOAD`; a copy of a shipped extension is listed as not used. It reads the
+`LOAD` or would replace `httpserver` for a plain `LOAD`; a copy of
+another shipped extension is listed as not used. It reads the
 version and platform from the path, not from `duckdb_extensions()`,
 whose `install_path` can name the unused copy. Extensions added this way
 are not in `LICENSES/THIRD_PARTY_NOTICES.md`. Tests:
 `TestRealUserExtension*` (`internal/engine`),
 `TestRealRunLoadsUserExtension` (`internal/runner`),
-`TestRealServeLoadsUserExtension` (`internal/server`) and
+`TestRealServeLoadsUserExtension` and
+`TestRealServeIgnoresUserCopyOfHTTPServer` (`internal/server`),
+`TestRealUserCopyOfRepositoryExtension` (`internal/engine`) and
 `TestDoctorUserExtension*` (`cmd/metis`); the ones that load `fts` fetch
 it with a scratch engine and skip without network.
 

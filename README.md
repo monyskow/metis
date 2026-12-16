@@ -214,7 +214,12 @@ such as `spatial`, never load on their own and always need the `LOAD`.
   Community extensions also need the `.info` file `INSTALL` writes next
   to them, so for now only core extensions work by hand.
 - The tool folder is searched first, so a file in `extensions/` cannot
-  replace an extension metis ships.
+  replace an extension metis ships. One exception: `httpserver` ships
+  from the Query.Farm repository and loads with `LOAD httpserver FROM
+  query_farm`. A plain `LOAD httpserver` skips the shipped file and would
+  load an `httpserver.duckdb_extension` from `extensions/` (still only a
+  signed one). `metis serve` always loads its own. Don't put an
+  `httpserver` file there; `metis doctor` reports one as a problem.
 - After a metis upgrade with a new DuckDB version, fetch the files again
   for the new version. `metis doctor` lists the extensions in the folder
   and flags the ones built for another DuckDB version or platform.
