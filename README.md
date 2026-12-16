@@ -155,6 +155,11 @@ parse SQL. Scripts in one stage may run at the same time, so metis cannot
 tell which one wrote the file. Give a script a stage of its own to get its
 text alone.
 
+Only those two kinds of values are hidden. A password or token typed
+straight into a script lands in `metis.query` as it is, and anyone who
+gets the Parquet file can read it. Keep credentials in `sources.sql` or
+in stored secrets.
+
 ```sql
 SELECT decode(key) AS key, decode(value) AS value
 FROM parquet_kv_metadata('data/raw/orders.parquet');
