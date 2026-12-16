@@ -20,14 +20,16 @@ import (
 
 // fakeEngine is a server.Server stand-in whose address can move.
 type fakeEngine struct {
-	addr  atomic.Value // string, host:port
-	down  atomic.Bool
-	token string
+	addr   atomic.Value // string, host:port
+	down   atomic.Bool
+	starts atomic.Uint64
+	token  string
 }
 
-func (f *fakeEngine) Addr() string  { return f.addr.Load().(string) }
-func (f *fakeEngine) Token() string { return f.token }
-func (f *fakeEngine) Running() bool { return !f.down.Load() }
+func (f *fakeEngine) Addr() string   { return f.addr.Load().(string) }
+func (f *fakeEngine) Token() string  { return f.token }
+func (f *fakeEngine) Running() bool  { return !f.down.Load() }
+func (f *fakeEngine) Starts() uint64 { return f.starts.Load() }
 
 func (f *fakeEngine) moveTo(ts *httptest.Server) { f.addr.Store(ts.Listener.Addr().String()) }
 

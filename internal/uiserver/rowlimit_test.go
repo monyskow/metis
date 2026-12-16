@@ -415,33 +415,90 @@ func TestRowLimitCheckTimeoutNotCached(t *testing.T) {
 	}
 }
 
-func TestRowLimitCacheClearedWhenEngineDown(t *testing.T) {
+func TestRowLimitCacheClearedOnRestart(t *testing.T) {
+	// A restart on the same address, with no request while it was down.
 	e := &rowEngine{check: answer(true), rows: 1}
 	f := setupRows(t, Options{MaxRows: 3}, e)
 	checksAfter(t, f, "SELECT 1")
-	f.eng.down.Store(true)
-	if resp, _ := f.do(t, "POST", "/api/", "SELECT 1", withKey("k"), jsonCompact()); resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("engine down: status %d", resp.StatusCode)
+	if n := checksAfter(t, f, "SELECT 1"); n != 1 {
+		t.Fatalf("%d checks, want 1", n)
 	}
-	f.eng.down.Store(false)
+	f.eng.starts.Add(1)
 	if n := checksAfter(t, f, "SELECT 1"); n != 2 {
 		t.Errorf("after a restart: %d checks, want 2", n)
 	}
 }
 
-func TestCheckCacheNewAddress(t *testing.T) {
+func TestRowLimitCacheClearedOnParserChange(t *testing.T) {
+	// Only the SELECTs are single SELECTs; LOAD, SET and CREATE are not.
+	e := &rowEngine{check: func(w http.ResponseWriter, r *http.Request) {
+		answer(strings.Contains(r.Header.Get("X-Test-Body"), "SELECT 1"))(w, r)
+	}, rows: 1}
+	f := setupRows(t, Options{MaxRows: 3}, e)
+	checksAfter(t, f, "SELECT 1")
+	if n := checksAfter(t, f, "SELECT 1"); n != 1 {
+		t.Fatalf("%d checks, want 1", n)
+	}
+	// Not a single SELECT, and no word that could change the parser: the
+	// cache stays, so a catalog reload after DDL is still answered from it.
+	checksAfter(t, f, "CREATE TABLE t (i INTEGER)")
+	if n := checksAfter(t, f, "SELECT 1"); n != 2 {
+		t.Errorf("after CREATE: %d checks, want 2 (one for the CREATE)", n)
+	}
+	want := 2
+	for _, sql := range []string{"LOAD prql", "set enable_legacy_parser = true", "RESET enable_legacy_parser", "PRAGMA x", "CALL x()"} {
+		checksAfter(t, f, sql)
+		want += 2 // the query itself, then SELECT 1 again
+		if n := checksAfter(t, f, "SELECT 1"); n != want {
+			t.Errorf("after %q: %d checks, want %d", sql, n, want)
+			want = n
+		}
+	}
+}
+
+func TestRowLimitCacheClearedByUncheckedQuery(t *testing.T) {
+	// A query the proxy does not read (here another format) may be a LOAD.
+	e := &rowEngine{check: answer(true), rows: 1}
+	f := setupRows(t, Options{MaxRows: 3}, e)
+	checksAfter(t, f, "SELECT 1")
+	f.do(t, "POST", "/api/", "LOAD prql", withKey("k"), withHeader("format", "JSONEachRow"))
+	if n := checksAfter(t, f, "SELECT 1"); n != 2 {
+		t.Errorf("%d checks, want 2", n)
+	}
+}
+
+func TestMayChangeParser(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"LOAD prql":                              true,
+		"  load\tprql":                           true,
+		"INSTALL prql FROM community; LOAD prql": true,
+		"SET enable_legacy_parser = true":        true,
+		"reset enable_legacy_parser":             true,
+		"PRAGMA enable_profiling":                true,
+		"CALL pragma_version()":                  true,
+		"CREATE TABLE t (i INTEGER)":             false,
+		"DROP TABLE t":                           false,
+		"ATTACH 'x.duckdb' AS x":                 false,
+	} {
+		if got := mayChangeParser(sql); got != want {
+			t.Errorf("mayChangeParser(%q) = %v, want %v", sql, got, want)
+		}
+	}
+}
+
+func TestCheckCacheNewEngine(t *testing.T) {
 	c := newCheckCache(10)
-	gen := c.engineSeen("127.0.0.1:1")
+	gen := c.engineSeen(1)
 	c.put(gen, "a", true)
-	if gen := c.engineSeen("127.0.0.1:1"); gen != c.gen {
-		t.Fatal("same address changed the generation")
+	if gen := c.engineSeen(1); gen != c.gen {
+		t.Fatal("same engine changed the generation")
 	}
 	if _, found := c.get("a"); !found {
-		t.Fatal("answer lost for the same address")
+		t.Fatal("answer lost for the same engine")
 	}
-	c.engineSeen("127.0.0.1:2")
+	c.engineSeen(2)
 	if _, found := c.get("a"); found {
-		t.Error("answer of the old engine kept after the address moved")
+		t.Error("answer of the old engine kept after a restart")
 	}
 }
 
@@ -449,7 +506,7 @@ func TestCheckCacheStalePut(t *testing.T) {
 	// A check that started before a reset may have been answered by the old
 	// engine.
 	c := newCheckCache(10)
-	gen := c.engineSeen("x")
+	gen := c.engineSeen(1)
 	c.reset()
 	c.put(gen, "a", true)
 	if _, found := c.get("a"); found {
@@ -459,7 +516,7 @@ func TestCheckCacheStalePut(t *testing.T) {
 
 func TestCheckCacheEviction(t *testing.T) {
 	c := newCheckCache(2)
-	gen := c.engineSeen("x")
+	gen := c.engineSeen(1)
 	c.put(gen, "a", true)
 	c.put(gen, "b", false)
 	c.get("a") // a is now the most recently used
@@ -479,7 +536,7 @@ func TestCheckCacheEviction(t *testing.T) {
 
 func TestCheckCacheKeySize(t *testing.T) {
 	c := newCheckCache(10)
-	gen := c.engineSeen("x")
+	gen := c.engineSeen(1)
 	long := strings.Repeat("x", maxCachedSQL+1)
 	c.put(gen, long, true)
 	if _, found := c.get(long); found {

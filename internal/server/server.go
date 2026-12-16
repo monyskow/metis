@@ -111,6 +111,8 @@ type Server struct {
 	port atomic.Int32
 	cur  atomic.Pointer[process] // the running engine, nil when down; read without mu
 
+	starts atomic.Uint64 // engine processes started, see Starts
+
 	life       context.Context // cancelled by Stop; aborts a pending start
 	cancelLife context.CancelFunc
 
@@ -244,6 +246,11 @@ func (s *Server) Running() bool {
 	return p != nil && !p.exited()
 }
 
+// Starts counts the engine processes started so far, Start and every
+// successful Restart included. A client sees a restart as a change in it,
+// even when the port stays the same.
+func (s *Server) Starts() uint64 { return s.starts.Load() }
+
 // Restart kills the engine, without waiting for a running query, and starts
 // it again with the same token and, if possible, the same port. The sources
 // file and the Options.SQL files run again; session state (SET, temp
@@ -309,6 +316,7 @@ func (s *Server) launchLocked(ctx context.Context, port int) error {
 		s.port.Store(int32(p))
 		proc, err := s.startProcess(ctx, p)
 		if err == nil {
+			s.starts.Add(1)
 			s.cur.Store(proc)
 			return nil
 		}

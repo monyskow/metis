@@ -473,6 +473,13 @@ func (e *engineRef) Running() bool {
 	return s != nil && s.Running()
 }
 
+func (e *engineRef) Starts() uint64 {
+	if s := e.s.Load(); s != nil {
+		return s.Starts()
+	}
+	return 0
+}
+
 // maxReadErrors ends the restart key after this many read errors in a row.
 const maxReadErrors = 3
 

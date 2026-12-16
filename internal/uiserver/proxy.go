@@ -53,19 +53,22 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	// A stopped or crashed engine leaves its old port behind, and another
 	// program may bind it: never send the token there.
 	if !h.eng.Running() {
-		// A restart keeps the address, so engineSeen alone would not notice
-		// it. The engine binary stays the same, so this is only to be safe.
-		h.checks.reset()
 		textError(w, http.StatusBadGateway, engineDown)
 		return
 	}
 	// Read per request: a restart can move the engine to another port.
 	t := target{addr: h.eng.Addr(), path: r.URL.Path}
 	// Duck-UI sends every query as POST with format JSONCompact.
+	changesParser := true
 	if h.maxRows > 0 && r.Method == http.MethodPost && strings.EqualFold(r.Header.Get("format"), "JSONCompact") {
-		t.limited = h.limitRows(r, t.addr)
+		t.limited, changesParser = h.limitRows(r, t.addr)
 	}
 	h.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), targetKey{}, t)))
+	if changesParser {
+		// After the query has run: a check that started meanwhile belongs
+		// to the old generation and is dropped (see checkCache.put).
+		h.checks.reset()
+	}
 }
 
 func (h *Handler) newProxy(tr http.RoundTripper) *httputil.ReverseProxy {

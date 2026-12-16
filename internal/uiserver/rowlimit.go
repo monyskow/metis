@@ -41,13 +41,15 @@ var errTooManyRows = errors.New("too many rows")
 
 // limitRows replaces the body of r with sql wrapped in a LIMIT when the
 // engine at addr says sql is a single SELECT. It reports whether it did.
-// Any other answer, or none, leaves the query as it was.
-func (h *Handler) limitRows(r *http.Request, addr string) bool {
+// Any other answer, or none, leaves the query as it was. It also reports
+// whether the query may change how the engine parses later queries (see
+// mayChangeParser), which makes the cached check answers stale.
+func (h *Handler) limitRows(r *http.Request, addr string) (limited, changesParser bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxCheckedSQL+1))
 	if err != nil || len(body) > maxCheckedSQL {
 		// The proxy reads the rest, or meets the same error.
 		r.Body = readCloser{io.MultiReader(bytes.NewReader(body), r.Body), r.Body}
-		return false
+		return false, true
 	}
 	sql := trimSQL(string(body))
 	wrapped := wrapSQL(sql, h.maxRows+1)
@@ -60,7 +62,22 @@ func (h *Handler) limitRows(r *http.Request, addr string) bool {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
-	return ok
+	return ok, !ok && mayChangeParser(sql)
+}
+
+// parserWords match the statements that can change how DuckDB parses later
+// text: LOAD of a parser extension (such as prql), SET and RESET of a
+// parser setting (such as enable_legacy_parser), PRAGMA, and CALL of a
+// pragma function. A keyword cannot be quoted or split by a comment, so
+// such a statement always contains one of these words. Other text that
+// contains them (OFFSET, UPDATE ... SET, a column named loaded) only costs
+// a cache that starts over.
+var parserWords = regexp.MustCompile(`(?i)load|set|pragma|call`)
+
+// mayChangeParser reports whether sql, a query that is not a single
+// SELECT, may change how later queries parse. A single SELECT cannot.
+func mayChangeParser(sql string) bool {
+	return parserWords.MatchString(sql)
 }
 
 type readCloser struct {
@@ -206,15 +223,16 @@ const maxCachedSQL = 4 << 10
 // by the wrapped query. The wrapped text holds both the query and the
 // limit, so a different text or limit is a different key. The answer
 // depends only on the engine's parser, so it stays valid while the same
-// engine process runs; the cache starts over when the engine may have been
-// replaced (see engineSeen and reset). It is safe for concurrent use.
+// engine process runs and nothing changes its parser; the cache starts over
+// on a new engine process (engineSeen) and after a query that may change
+// the parser (reset). It is safe for concurrent use.
 type checkCache struct {
 	max int // most entries
 
 	mu      sync.Mutex
 	entries map[string]*list.Element // key -> element of order
 	order   *list.List               // *checkEntry, most recently used first
-	addr    string                   // engine address the answers came from
+	starts  uint64                   // engine process the answers came from
 	gen     uint64                   // bumped by every reset
 }
 
@@ -227,15 +245,16 @@ func newCheckCache(maxEntries int) *checkCache {
 	return &checkCache{max: maxEntries, entries: map[string]*list.Element{}, order: list.New()}
 }
 
-// engineSeen notes the engine address of a request and returns the cache
-// generation to hand to put. A new address means a new engine process, so
-// the cache starts over.
-func (c *checkCache) engineSeen(addr string) uint64 {
+// engineSeen notes the engine process of a request (Engine.Starts) and
+// returns the cache generation to hand to put. A new process may run other
+// SQL at start, such as an edited sources.sql that loads a parser
+// extension, so the cache starts over.
+func (c *checkCache) engineSeen(starts uint64) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if addr != c.addr {
+	if starts != c.starts {
 		c.resetLocked()
-		c.addr = addr
+		c.starts = starts
 	}
 	return c.gen
 }
@@ -280,7 +299,7 @@ func (c *checkCache) put(gen uint64, key string, ok bool) {
 	}
 }
 
-// reset empties the cache, for an engine that stopped or restarts.
+// reset empties the cache, after a query that may change the parser.
 func (c *checkCache) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -298,7 +317,7 @@ func (c *checkCache) resetLocked() {
 // timeout, odd answer) is not cached, so the next identical query asks
 // again.
 func (h *Handler) cachedSingleSelect(ctx context.Context, addr, sql, wrapped string) (bool, error) {
-	gen := h.checks.engineSeen(addr)
+	gen := h.checks.engineSeen(h.eng.Starts())
 	if ok, found := h.checks.get(wrapped); found {
 		return ok, nil
 	}

@@ -31,9 +31,10 @@ import (
 // Engine is the part of server.Server the proxy needs. Both values are read
 // per request: after a restart the engine may listen on another port.
 type Engine interface {
-	Addr() string  // API host:port, for example 127.0.0.1:41234
-	Token() string // engine API key; it never reaches the browser
-	Running() bool // false while stopped, crashed or restarting
+	Addr() string   // API host:port, for example 127.0.0.1:41234
+	Token() string  // engine API key; it never reaches the browser
+	Running() bool  // false while stopped, crashed or restarting
+	Starts() uint64 // engine processes started; a restart changes it
 }
 
 // DefaultMaxResponseBytes caps one /api/ response. Duck-UI cannot hold

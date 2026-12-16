@@ -533,6 +533,9 @@ func TestRestart(t *testing.T) {
 	if s.Port() != port || s.Token() != token {
 		t.Errorf("port %d token %q changed", s.Port(), s.Token())
 	}
+	if n := s.Starts(); n != 2 {
+		t.Errorf("Starts() = %d after one restart, want 2", n)
+	}
 	if p := pids(t, pidFile); len(p) != 2 || p[0] == p[1] {
 		t.Errorf("pids %v, want two different", p)
 	}
