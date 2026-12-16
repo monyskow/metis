@@ -201,6 +201,48 @@ func New(files ...File) *Hider {
 	return h
 }
 
+// With adds the literals and values of o to h, so text is hidden when
+// either would hide it: for files read at two moments, which may have
+// changed in between. It returns h.
+func (h *Hider) With(o *Hider) *Hider {
+	for label, lits := range o.literals {
+		seen := map[string]bool{}
+		for _, l := range h.literals[label] {
+			seen[l] = true
+		}
+		for _, l := range lits {
+			seen[l] = true
+		}
+		h.literals[label] = sorted(seen)
+	}
+	values := make([]string, 0, len(o.values))
+	for _, p := range o.values {
+		values = append(values, p.s)
+	}
+	return h.WithValues(values...)
+}
+
+// Text returns s with the values of WithValues and the string literals of
+// every file of New replaced by Hidden, wherever they are: no markers are
+// involved. It is for text that leaves the workspace in another form, such
+// as a script copied into a Parquet file.
+func (h *Hider) Text(s string) string {
+	seen := map[string]bool{}
+	var pats []pattern
+	for _, lits := range h.literals {
+		for _, l := range lits {
+			if !seen[l] {
+				seen[l] = true
+				pats = append(pats, pattern{s: l, word: isWord(l)})
+			}
+		}
+	}
+	pats = append(pats, h.values...)
+	slices.SortStableFunc(pats, func(a, b pattern) int { return len(b.s) - len(a.s) })
+	out, _ := hide(s, pats, 0, true)
+	return string(out)
+}
+
 // Writer passes engine output on to w line by line. Between the markers of
 // a file (see Wrap) it replaces the source text DuckDB quotes in errors
 // ("LINE n: ..." and the caret line under it) with a placeholder that keeps

@@ -211,6 +211,9 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 		par:     opt.Parallel,
 		walk:    opt.snapshot,
 		hide:    opt.Hide,
+
+		toolVersion:   opt.ToolVersion,
+		duckdbVersion: opt.DuckDBVersion,
 	}
 	if r.walk == nil {
 		r.walk = (*workspace.Workspace).SnapshotData
@@ -255,6 +258,10 @@ type run struct {
 	par     int
 	walk    func(*workspace.Workspace) (workspace.Snapshot, error)
 	hide    []string // Options.Hide
+
+	// For the Parquet metadata, see tagParquet.
+	toolVersion   string
+	duckdbVersion string
 }
 
 // stage runs one stage. before is the snapshot of data/ taken at the end of
@@ -263,6 +270,9 @@ type run struct {
 func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (StageReport, *dataSnap) {
 	sr := StageReport{Stage: st.Num, Status: StatusOK, Start: time.Now()}
 	r.sink.logf("stage %d: %d script(s)", st.Num, len(st.Scripts))
+	// Read the sources file before the scripts can change it, so its
+	// literals at this point are hidden in the Parquet metadata too.
+	stageHider := r.hider()
 
 	if before == nil {
 		var err error
@@ -313,6 +323,13 @@ func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (
 	} else if before != nil {
 		sr.DataChanges = diffSnaps(before, after)
 	}
+	// Only a stage that ended ok: a failed script may have left a file
+	// half written.
+	if sr.Status == StatusOK && sr.DataChanges != nil {
+		if r.tagParquet(ctx, st, stageHider, sr.DataChanges, after) {
+			sr.Status = StatusFailed
+		}
+	}
 	sr.End = time.Now()
 	// DataChanges is nil, not empty, when a snapshot failed: the report
 	// then says null, and the log must not claim zero changes.
@@ -334,11 +351,7 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	// as each engine reads it again and it may have changed during the run.
 	// One writer for both streams: exec then gives the engine one pipe for
 	// stdout and stderr, so errors stay in order with the markers.
-	var files []redact.File
-	if r.sources != "" {
-		files = append(files, redact.File{Label: r.sources, Path: filepath.Join(r.ws.Root, r.sources)})
-	}
-	hide := redact.New(files...).WithValues(r.hide...).Writer(out)
+	hide := r.hider().Writer(out)
 	cmd := r.eng.Command(ctx, r.ws.Root)
 	cmd.Stdin = strings.NewReader(r.input(s))
 	cmd.Stdout, cmd.Stderr = hide, hide
@@ -363,6 +376,16 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	r.sink.logf("%s %s (exit %d) in %s", res.Status, s.Path, res.ExitCode,
 		res.End.Sub(res.Start).Round(time.Millisecond))
 	return res
+}
+
+// hider hides the literals of the sources file, read now, and the secret
+// values the engine gets.
+func (r *run) hider() *redact.Hider {
+	var files []redact.File
+	if r.sources != "" {
+		files = append(files, redact.File{Label: r.sources, Path: filepath.Join(r.ws.Root, r.sources)})
+	}
+	return redact.New(files...).WithValues(r.hide...)
 }
 
 // input is what the DuckDB process reads on stdin. sources.sql, when there

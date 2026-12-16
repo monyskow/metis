@@ -319,3 +319,23 @@ func TestWrap(t *testing.T) {
 		t.Errorf("got %q", out)
 	}
 }
+
+func TestTextHidesLiteralsAndValuesEverywhere(t *testing.T) {
+	h := hider(t, "sources.sql",
+		"ATTACH 'host=db password=PW_conn_4242' AS erp (TYPE postgres);\nSET VARIABLE u = 'admin';\n").
+		WithValues("tok-SECRET-99")
+	in := "-- connect again: 'host=db password=PW_conn_4242'\n" +
+		"SELECT getenv('X') = 'tok-SECRET-99', 'admin', 'administrator';\n"
+	want := "-- connect again: '<hidden>'\n" +
+		"SELECT getenv('X') = '<hidden>', '<hidden>', 'administrator';\n"
+	if got := h.Text(in); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestTextWithoutPatterns(t *testing.T) {
+	in := "COPY (FROM t) TO 'data/raw/t.parquet';\n"
+	if got := New().Text(in); got != in {
+		t.Fatalf("got %q", got)
+	}
+}
