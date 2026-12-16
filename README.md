@@ -732,7 +732,9 @@ from `extensions.duckdb.org` (CSP blocks it), one CSP eval report from `assets/s
 proxies refuse. The UI tab runs in a browser context of its own with its
 own proxy, so the browser's background traffic (update, sign-in,
 telemetry, `edge.microsoft.com`) is told apart from the page's by where it
-comes from, not by host. Only the browser's calls to its default search
+comes from, not by host. A probe request first proves that the UI's
+context uses its proxy; if the browser ignores it, the check stops with
+exit code 2. Only the browser's calls to its default search
 engine (`www.google.com`, `www.bing.com`) share the page's context; those
 two hosts are allowed there (see `PROFILE_BACKGROUND` in the script). A
 page request to any outside host, these two included, still fails the

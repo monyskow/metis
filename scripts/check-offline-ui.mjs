@@ -22,7 +22,8 @@
 //     browser's background traffic that does not belong to that context
 //     (time, update, sign-in, telemetry, edge.microsoft.com) goes to a second
 //     deny-all proxy set for the whole browser, is refused there and only
-//     counted, whatever the host;
+//     counted, whatever the host. A probe tab first proves that the UI's
+//     context really uses the page proxy (setup error otherwise);
 //   - any CSP violation, except those extension fetches and one eval report
 //     from assets/store-*.js (zod tests `Function("")` inside try/catch and
 //     falls back without eval).
@@ -88,6 +89,13 @@ const QUIET_CHROME = [
 // host names are the fallback. A page request to them still fails, because
 // it also shows up as a CDP request.
 const PROFILE_BACKGROUND = new Set(["www.bing.com", "www.google.com"]);
+// A tab in the UI's browser context loads this URL before the UI, to prove
+// that the context really uses the page proxy: a browser build or a policy
+// may ignore the context's proxy, and then the UI's traffic would go to the
+// browser proxy and pass unseen. .invalid never resolves, and through a
+// proxy it is never looked up.
+const PROXY_PROBE_HOST = "metis-proxy-probe.invalid";
+const PROXY_PROBE_URL = `http://${PROXY_PROBE_HOST}/`;
 const MARKER = "metis-offline-42";
 const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
 
@@ -153,6 +161,14 @@ function isLoopback(u) {
   }
   if (!["http:", "https:", "ws:", "wss:"].includes(url.protocol)) return true;
   return LOOPBACK.has(url.hostname);
+}
+
+function isProxyProbe(u) {
+  try {
+    return new URL(u).hostname === PROXY_PROBE_HOST;
+  } catch {
+    return false;
+  }
 }
 
 function isKnownExtension(u) {
@@ -238,6 +254,7 @@ class Recorder {
   }
 
   request(kind, url, method) {
+    if (isProxyProbe(url)) return;
     if (isLoopback(url)) {
       this.local++;
       if (method === "POST" && new URL(url).pathname.startsWith("/api/")) this.api++;
@@ -551,6 +568,26 @@ async function checkStop(serve, failures) {
   }
 }
 
+// probePageProxy opens PROXY_PROBE_URL in the UI's browser context and
+// waits until the page proxy sees it. It throws when it does not: then the
+// check could not tell the UI's traffic from the browser's.
+async function probePageProxy(cdp, browserContextId, pageHits) {
+  const { targetId } = await cdp.send("Target.createTarget", { url: PROXY_PROBE_URL, browserContextId });
+  try {
+    for (const deadline = Date.now() + 15_000; Date.now() < deadline; await sleep(100)) {
+      if (pageHits.some((h) => proxyHost(h) === PROXY_PROBE_HOST)) {
+        log("the UI's browser context uses the page proxy");
+        return;
+      }
+    }
+  } finally {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+  throw new SetupError(
+    `the browser ignored the proxy of the UI's browser context: ${PROXY_PROBE_URL} did not reach the page proxy, so the UI's traffic cannot be told apart from the browser's`,
+  );
+}
+
 // check runs serve, Chrome and the UI flow. It adds problems to failures
 // and throws SetupError when it cannot get that far. It never cleans up.
 async function check(opts, env, rec, proxyHits, failures) {
@@ -578,6 +615,7 @@ async function check(opts, env, rec, proxyHits, failures) {
   const { browserContextId } = await env.cdp.send("Target.createBrowserContext", {
     proxyServer: `http://127.0.0.1:${env.pageProxy.address().port}`,
   });
+  await probePageProxy(env.cdp, browserContextId, proxyHits.page);
   const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank", browserContextId), rec);
   try {
     await ui.run(url);
@@ -637,6 +675,9 @@ async function main() {
   }
 
   for (const r of rec.offending) failures.push(`outbound request: ${r}`);
+  const notProbe = (h) => proxyHost(h) !== PROXY_PROBE_HOST;
+  proxyHits.page = proxyHits.page.filter(notProbe);
+  proxyHits.browser = proxyHits.browser.filter(notProbe);
   const profileBackground = proxyHits.page.filter((h) => PROFILE_BACKGROUND.has(proxyHost(h)));
   for (const h of proxyHits.page) {
     if (!PROFILE_BACKGROUND.has(proxyHost(h))) failures.push(`outbound request through the page proxy: ${h}`);
