@@ -35,6 +35,11 @@ type Options struct {
 	Stages   []int    // only these stages; empty = all
 	Paths    []string // only these scripts; empty = scripts/*.sql
 	Out      io.Writer
+	// Progress, when not nil, gets a line redrawn in place while a stage
+	// runs: bytes written under data/ and elapsed time. It is meant for a
+	// terminal; the caller leaves it nil otherwise. The log and the report
+	// never get it.
+	Progress io.Writer
 	// Hide lists values replaced by redact.Hidden in all engine output,
 	// stdout, the log, everywhere: the secrets the engine gets in its
 	// environment.
@@ -47,6 +52,9 @@ type Options struct {
 	// snapshot walks data/; nil means workspace.SnapshotData. Tests set it
 	// to count walks.
 	snapshot func(*workspace.Workspace) (workspace.Snapshot, error)
+	// progressEvery is how often the Progress line is redrawn; 0 means
+	// defaultProgressEvery. Tests make it short.
+	progressEvery time.Duration
 }
 
 // Statuses of runs, stages and scripts. They appear in the log and the JSON
@@ -203,14 +211,16 @@ func Run(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options) 
 		Log:           filepath.ToSlash(filepath.Join(workspace.LogsDir, base+".log")),
 		path:          filepath.Join(ws.Root, workspace.LogsDir, base+".json"),
 	}
+	prog := newProgress(opt)
 	r := &run{
-		eng:     eng,
-		ws:      ws,
-		sources: sources,
-		sink:    sink{lineout.NewSink(io.MultiWriter(opt.Out, logFile))},
-		par:     opt.Parallel,
-		walk:    opt.snapshot,
-		hide:    opt.Hide,
+		eng:      eng,
+		ws:       ws,
+		sources:  sources,
+		sink:     sink{lineout.NewSink(io.MultiWriter(prog.wrap(opt.Out), logFile))},
+		progress: prog,
+		par:      opt.Parallel,
+		walk:     opt.snapshot,
+		hide:     opt.Hide,
 
 		toolVersion:   opt.ToolVersion,
 		duckdbVersion: opt.DuckDBVersion,
@@ -259,6 +269,8 @@ type run struct {
 	walk    func(*workspace.Workspace) (workspace.Snapshot, error)
 	hide    []string // Options.Hide
 
+	progress *progress // nil without Options.Progress
+
 	// For the Parquet metadata, see tagParquet.
 	toolVersion   string
 	duckdbVersion string
@@ -282,6 +294,7 @@ func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (
 			r.sink.logf("stage %d: snapshot of data/ failed: %v", st.Num, err)
 		}
 	}
+	stopProgress := r.watchProgress(st.Num, sr.Start, before)
 
 	sr.Scripts = make([]ScriptReport, len(st.Scripts))
 	var stop atomic.Bool
@@ -330,6 +343,7 @@ func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (
 			sr.Status = StatusFailed
 		}
 	}
+	stopProgress()
 	sr.End = time.Now()
 	// DataChanges is nil, not empty, when a snapshot failed: the report
 	// then says null, and the log must not claim zero changes.
@@ -376,6 +390,20 @@ func (r *run) script(ctx context.Context, s workspace.Script) ScriptReport {
 	r.sink.logf("%s %s (exit %d) in %s", res.Status, s.Path, res.ExitCode,
 		res.End.Sub(res.Start).Round(time.Millisecond))
 	return res
+}
+
+// watchProgress starts the progress line for a stage, measured against
+// before. The returned func stops it and clears the line.
+func (r *run) watchProgress(stage int, start time.Time, before *dataSnap) (stop func()) {
+	if r.progress == nil {
+		return func() {}
+	}
+	var baseline workspace.Snapshot
+	if before != nil {
+		baseline = before.files
+	}
+	walk := func() (workspace.Snapshot, error) { return r.walk(r.ws) }
+	return r.progress.watch(stage, start, baseline, walk)
 }
 
 // hider hides the literals of the sources file, read now, and the secret

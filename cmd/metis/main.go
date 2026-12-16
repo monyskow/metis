@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 
+	"golang.org/x/term"
+
 	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/runner"
 	"github.com/monyskow/metis/internal/workspace"
@@ -152,6 +154,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Stages:   only,
 		Paths:    paths,
 		Out:      stdout,
+		Progress: progressOut(stderr),
 	}
 	// Arguments first: a bad one exits 2 even on a machine without DuckDB.
 	if err := runner.Validate(ws, opt); err != nil {
@@ -187,6 +190,17 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "metis: %v\n", err)
 	}
 	return runExit(rep, err)
+}
+
+// progressOut returns where metis run draws its progress line: stderr when
+// it is a terminal, nil otherwise. A scheduled job or a pipe reading stderr
+// must not get the "\r"-redrawn line.
+func progressOut(stderr io.Writer) io.Writer {
+	f, ok := stderr.(*os.File)
+	if !ok || !term.IsTerminal(int(f.Fd())) {
+		return nil
+	}
+	return f
 }
 
 var childrenOnce sync.Once
