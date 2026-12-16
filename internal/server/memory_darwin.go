@@ -40,8 +40,8 @@ func processMemory(pid int) (uint64, error) {
 	return ri.physFootprint, nil
 }
 
-// PhysicalMemory returns the machine's RAM in bytes.
-func PhysicalMemory() (uint64, error) {
+// TotalMemory returns the machine's RAM in bytes.
+func TotalMemory() (uint64, error) {
 	n, err := unix.SysctlUint64("hw.memsize")
 	if err != nil {
 		return 0, fmt.Errorf("sysctl hw.memsize: %w", err)

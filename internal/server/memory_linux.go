@@ -41,12 +41,21 @@ func processMemory(pid int) (uint64, error) {
 	return total, nil
 }
 
-// PhysicalMemory returns the machine's RAM in bytes. A container's memory
-// limit (cgroup) is not taken into account.
-func PhysicalMemory() (uint64, error) {
+// TotalMemory returns the memory metis may use, in bytes: the machine's
+// RAM, or the memory limit of its cgroup (a container's limit) when that is
+// lower, as DuckDB's own default memory_limit does.
+func TotalMemory() (uint64, error) {
 	var info unix.Sysinfo_t
 	if err := unix.Sysinfo(&info); err != nil {
 		return 0, fmt.Errorf("sysinfo: %w", err)
 	}
-	return uint64(info.Totalram) * uint64(info.Unit), nil
+	ram := uint64(info.Totalram) * uint64(info.Unit)
+	limit, err := cgroupMemoryLimit("/")
+	if err != nil {
+		return 0, err
+	}
+	if limit != 0 && limit < ram {
+		return limit, nil
+	}
+	return ram, nil
 }

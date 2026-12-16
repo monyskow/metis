@@ -61,8 +61,8 @@ func processMemory(pid int) (uint64, error) {
 	return uint64(c.pagefileUsage), nil
 }
 
-// PhysicalMemory returns the machine's RAM in bytes.
-func PhysicalMemory() (uint64, error) {
+// TotalMemory returns the machine's RAM in bytes.
+func TotalMemory() (uint64, error) {
 	var m memoryStatusEx
 	m.length = uint32(unsafe.Sizeof(m))
 	r, _, err := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&m)))

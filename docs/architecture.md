@@ -792,9 +792,15 @@ Scheduler or with redirected stdin it never waits.
      file.
 
    The limit is `-max-memory` (DuckDB's units: `8GB` = 8·10⁹, `8GiB` =
-   8·2³⁰; at least 100MB), by default 80% of the physical RAM
-   (`hw.memsize`, `sysinfo`, `GlobalMemoryStatusEx`; a container's cgroup
-   limit is not read); `-max-memory 0` turns it off. DuckDB's own default
+   8·2³⁰; at least 100MB), by default 80% of the RAM
+   (`hw.memsize`, `sysinfo`, `GlobalMemoryStatusEx`); `-max-memory 0`
+   turns it off. On Linux "RAM" is the cgroup memory limit when that is
+   lower, as DuckDB's own default does, so a container gets its own limit
+   and not the host's: `server.TotalMemory` reads `/proc/self/cgroup`, then
+   `memory.max` (cgroup v2) or else `memory.limit_in_bytes` (v1) of the
+   process's cgroup and its parents, the lowest wins. `max` and values from
+   2⁶² up count as no limit; missing files too; an unreadable limit turns
+   the watchdog off with a warning. DuckDB's own default
    `memory_limit` is also 80% of the RAM, so a big join would reach the
    watchdog before DuckDB spilled it. metis therefore sets `memory_limit`
    to 75% of the watchdog limit (60% of the RAM by default) on every start

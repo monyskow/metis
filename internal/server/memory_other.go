@@ -12,5 +12,5 @@ var errMemoryUnsupported = errors.New("reading memory is not supported on " + ru
 // processMemory is not implemented here; the watchdog reports that once.
 func processMemory(int) (uint64, error) { return 0, errMemoryUnsupported }
 
-// PhysicalMemory is not implemented here.
-func PhysicalMemory() (uint64, error) { return 0, errMemoryUnsupported }
+// TotalMemory is not implemented here.
+func TotalMemory() (uint64, error) { return 0, errMemoryUnsupported }

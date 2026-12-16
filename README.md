@@ -402,7 +402,7 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
 | `-sql-after <file>` | Run this file once DuckDB's HTTP server is up, before the UI may send a query, at every start and restart. Repeatable, in order, relative to the current folder. For settings the HTTP server cannot start with, see [Lock file access](#lock-file-access). |
 | `-port <n>` | UI port; without it metis takes a free one. |
 | `-max-rows <n>` | Most rows a UI query may return; default 100000, `0` = no limit. |
-| `-max-memory <size>` | Restart DuckDB when it uses more memory than this, such as `8GB` or `512MB` (KB, MB, GB count in 1000s, KiB, MiB, GiB in 1024s; at least 100MB). Default 80% of the machine's RAM, `0` = never. metis also sets DuckDB's `memory_limit` to 75% of it (60% of the RAM by default), so DuckDB spills big joins and sorts to disk first; `0` leaves `memory_limit` alone. |
+| `-max-memory <size>` | Restart DuckDB when it uses more memory than this, such as `8GB` or `512MB` (KB, MB, GB count in 1000s, KiB, MiB, GiB in 1024s; at least 100MB). Default 80% of the machine's RAM (on Linux the container's cgroup memory limit when lower), `0` = never. metis also sets DuckDB's `memory_limit` to 75% of it (60% of the RAM by default), so DuckDB spills big joins and sorts to disk first; `0` leaves `memory_limit` alone. |
 | `-no-open` | Do not open the browser. |
 
 - The database is in memory unless you pass `-db`: tables you create are

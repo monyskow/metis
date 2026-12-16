@@ -71,7 +71,7 @@ func maxMemory(flag string, out io.Writer) (uint64, error) {
 		}
 		return n, nil
 	}
-	ram, err := server.PhysicalMemory()
+	ram, err := server.TotalMemory()
 	if err != nil {
 		fmt.Fprintf(out, "metis: warning: cannot read the machine's memory size (%v); the memory watchdog is off, set -max-memory to turn it on\n", err)
 		return 0, nil

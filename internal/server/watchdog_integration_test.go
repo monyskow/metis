@@ -19,8 +19,8 @@ import (
 // after a Restart.
 func TestRealMemoryWatchdog(t *testing.T) {
 	eng := realEngine(t)
-	if _, err := server.PhysicalMemory(); err != nil {
-		t.Fatalf("PhysicalMemory: %v", err)
+	if _, err := server.TotalMemory(); err != nil {
+		t.Fatalf("TotalMemory: %v", err)
 	}
 	events := make(chan server.MemoryEvent, 10)
 	const limit = 400 << 20
