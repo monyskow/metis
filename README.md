@@ -711,7 +711,8 @@ serve with SIGTERM and
 expects exit code 0 (on Windows it kills the process tree instead and
 does not check the exit). It fails on any request or resource hint to a
 host other than 127.0.0.1, localhost or [::1], and on any CSP violation.
-Needs Node 22+ and Chrome or Chromium; no npm packages. Run it before a
+Needs Node 22+ and Chrome, Chromium or Edge (Edge only with `-chrome`
+or `CHROME`); no npm packages. Run it before a
 release on each platform. Exit codes: 0 ok, 1 check failed, 2 setup error.
 
 ```sh
@@ -727,10 +728,17 @@ node scripts/check-offline-ui.mjs -inject fetch:https://example.com/   # must fa
 Allowed, and listed in the output: the in-browser engine's fetch of the
 `excel`, `ducklake` and (not every run) `autocomplete` WASM extensions
 from `extensions.duckdb.org` (CSP blocks it), one CSP eval report from `assets/store-*.js` (zod probing
-`Function("")`), and Chrome's own background traffic to a fixed list of
-Google hosts (see `CHROME_BACKGROUND` in the script), which the proxy
-refuses. `fonts.googleapis.com` and the like are not on the list, and a
-page request to any Google host still fails the check.
+`Function("")`), and the browser's own background traffic, which the
+proxies refuse. The UI tab runs in a browser context of its own with its
+own proxy, so the browser's background traffic (update, sign-in,
+telemetry, `edge.microsoft.com`) is told apart from the page's by where it
+comes from, not by host. A probe request first proves that the UI's
+context uses its proxy; if the browser ignores it, the check stops with
+exit code 2. Only the browser's calls to its default search
+engine (`www.google.com`, `www.bing.com`) share the page's context; those
+two hosts are allowed there (see `PROFILE_BACKGROUND` in the script). A
+page request to any outside host, these two included, still fails the
+check.
 
 ### Catalog benchmark
 

@@ -70,9 +70,10 @@ export class CDP {
 
 // newPage opens url in a new tab and returns its session id. pages maps
 // targetId -> sessionId; the caller's Target.attachedToTarget handler
-// fills it.
-export async function newPage(cdp, pages, url) {
-  const { targetId } = await cdp.send("Target.createTarget", { url });
+// fills it. browserContextId, when given, opens the tab in that browser
+// context instead of the default one.
+export async function newPage(cdp, pages, url, browserContextId) {
+  const { targetId } = await cdp.send("Target.createTarget", { url, browserContextId });
   for (const deadline = Date.now() + 10_000; Date.now() < deadline; await sleep(50)) {
     if (pages.has(targetId)) return pages.get(targetId);
   }
