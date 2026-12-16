@@ -547,3 +547,9 @@ node scripts/bench-catalog.mjs -generate duckdb:1000      # or sqlite:N
 node scripts/bench-catalog.mjs -print-tsql 5000 > gen.sql # same tables for SQL Server
 node scripts/bench-catalog.mjs -sources my-sources.sql -db erp
 ```
+
+## License
+
+metis is under the [MIT licence](LICENSE). The parts bundled in the zip
+(DuckDB, its extensions, Duck-UI and others) keep their own licences; the
+zip lists them in `LICENSES/THIRD_PARTY_NOTICES.md`.

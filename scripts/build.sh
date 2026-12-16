@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assemble a metis distribution folder for one platform:
 #   dist/metis-<version>-<platform>/{metis, bin/duckdb, extensions/...,
-#     extension_repositories/, LICENSES/}
+#     extension_repositories/, LICENSE, LICENSES/}
 # and, when mysql_scanner is shipped, its corresponding source as the
 # release asset dist/metis-<version>-mysql_scanner-sources.tar.gz
 # (scripts/lib/sources.sh).
@@ -315,6 +315,8 @@ else
   fi
 fi
 cp trust/query_farm.duckdb_extension.repo.json "$OUT/extension_repositories/"
+# metis's own licence sits at the top of the folder; LICENSES/ is third-party.
+cp LICENSE "$OUT/LICENSE"
 mkdir -p "$OUT/LICENSES"
 while read -r file _; do
   cp "$LICENSE_CACHE/$file" "$OUT/LICENSES/$file"
