@@ -1,16 +1,11 @@
 # Release checklist: clean VMs
 
-The `smoke` job in `.github/workflows/release.yml` checks each zip on a CI
-runner with an empty home and the network cut (see
-[plan.md](plan.md#m4-release-pipeline-2-to-3-days)). A runner is not a
-user's machine: it has developer tools and nothing is downloaded by a
-browser. On Windows the cut is a firewall rule for the programs in the
-zip (`metis.exe`, `bin\duckdb.exe`), not the whole machine: a program
-metis started from elsewhere would still get out. CI checks that serve
-starts only duckdb, but not what doctor and run start.
-So before publishing a draft release, run this by hand once per OS on a
-clean VM: a fresh install with no DuckDB, Go, Node or developer tools, and
-a user that never ran metis.
+The repository has no CI, so this checklist is the only check of the
+zips. Before publishing a release, run it by hand once per OS on a clean
+VM: a fresh install with no DuckDB, Go, Node or developer tools, and a
+user that never ran metis. Cut the network for the whole VM, not only for
+the programs in the zip, so a program metis starts from elsewhere cannot
+get out either.
 
 ## Per OS
 

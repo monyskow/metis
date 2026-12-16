@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test an unzipped metis distribution the way a user on a fresh,
-# offline machine would run it. The caller cuts the network first (see the
-# smoke job in .github/workflows/release.yml); this script checks that the
-# cut holds, then runs doctor, a run of the example workspace, and serve:
+# offline machine would run it. The caller cuts the network first (see
+# docs/release-checklist.md); this script checks that the cut holds, then runs doctor, a run of the example workspace, and serve:
 # in memory, then with -db on a metis.duckdb in SQLite format.
 #
 # Usage: scripts/smoke.sh DIST EXAMPLE WORKDIR
