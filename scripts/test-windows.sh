@@ -11,6 +11,7 @@
 #   METIS_HOME_WINDOWS    folder of a Windows metis build (its bin\duckdb.exe) for the
 #                         real-engine tests, as a path under $HOME; without it they skip.
 #                         Those tests run `go build` in the VM, so Go must be installed there
+#   WINDOWS_TEST_TIMEOUT  timeout of each test binary, like go test's -timeout (default 10m)
 #   WINDOWS_GO_BIN        folder of go.exe in the VM, added to PATH when set; otherwise the VM's
 #                         own PATH is used
 # Exit codes: 0 all tests passed, 1 a test or a setup step failed.
@@ -19,6 +20,7 @@
 set -euo pipefail
 
 readonly vm_name="${WINDOWS_VM:-Windows 11}"
+readonly test_timeout="${WINDOWS_TEST_TIMEOUT:-10m}"
 readonly goarch="${WINDOWS_GOARCH:-amd64}"
 
 die() {
@@ -88,10 +90,19 @@ fi
 # and back fail on a mapped share. So the sources are copied to a local folder of the VM, named
 # after this run, and the test binaries (which stay on the share) run from there. The copy is
 # removed at the end; nothing else in the VM is touched.
-source_on_share=$(to_windows_path "$repo_in_home")
+# Only files that git knows are copied (tracked, and untracked but not ignored): the ignored
+# build/ and spike/ folders are huge. A tracked file deleted in the worktree is skipped.
+source_stage="$out_dir/src"
+mkdir -p "$source_stage"
+git ls-files -z --cached --others --exclude-standard |
+	while IFS= read -r -d '' tracked_file; do
+		[ -e "$tracked_file" ] && printf '%s\0' "$tracked_file"
+	done |
+	rsync -a --from0 --files-from=- ./ "$source_stage/"
+source_on_share=$(to_windows_path "$out_in_home/src")
 work_dir="\$env:TEMP\\metis-check-$(basename "$out_dir")"
 script="$script; \$work=\"$work_dir\""
-script="$script; try { robocopy '$source_on_share' \$work /E /XD '$source_on_share\\dist' '$source_on_share\\.git' '$source_on_share\\.claude' /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$LASTEXITCODE -ge 8) { throw 'copying the sources failed' }"
+script="$script; try { robocopy '$source_on_share' \$work /E /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$LASTEXITCODE -ge 8) { throw 'copying the sources failed' }"
 
 # The engine folder is copied too: DuckDB cannot list directories on the share.
 if [ -n "${metis_home_on_share:-}" ]; then
@@ -107,7 +118,7 @@ while IFS= read -r line; do
 	exe_in_home="$out_in_home/$(basename "$test_exe")"
 	package_in_work=${package_dir#"$repo_root"}
 	# Each binary runs from its package folder in the copy, like `go test` does.
-	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; \$ErrorActionPreference='Continue'; \$LASTEXITCODE=\$null; if (Test-Path '$(to_windows_path "$exe_in_home")') { & '$(to_windows_path "$exe_in_home")' } else { Write-Host 'test binary missing'; \$LASTEXITCODE=1 }; \$ErrorActionPreference='Stop'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
+	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; \$ErrorActionPreference='Continue'; \$LASTEXITCODE=\$null; if (Test-Path '$(to_windows_path "$exe_in_home")') { & '$(to_windows_path "$exe_in_home")' '-test.timeout=$test_timeout' } else { Write-Host 'test binary missing'; \$LASTEXITCODE=1 }; \$ErrorActionPreference='Stop'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
 done <<<"$packages"
 script="$script } finally { Set-Location \$env:TEMP; Remove-Item -Recurse -Force \$work, \"\$work.home\" -ErrorAction SilentlyContinue }; exit \$failed"
 

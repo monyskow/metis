@@ -73,15 +73,15 @@ changed_files() {
 
 # has_platform_marker succeeds for a file with a system or architecture suffix in its name
 # (x_windows.go, x_linux_amd64_test.go) or with a //go:build line. Such a file can differ per system.
-# A deleted file is read from the merge base.
+# The file is read as it is now and as it was at the merge base.
 has_platform_marker() {
 	local file=$1
 	[[ $file =~ _(aix|android|darwin|dragonfly|freebsd|illumos|ios|js|linux|netbsd|openbsd|plan9|solaris|wasip1|windows|386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm)(_test)?\.go$ ]] && return 0
-	if [ -e "$file" ]; then
-		grep -q '^//go:build ' "$file"
-	else
-		git show "$merge_base:$file" 2>/dev/null | grep -q '^//go:build '
+	# Both versions count: removing a constraint or a suffix changes where the file is built.
+	if [ -e "$file" ] && grep -q '^//go:build ' "$file"; then
+		return 0
 	fi
+	git show "$merge_base:$file" 2>/dev/null | grep -q '^//go:build '
 }
 
 # files_built_for_os prints the absolute paths of the Go files (tests included) that the Go
