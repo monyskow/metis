@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 )
@@ -34,11 +35,29 @@ const (
 	kvField = 5
 )
 
+// ErrDamaged marks an error from Set after which the file may be left
+// without a valid footer: the write failed and the old footer could not be
+// put back. Test with errors.Is.
+var ErrDamaged = errors.New("file left without a valid footer")
+
+// file is the part of *os.File that set uses, so tests can make writes fail.
+type file interface {
+	io.ReaderAt
+	io.WriterAt
+	Truncate(size int64) error
+	Sync() error
+	Stat() (os.FileInfo, error)
+}
+
 // Set writes pairs into the key-value metadata of the Parquet file at path.
 // Errors from opening the file name it; the others do not.
 // Existing entries with other keys are kept in their order; an entry with
-// the key of a pair is replaced. The file is changed in place: a crash
-// during the write can leave it without a valid footer.
+// the key of a pair is replaced.
+//
+// The file is changed in place. When the write fails (a full disk), Set
+// puts the old footer back and the file stays as it was; only when that
+// fails too does the error match ErrDamaged. A crash or kill during the
+// write can still leave the file without a valid footer.
 func Set(path string, pairs []KeyValue) error {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -53,7 +72,7 @@ func Set(path string, pairs []KeyValue) error {
 	return f.Close()
 }
 
-func set(f *os.File, pairs []KeyValue) error {
+func set(f file, pairs []KeyValue) error {
 	footer, footerStart, err := readFooter(f)
 	if err != nil {
 		return err
@@ -66,17 +85,56 @@ func set(f *os.File, pairs []KeyValue) error {
 	if err != nil {
 		return fmt.Errorf("parse key-value metadata: %w", err)
 	}
-	newFooter := joinFields(fields, merged)
+	oldTail := tailOf(footer)
+	newTail := tailOf(joinFields(fields, merged))
 
-	tail := make([]byte, 0, len(newFooter)+trailerLen)
-	tail = append(tail, newFooter...)
-	tail = binary.LittleEndian.AppendUint32(tail, uint32(len(newFooter)))
-	tail = append(tail, magic...)
+	if err := reserve(f, footerStart, len(oldTail), len(newTail)); err != nil {
+		return err
+	}
+	err = writeTail(f, footerStart, newTail)
+	if err == nil {
+		return nil
+	}
+	if rerr := writeTail(f, footerStart, oldTail); rerr != nil {
+		return fmt.Errorf("%w: %v; putting the old footer back: %v", ErrDamaged, err, rerr)
+	}
+	return fmt.Errorf("%w (old footer put back)", err)
+}
+
+// tailOf returns footer followed by its length and the magic: the bytes
+// from the footer's offset to the end of the file.
+func tailOf(footer []byte) []byte {
+	tail := make([]byte, 0, len(footer)+trailerLen)
+	tail = append(tail, footer...)
+	tail = binary.LittleEndian.AppendUint32(tail, uint32(len(footer)))
+	return append(tail, magic...)
+}
+
+// reserve makes the file long enough for the new tail before the old one is
+// overwritten, by writing zeros past its end: a full disk then fails here,
+// while the old footer is still intact. On error the file is cut back to
+// its old length.
+func reserve(f file, footerStart int64, oldLen, newLen int) error {
+	if newLen <= oldLen {
+		return nil
+	}
+	end := footerStart + int64(oldLen)
+	_, err := f.WriteAt(make([]byte, newLen-oldLen), end)
+	if err == nil {
+		return nil
+	}
+	if terr := f.Truncate(end); terr != nil {
+		return fmt.Errorf("%w: %v; cutting the file back: %v", ErrDamaged, err, terr)
+	}
+	return err
+}
+
+// writeTail writes tail at footerStart and ends the file after it: the new
+// footer can be shorter than the old one.
+func writeTail(f file, footerStart int64, tail []byte) error {
 	if _, err := f.WriteAt(tail, footerStart); err != nil {
 		return err
 	}
-	// The new footer can be shorter, when a long metis value is replaced
-	// by a shorter one.
 	if err := f.Truncate(footerStart + int64(len(tail))); err != nil {
 		return err
 	}
@@ -84,7 +142,7 @@ func set(f *os.File, pairs []KeyValue) error {
 }
 
 // readFooter returns the footer bytes and the offset where they start.
-func readFooter(f *os.File) ([]byte, int64, error) {
+func readFooter(f file) ([]byte, int64, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, 0, err

@@ -183,17 +183,25 @@ SET extension_directories = ['<tool>/extensions']; ...   -- offline settings, se
   per stage and metis does not parse SQL. The text goes through
   `redact.Hider.Text`: the string literals of the sources file and the
   secret values become `<hidden>` anywhere in it, stricter than the log,
-  which hides literals only between the markers. Package
+  which hides literals only between the markers. The sources file is read
+  when the stage starts and again when tagging, and the literals of both
+  reads are hidden, since a script may rewrite it. Package
   `internal/parquetkv` rewrites only the footer (Thrift compact
   `FileMetaData`) in place: every field but `key_value_metadata` (5) is
   copied byte for byte, existing keys stay, `metis.*` keys are replaced.
   Data pages are not read, so the cost does not depend on the file size.
-  A crash during the write can leave the file without a valid footer;
-  writing a copy and renaming it would read and write the whole file.
+  When the new footer is longer, the file is first extended with zeros,
+  so a full disk fails before the old footer is touched. A failed write
+  puts the old footer back; if that fails too (`parquetkv.ErrDamaged`)
+  the stage becomes `failed`. A crash or kill during the write can still
+  leave the file without a valid footer; writing a copy and renaming it
+  would read and write the whole file. Once the run is cancelled, no
+  further file is tagged.
   Encrypted footers (`PARE`) are left alone. The tagged files' size, mtime
   and racy hash are updated in the stage's snapshot and its
   `data_changes`, so the next stage does not report the rewrite. A file
-  that cannot be tagged is logged; the stage stays `ok`.
+  that cannot be tagged is logged; the stage stays `ok` unless the file
+  may be damaged (above).
 - Ordering: scripts are grouped by numeric prefix. Stages run in order.
   Scripts inside a stage run concurrently, up to `--parallel` (default:
   number of CPUs, capped at 4). After a failure no new script starts;
@@ -284,6 +292,7 @@ stage <n>: snapshot of data/ failed: <error>
 <path>: Parquet metadata not written: <error>     <path> relative to the workspace
 stage <n>: Parquet metadata not written: <error>  a script of the stage could not be read
 <path>: stat after writing Parquet metadata: <error>
+stage <n>: Parquet metadata stopped: <error>       the run was cancelled while tagging
 stage <n> <status> in <duration>, <n> data file(s) changed
 stage <n> <status> in <duration>, data changes not measured     a snapshot failed
 run <run id> <status> in <duration>, report logs/<run id>.json

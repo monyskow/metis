@@ -270,6 +270,9 @@ type run struct {
 func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (StageReport, *dataSnap) {
 	sr := StageReport{Stage: st.Num, Status: StatusOK, Start: time.Now()}
 	r.sink.logf("stage %d: %d script(s)", st.Num, len(st.Scripts))
+	// Read the sources file before the scripts can change it, so its
+	// literals at this point are hidden in the Parquet metadata too.
+	stageHider := r.hider()
 
 	if before == nil {
 		var err error
@@ -323,7 +326,9 @@ func (r *run) stage(ctx context.Context, st workspace.Stage, before *dataSnap) (
 	// Only a stage that ended ok: a failed script may have left a file
 	// half written.
 	if sr.Status == StatusOK && sr.DataChanges != nil {
-		r.tagParquet(ctx, st, sr.DataChanges, after)
+		if r.tagParquet(ctx, st, stageHider, sr.DataChanges, after) {
+			sr.Status = StatusFailed
+		}
 	}
 	sr.End = time.Now()
 	// DataChanges is nil, not empty, when a snapshot failed: the report

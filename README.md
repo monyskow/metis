@@ -161,12 +161,14 @@ FROM parquet_kv_metadata('data/raw/orders.parquet');
 ```
 
 metis rewrites only the footer at the end of the file, in place, so this is
-fast even for big files. If metis is killed during that short write, the
-file can be left unreadable; run the stage again. Files outside `data/`,
+fast even for big files. When that write fails (a full disk), metis puts
+the old footer back. If metis is killed during that short write, or the
+old footer cannot be put back, the file can be left unreadable: run the
+stage again. In the second case the stage fails. Files outside `data/`,
 files of a failed or cancelled stage and encrypted Parquet files get no
-metadata. A file that cannot get it is named in the log
-(`<path>: Parquet metadata not written: <error>`), and the run still
-succeeds.
+metadata. After CTRL+C metis stops tagging. A file that cannot get it is
+named in the log (`<path>: Parquet metadata not written: <error>`), and
+the run still succeeds.
 
 ### Credentials
 

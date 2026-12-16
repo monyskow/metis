@@ -201,6 +201,27 @@ func New(files ...File) *Hider {
 	return h
 }
 
+// With adds the literals and values of o to h, so text is hidden when
+// either would hide it: for files read at two moments, which may have
+// changed in between. It returns h.
+func (h *Hider) With(o *Hider) *Hider {
+	for label, lits := range o.literals {
+		seen := map[string]bool{}
+		for _, l := range h.literals[label] {
+			seen[l] = true
+		}
+		for _, l := range lits {
+			seen[l] = true
+		}
+		h.literals[label] = sorted(seen)
+	}
+	values := make([]string, 0, len(o.values))
+	for _, p := range o.values {
+		values = append(values, p.s)
+	}
+	return h.WithValues(values...)
+}
+
 // Text returns s with the values of WithValues and the string literals of
 // every file of New replaced by Hidden, wherever they are: no markers are
 // involved. It is for text that leaves the workspace in another form, such

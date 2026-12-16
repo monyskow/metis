@@ -3,11 +3,13 @@ package parquetkv
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The files in testdata were written by DuckDB 2.0.1:
@@ -209,5 +211,101 @@ func TestSetReadByDuckDB(t *testing.T) {
 	}
 	if got := strings.TrimSpace(string(out)); got != "42,metis.query=it's,metis.version=old,owner=team-a" {
 		t.Fatalf("duckdb says %q", got)
+	}
+}
+
+// memFile is a file in memory whose writes and truncates fail on demand.
+type memFile struct {
+	b             []byte
+	writes        int          // WriteAt calls so far
+	failWrite     map[int]bool // fail the n-th WriteAt, counting from 1
+	failTruncates bool
+}
+
+func (m *memFile) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(m.b)) {
+		return 0, errShort
+	}
+	n := copy(p, m.b[off:])
+	if n < len(p) {
+		return n, errShort
+	}
+	return n, nil
+}
+
+// WriteAt writes half of p before it fails, like a disk that fills up.
+func (m *memFile) WriteAt(p []byte, off int64) (int, error) {
+	m.writes++
+	if m.failWrite[m.writes] {
+		p = p[:len(p)/2]
+	}
+	if end := int(off) + len(p); end > len(m.b) {
+		m.b = append(m.b, make([]byte, end-len(m.b))...)
+	}
+	copy(m.b[off:], p)
+	if m.failWrite[m.writes] {
+		return len(p), errors.New("no space left on device")
+	}
+	return len(p), nil
+}
+
+func (m *memFile) Truncate(size int64) error {
+	if m.failTruncates {
+		return errors.New("truncate failed")
+	}
+	if int(size) <= len(m.b) {
+		m.b = m.b[:size]
+		return nil
+	}
+	m.b = append(m.b, make([]byte, int(size)-len(m.b))...)
+	return nil
+}
+
+func (m *memFile) Sync() error { return nil }
+
+func (m *memFile) Stat() (os.FileInfo, error) { return memInfo(len(m.b)), nil }
+
+// memInfo is the FileInfo of a memFile; only Size is used.
+type memInfo int64
+
+func (i memInfo) Name() string       { return "mem" }
+func (i memInfo) Size() int64        { return int64(i) }
+func (i memInfo) Mode() os.FileMode  { return 0o644 }
+func (i memInfo) ModTime() time.Time { return time.Time{} }
+func (i memInfo) IsDir() bool        { return false }
+func (i memInfo) Sys() any           { return nil }
+
+func TestSetFailedWriteLeavesFileAsItWas(t *testing.T) {
+	orig, err := os.ReadFile(filepath.Join("testdata", "with-kv.parquet"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := []KeyValue{{"metis.query", strings.Repeat("q", 500)}}
+	for _, tt := range []struct {
+		name          string
+		failWrite     map[int]bool
+		failTruncates bool
+		damaged       bool
+	}{
+		// Write 1 reserves space past the end, write 2 is the new
+		// footer, write 3 puts the old footer back.
+		{name: "reserve fails", failWrite: map[int]bool{1: true}},
+		{name: "new footer fails", failWrite: map[int]bool{2: true}},
+		{name: "new footer and restore fail", failWrite: map[int]bool{2: true, 3: true}, damaged: true},
+		{name: "reserve and cut back fail", failWrite: map[int]bool{1: true}, failTruncates: true, damaged: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &memFile{b: bytes.Clone(orig), failWrite: tt.failWrite, failTruncates: tt.failTruncates}
+			err := set(m, pairs)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			if got := errors.Is(err, ErrDamaged); got != tt.damaged {
+				t.Fatalf("errors.Is(ErrDamaged) = %v, want %v: %v", got, tt.damaged, err)
+			}
+			if !tt.damaged && !bytes.Equal(m.b, orig) {
+				t.Fatalf("file changed after %v", err)
+			}
+		})
 	}
 }
