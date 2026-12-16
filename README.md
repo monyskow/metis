@@ -38,20 +38,15 @@ are not verified and goes on.
 
 ## Releases
 
-[.github/workflows/release.yml](.github/workflows/release.yml) builds
-linux_amd64, linux_arm64, osx_arm64 and windows_amd64, each on its own
-runner. Every job runs `metis doctor`, `metis run` on examples/shop, the
-tests against the real DuckDB and the offline UI check, then zips the
-folder. A second job per platform unzips that zip with a fresh, empty
-home and the network cut off, and runs `metis doctor`, examples/shop and
-`metis serve` from it ([scripts/smoke.sh](scripts/smoke.sh)). Before a
-release, the same is done by hand on clean VMs:
-[docs/release-checklist.md](docs/release-checklist.md). There is no
-build for Intel Macs (osx_amd64) or Windows on Arm: the SQL Server
-extension has no upstream build for them. A tag `v*`
-publishes the zips and `SHA256SUMS` as a draft
-[GitHub release](https://github.com/monyskow/metis/releases); pull
-requests keep them as workflow artifacts.
+The repository has no CI. Releases are built locally with
+`scripts/build.sh` for linux_amd64, linux_arm64, osx_arm64 and
+windows_amd64, and each zip is checked by hand on a clean VM:
+[docs/release-checklist.md](docs/release-checklist.md).
+[scripts/smoke.sh](scripts/smoke.sh) runs `metis doctor`, examples/shop
+and `metis serve` from an unzipped folder. There is no build for Intel
+Macs (osx_amd64) or Windows on Arm: the SQL Server extension has no
+upstream build for them. The zips and `SHA256SUMS` are published as a
+[GitHub release](https://github.com/monyskow/metis/releases).
 
 Download `metis-<version>-<platform>.zip` and `SHA256SUMS`, then check
 and unzip. Linux and macOS:
@@ -508,8 +503,8 @@ serve with SIGTERM and
 expects exit code 0 (on Windows it kills the process tree instead and
 does not check the exit). It fails on any request or resource hint to a
 host other than 127.0.0.1, localhost or [::1], and on any CSP violation.
-Needs Node 22+ and Chrome or Chromium; no npm packages. CI runs it on
-linux_amd64, and the release workflow on all four platforms. Exit codes: 0 ok, 1 check failed, 2 setup error.
+Needs Node 22+ and Chrome or Chromium; no npm packages. Run it before a
+release on each platform. Exit codes: 0 ok, 1 check failed, 2 setup error.
 
 ```sh
 scripts/build.sh

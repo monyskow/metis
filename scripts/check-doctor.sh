@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Check the output of `metis doctor` from a distribution: the UI is
 # embedded, the platform is the expected one, all six bundled extensions
-# load, and the Query.Farm trust file is there. Used by the build and smoke
-# jobs in release.yml.
+# load, and the Query.Farm trust file is there. Run it by hand on a built
+# distribution.
 # Usage: scripts/check-doctor.sh FILE PLATFORM
 set -euo pipefail
 

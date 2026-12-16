@@ -191,7 +191,7 @@ the user's job: two scripts with different `WHERE` clauses in the same stage.
 Exit codes, the log line format and the JSON report are frozen: cron jobs,
 scheduled tasks and scripts that read the report depend on them. This
 section is the one place they are described; the README links here. Tests
-pin them, so an accidental change fails CI:
+pin them, so an accidental change fails `go test`:
 
 | Test | Pins |
 |---|---|
