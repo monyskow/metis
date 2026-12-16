@@ -223,3 +223,26 @@ func TestRunExit(t *testing.T) {
 		})
 	}
 }
+
+// Scheduled jobs and pipes read stderr: they must not get the progress line.
+func TestProgressOutOnlyOnTerminal(t *testing.T) {
+	if got := progressOut(&bytes.Buffer{}); got != nil {
+		t.Errorf("progressOut(buffer) = %v, want nil", got)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(); _ = w.Close() }()
+	if got := progressOut(w); got != nil {
+		t.Errorf("progressOut(pipe) = %v, want nil", got)
+	}
+	f, err := os.Create(filepath.Join(t.TempDir(), "stderr.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if got := progressOut(f); got != nil {
+		t.Errorf("progressOut(file) = %v, want nil", got)
+	}
+}
