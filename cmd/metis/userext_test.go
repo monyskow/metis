@@ -123,3 +123,27 @@ func TestDoctorUserExtensionOK(t *testing.T) {
 	run(context.Background(), []string{"doctor", "-w", dir}, &stdout, &stderr)
 	wantLine(t, stdout.String(), "    "+filepath.ToSlash(rel)+" ok\n")
 }
+
+// Only a copy of a shipped extension is a note, not a problem: doctor
+// still exits 0 for it.
+func TestDoctorUserExtensionNotUsedIsNotAProblem(t *testing.T) {
+	eng := realEngine(t)
+	t.Setenv(engine.HomeEnv, eng.Home)
+	ctx := context.Background()
+	ver, err := eng.Version(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plat, err := eng.Platform(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "extensions"), ver+"/"+plat+"/excel.duckdb_extension")
+	var stdout, stderr strings.Builder
+	code := run(ctx, []string{"doctor", "-w", dir}, &stdout, &stderr)
+	wantLine(t, stdout.String(), "excel.duckdb_extension not used: metis ships its own excel\n")
+	if code != exitOK {
+		t.Errorf("exit %d, want %d\n%s", code, exitOK, &stdout)
+	}
+}

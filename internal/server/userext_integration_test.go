@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,4 +40,27 @@ func TestRealServeLoadsUserExtension(t *testing.T) {
 			t.Errorf("%s = %q, want %q", setting, got, want)
 		}
 	}
+}
+
+// A changed file in the workspace's extensions/ folder is refused by LOAD
+// through the API.
+func TestRealServeRefusesChangedUserExtension(t *testing.T) {
+	eng := realEngine(t)
+	ws := realWS(t, "")
+	eng.UserExtDir = filepath.Join(ws.Root, workspace.ExtensionsDir)
+	file := enginetest.InstallByHand(t, eng, eng.UserExtDir, "fts")
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 0xff
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.Start(context.Background(), eng, ws, server.Options{StopTimeout: realStopTimeout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Stop)
+	mustFail(t, s, "LOAD fts")
 }

@@ -87,3 +87,51 @@ func TestRealUserExtensionFolderMissing(t *testing.T) {
 		t.Errorf("%s: %v, want it not to exist", e.UserExtDir, err)
 	}
 }
+
+// The workspace path goes into a SQL string literal: a space and a single
+// quote in it must not break the preamble. A byte changed in the copy makes
+// DuckDB refuse the file's signature, so a hand-edited file never loads.
+func TestRealUserExtensionQuotedPathAndChangedFile(t *testing.T) {
+	e := realEngine(t)
+	e.UserExtDir = filepath.Join(t.TempDir(), "it's my workspace", "extensions")
+	file := enginetest.InstallByHand(t, e, e.UserExtDir, "fts")
+	if err := e.LoadExtension(context.Background(), "fts"); err != nil {
+		t.Fatalf("LOAD fts from a path with a quote and a space: %v", err)
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 0xff
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = e.LoadExtension(context.Background(), "fts")
+	if err == nil || !strings.Contains(err.Error(), "signature") {
+		t.Errorf("LOAD of a changed fts: %v, want a signature error", err)
+	}
+}
+
+// INSTALL stays blocked with the second folder set, and writes nothing
+// into either folder (#103).
+func TestRealUserExtensionInstallIsBlocked(t *testing.T) {
+	e := realEngine(t)
+	e.ExtDir = t.TempDir()
+	cmd := e.Command(context.Background(), "", "-list", "-noheader")
+	cmd.Stdin = strings.NewReader(e.Preamble(t.TempDir()) + "INSTALL fts;\n")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "Could not establish connection") {
+		t.Fatalf("INSTALL: %v, want the connection error\n%s", err, out)
+	}
+	for _, dir := range []string{e.ExtDir, e.UserExtDir} {
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				t.Errorf("INSTALL wrote %s", p)
+			}
+			return err
+		})
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+}
