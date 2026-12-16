@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,9 @@ type superviseRun struct {
 	died   chan error
 	keys   chan struct{}
 	memory chan server.MemoryEvent
+	over   chan server.MemoryEvent
+	idle   atomic.Bool  // the fake UI runs no query
+	later  atomic.Int64 // added to the clock, in nanoseconds
 	out    *syncBuffer
 	cancel context.CancelFunc
 	code   chan int
@@ -98,6 +102,7 @@ func startSupervise(t *testing.T, withKeys bool) *superviseRun {
 		died:   make(chan error, 1),
 		keys:   make(chan struct{}),
 		memory: make(chan server.MemoryEvent),
+		over:   make(chan server.MemoryEvent),
 		out:    &syncBuffer{},
 		cancel: cancel,
 		code:   make(chan int, 1),
@@ -107,14 +112,22 @@ func startSupervise(t *testing.T, withKeys bool) *superviseRun {
 		keys = nil
 	}
 	go func() {
-		r.code <- supervise(ctx, r.eng, r.served, r.died, keys, memoryAlerts{r.memory, r.running}, r.out)
+		r.code <- supervise(ctx, r.eng, r.served, r.died, keys, memoryAlerts{events: r.memory, over: r.over, running: r.running, now: r.now}, r.out)
 	}()
 	t.Cleanup(cancel)
 	return r
 }
 
-// running is the query the fake UI runs.
-func (r *superviseRun) running() []string { return []string{"SELECT big FROM wide"} }
+// running is the query the fake UI runs, unless idle.
+func (r *superviseRun) running() []string {
+	if r.idle.Load() {
+		return nil
+	}
+	return []string{"SELECT big FROM wide"}
+}
+
+// now is the clock, moved on by later.
+func (r *superviseRun) now() time.Time { return time.Now().Add(time.Duration(r.later.Load())) }
 
 func (r *superviseRun) exitCode(t *testing.T) int {
 	t.Helper()
@@ -232,12 +245,12 @@ func TestSuperviseStopDuringRestart(t *testing.T) {
 func TestSuperviseMemoryOver(t *testing.T) {
 	for _, withKeys := range []bool{true, false} {
 		r := startSupervise(t, withKeys)
-		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
+		r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
 		<-r.eng.started
 		r.out.waitFor(t, "DuckDB uses 9.0 GB of memory, more than the -max-memory limit of 8.0 GB; restarting it\n")
 		r.out.waitFor(t, "metis: running query: SELECT big FROM wide\n")
 		r.out.waitFor(t, "COPY TO")
-		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
+		r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
 		r.eng.release <- nil
 		r.out.waitFor(t, "engine running again")
 		if n := r.eng.restarts.Load(); n != 1 {
@@ -271,7 +284,7 @@ func TestSuperviseMemoryWarning(t *testing.T) {
 // crash does: nobody could bring the engine back.
 func TestSuperviseMemoryRestartFails(t *testing.T) {
 	r := startSupervise(t, false)
-	r.memory <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
+	r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
 	<-r.eng.started
 	r.eng.release <- errors.New("sources.sql failed (exit status 1)")
 	if c := r.exitCode(t); c != exitFailed {
@@ -293,10 +306,10 @@ func TestSuperviseMemoryOverDuringRestart(t *testing.T) {
 		r := startSupervise(t, true)
 		r.keys <- struct{}{}
 		<-r.eng.started
-		r.memory <- over(1)
+		r.over <- over(1)
 		r.eng.release <- nil
 		r.out.waitFor(t, "engine running again")
-		r.memory <- over(1)  // late, the engine is 2 now
+		r.over <- over(1)    // late, the engine is 2 now
 		r.keys <- struct{}{} // a second restart proves the loop has moved on
 		<-r.eng.started
 		r.eng.release <- nil
@@ -313,7 +326,7 @@ func TestSuperviseMemoryOverDuringRestart(t *testing.T) {
 		r := startSupervise(t, true)
 		r.keys <- struct{}{}
 		<-r.eng.started
-		r.memory <- over(2) // the new engine, up but not yet reported
+		r.over <- over(2) // the new engine, up but not yet reported
 		r.eng.release <- nil
 		<-r.eng.started
 		r.out.waitFor(t, "more than the -max-memory limit")
@@ -324,6 +337,88 @@ func TestSuperviseMemoryOverDuringRestart(t *testing.T) {
 			t.Errorf("%d restarts, want 2", n)
 		}
 	})
+}
+
+// An engine that goes over the limit soon after it started, with no UI
+// query running, is not restarted: its startup data is what fills it, and
+// a restart would end the same way. With a terminal r retries; without one
+// metis exits 1. Later on the same engine is restarted.
+func TestSuperviseMemoryLoop(t *testing.T) {
+	ev := server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
+	t.Run("with a terminal", func(t *testing.T) {
+		r := startSupervise(t, true)
+		r.idle.Store(true)
+		r.over <- ev
+		r.out.waitFor(t, "type r and Enter to try again")
+		r.out.waitFor(t, "raise -max-memory")
+		r.keys <- struct{}{}
+		<-r.eng.started
+		r.eng.release <- nil
+		r.out.waitFor(t, "engine running again")
+		r.cancel()
+		r.exitCode(t)
+		if n := r.eng.restarts.Load(); n != 1 {
+			t.Errorf("%d restarts, want 1 (the key)", n)
+		}
+	})
+	t.Run("without a terminal", func(t *testing.T) {
+		r := startSupervise(t, false)
+		r.idle.Store(true)
+		r.over <- ev
+		if c := r.exitCode(t); c != exitFailed {
+			t.Errorf("code = %d, want %d", c, exitFailed)
+		}
+		if n := r.eng.restarts.Load(); n != 0 {
+			t.Errorf("%d restarts, want 0", n)
+		}
+	})
+	t.Run("after the window", func(t *testing.T) {
+		r := startSupervise(t, false)
+		r.idle.Store(true)
+		// Taken by the loop, so it has read the clock for its start.
+		r.memory <- server.MemoryEvent{Kind: server.MemoryWarning, Used: 5e9, Limit: 8e9}
+		r.later.Store(int64(memoryLoopWindow + time.Second))
+		r.over <- ev
+		<-r.eng.started
+		r.eng.release <- nil
+		r.out.waitFor(t, "engine running again")
+		r.cancel()
+		r.exitCode(t)
+	})
+}
+
+// A restart whose engine went over the limit while starting is the same
+// loop: no retry on its own, exit 1 without a terminal.
+func TestSuperviseRestartOverMemory(t *testing.T) {
+	for _, withKeys := range []bool{true, false} {
+		r := startSupervise(t, withKeys)
+		r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
+		<-r.eng.started
+		r.eng.release <- fmt.Errorf("%w: 9000 MB used, limit 8000 MB", server.ErrOverMemory)
+		r.out.waitFor(t, "needs more memory than -max-memory allows")
+		if !withKeys {
+			if c := r.exitCode(t); c != exitFailed {
+				t.Errorf("code = %d, want %d", c, exitFailed)
+			}
+			continue
+		}
+		r.out.waitFor(t, "type r and Enter to try again")
+		r.cancel()
+		if c := r.exitCode(t); c != exitOK {
+			t.Errorf("code = %d", c)
+		}
+	}
+}
+
+// sendOver never blocks and keeps the newest event.
+func TestSendOver(t *testing.T) {
+	ch := make(chan server.MemoryEvent, 1)
+	for pid := 1; pid <= 3; pid++ {
+		sendOver(ch, server.MemoryEvent{Kind: server.MemoryOver, PID: pid})
+	}
+	if ev := <-ch; ev.PID != 3 {
+		t.Errorf("got the event of pid %d, want 3", ev.PID)
+	}
 }
 
 func TestReadRestartKeyErrors(t *testing.T) {

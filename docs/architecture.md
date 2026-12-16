@@ -214,7 +214,7 @@ The same for every command.
 | Code | Meaning | When |
 |---|---|---|
 | 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `secret`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
-| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file, a `-sql` or a `-sql-after` file, or a `-db` file DuckDB cannot open), the engine died, or a restart for memory failed, with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file, a `-sql` or a `-sql-after` file, or a `-db` file DuckDB cannot open), the engine died, or a restart for memory failed or was not done because the startup data is over `-max-memory`, with no terminal to restart it, the startup data over `-max-memory` at the first start, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
 | 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port`, `-max-rows` or `-max-memory`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `run` and `serve`: a stored secret that cannot be decrypted (set by another user, on another machine or another system), a `secrets.json` that is not a valid secrets file. `secret`: a bad name, an empty value, two different values typed, `rm` of a name not stored. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` or `-sql-after` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
 | 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
@@ -804,15 +804,36 @@ Scheduler or with redirected stdin it never waits.
    banner shows both values (`memory  restart above 41.2 GB, DuckDB
    memory_limit 30.9 GB`).
 
-   At 60% of the limit metis prints one warning line, again only after the
-   engine went below 60% (a new engine counts as below). Above the limit
-   the server reports it once per engine process, with its pid, and the
-   supervise loop restarts the engine the same way as `r` (also without a
-   terminal). An event that comes during a restart waits for its end: it
-   restarts the new engine if it is about that one, else it is dropped,
-   as is a late event about an engine that is gone. Without a terminal a
-   failed watchdog restart ends metis with exit 1, as a crash does.
-   Before the restart metis prints the memory and the limit, the `/api/`
+   The watchdog runs from before the first start and also watches an
+   engine while it starts (from its exec, while the sources file and the
+   SQL files run), since that is where big data is loaded. At 60% of the
+   limit metis prints one warning line, again only after the engine went
+   below 60% (a new engine counts as below). Above the limit:
+   - An engine that is still starting is killed by the server, and the
+     start or restart fails with `server.ErrOverMemory` ("engine went over
+     the memory limit while starting: 1318 MB used, limit 419 MB"). metis
+     prints that the data loaded at start needs more memory than
+     `-max-memory` allows, and to raise `-max-memory`, keep big tables on
+     disk with `-db` or check `memory_limit` in `sources.sql`. It does not
+     restart on its own: at the first start metis exits 1; later, without
+     a terminal it exits 1, with one `r` retries.
+   - A running engine is reported once per process, with its pid, on a
+     channel of one slot whose newest event wins, so it is never lost
+     (warnings may be). The supervise loop restarts the engine the same
+     way as `r` (also without a terminal). An event that comes during a
+     restart waits for its end: it restarts the new engine if it is about
+     that one (ready before the restart was reported done), else it is
+     dropped, as is a late event about an engine that is gone.
+   - Restart loop guard: an engine that goes over the limit less than 30 s
+     after it started (or after the supervise loop began), with no UI
+     query in flight, is not restarted; metis prints the same startup
+     message and acts as above. That covers startup data that crossed the
+     limit between the last reading of the start and the first of the
+     running engine.
+   - Without a terminal any failed watchdog restart ends metis with exit 1,
+     as a crash does.
+
+   Before a restart metis prints the memory and the limit, the `/api/`
    queries in flight (oldest first, at most 3, one line of 200
    characters each, non-printable characters shown as `?`; the proxy
    records them only after the origin and UI key checks,

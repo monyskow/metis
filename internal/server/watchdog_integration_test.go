@@ -2,10 +2,12 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,5 +109,58 @@ func TestRealMemoryLimit(t *testing.T) {
 				t.Errorf("after restart: %s, want %s", got, c.want)
 			}
 		})
+	}
+}
+
+// The watchdog watches an engine while it starts: startup data over the
+// limit kills it and fails the start or restart with ErrOverMemory, and
+// OnMemory hears no MemoryOver for it.
+func TestRealMemoryOverWhileStarting(t *testing.T) {
+	eng := realEngine(t)
+	sqlFile := filepath.Join(t.TempDir(), "load.sql")
+	if err := os.WriteFile(sqlFile, []byte("SELECT 1 AS small;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var overs atomic.Int32
+	s, err := server.Start(context.Background(), eng, realWS(t, ""), server.Options{
+		StopTimeout: realStopTimeout,
+		SQL:         []string{sqlFile},
+		MaxMemory:   400 << 20,
+		OnMemory: func(ev server.MemoryEvent) {
+			if ev.Kind == server.MemoryOver {
+				overs.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+
+	// About 2 GB in the in-memory database, loaded on every start.
+	big := "CREATE TABLE big AS SELECT repeat('x', 1000) || i AS x FROM range(2000000) t(i);\n"
+	if err := os.WriteFile(sqlFile, []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Restart(context.Background())
+	if !errors.Is(err, server.ErrOverMemory) {
+		t.Fatalf("restart: %v, want ErrOverMemory", err)
+	}
+	t.Logf("restart: %v", err)
+	if s.Running() {
+		t.Error("engine still running")
+	}
+	if n := overs.Load(); n != 0 {
+		t.Errorf("%d MemoryOver events, want none", n)
+	}
+
+	_, err = server.Start(context.Background(), eng, realWS(t, ""), server.Options{
+		StopTimeout: realStopTimeout,
+		SQL:         []string{sqlFile},
+		MaxMemory:   400 << 20,
+		OnMemory:    func(server.MemoryEvent) {},
+	})
+	if !errors.Is(err, server.ErrOverMemory) {
+		t.Fatalf("start: %v, want ErrOverMemory", err)
 	}
 }

@@ -133,6 +133,9 @@ type Server struct {
 
 	port atomic.Int32
 	cur  atomic.Pointer[process] // the running engine, nil when down; read without mu
+	// starting is the engine being started, from its exec until its start
+	// succeeded or failed, for the memory watchdog.
+	starting atomic.Pointer[process]
 
 	life       context.Context // cancelled by Stop; aborts a pending start
 	cancelLife context.CancelFunc
@@ -212,6 +215,11 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		client:  &http.Client{Transport: NewTransport()},
 	}
 	s.life, s.cancelLife = context.WithCancel(context.Background())
+	// Before the first launch: the sources and SQL files can load the
+	// most data, and they run while the engine starts.
+	if opt.MaxMemory > 0 && opt.OnMemory != nil {
+		go s.watchMemory()
+	}
 	s.mu.Lock()
 	err = s.launchLocked(ctx, opt.Port)
 	s.mu.Unlock()
@@ -220,17 +228,60 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		tmp.remove()
 		return nil, err
 	}
-	if opt.MaxMemory > 0 && opt.OnMemory != nil {
-		go s.watchMemory()
-	}
 	return s, nil
 }
 
-// watchMemory runs the memory watchdog until Stop.
+// ErrOverMemory is wrapped by the error of a Start or Restart whose engine
+// went over Options.MaxMemory before it was ready: the sources file or
+// the SQL files load more data than the limit allows, so starting it
+// again would end the same way.
+var ErrOverMemory = errors.New("engine went over the memory limit while starting")
+
+// watchMemory runs the memory watchdog until Stop. It watches the engine
+// being started too; one that goes over the limit before it is ready is
+// killed here, which fails its start with ErrOverMemory, and OnMemory does
+// not hear of it.
 func (s *Server) watchMemory() {
 	t := time.NewTicker(MemoryInterval)
 	defer t.Stop()
-	watchMemory(s.life, t.C, s.PID, readMemory, s.opt.MaxMemory, s.opt.OnMemory)
+	report := func(ev MemoryEvent) {
+		if ev.Kind == MemoryOver && s.killStarting(ev) {
+			return
+		}
+		s.opt.OnMemory(ev)
+	}
+	watchMemory(s.life, t.C, s.watchedPID, readMemory, s.opt.MaxMemory, report)
+}
+
+// watchedPID returns the process id of the running engine, or of the one
+// being started, 0 when there is none.
+func (s *Server) watchedPID() int {
+	if pid := s.PID(); pid != 0 {
+		return pid
+	}
+	p := s.starting.Load()
+	if p == nil || p.exited() {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
+// killStarting kills the engine being started when ev is about it and it
+// is not ready yet, and reports whether it did.
+func (s *Server) killStarting(ev MemoryEvent) bool {
+	p := s.starting.Load()
+	if p == nil || p.cmd.Process.Pid != ev.PID {
+		return false
+	}
+	p.mu.Lock()
+	if p.ready {
+		p.mu.Unlock()
+		return false
+	}
+	p.overMemory = &ev
+	p.mu.Unlock()
+	p.kill()
+	return true
 }
 
 // PID returns the process id of the running engine, 0 when none runs. A
@@ -603,6 +654,8 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 		pcancel()
 		return nil, fmt.Errorf("start duckdb: %w", err)
 	}
+	s.starting.Store(p)
+	defer s.starting.CompareAndSwap(p, nil)
 	go func() {
 		err := cmd.Wait()
 		// Wait is done copying the output; a last line without a newline
@@ -632,8 +685,9 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	// is still alive and a later exit goes to OnExit, or it already died and
 	// the start fails.
 	p.mu.Lock()
-	if p.exited() {
+	if p.exited() || p.overMemory != nil {
 		p.mu.Unlock()
+		p.kill()
 		return nil, s.startError(p)
 	}
 	p.ready = true
@@ -716,6 +770,12 @@ func (s *Server) ping(ctx context.Context, url, nonce string) (bool, error) {
 // startError explains why the engine exited before its API answered: the
 // step after the last marker it printed.
 func (s *Server) startError(p *process) error {
+	p.mu.Lock()
+	over := p.overMemory
+	p.mu.Unlock()
+	if over != nil {
+		return fmt.Errorf("%w: %d MB used, limit %d MB", ErrOverMemory, over.Used/1e6, over.Limit/1e6)
+	}
 	if strings.Contains(p.stderr.String(), "Failed to start HTTP server") {
 		return errBind
 	}
@@ -786,10 +846,13 @@ type process struct {
 
 	done chan struct{} // closed when Wait returned
 
-	mu       sync.Mutex
-	err      error // Wait's result, valid after done
-	ready    bool  // the start succeeded; a later exit is reported
-	expected bool  // Stop or Restart ended it
+	mu    sync.Mutex
+	err   error // Wait's result, valid after done
+	ready bool  // the start succeeded; a later exit is reported
+	// overMemory is the watchdog's event when it killed the process before
+	// it was ready (see killStarting).
+	overMemory *MemoryEvent
+	expected   bool // Stop or Restart ended it
 }
 
 func (p *process) exited() bool {
