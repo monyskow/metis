@@ -101,6 +101,26 @@ func TestStartHidesSQLFileText(t *testing.T) {
 	assertHiddenAs(t, "restart log", relog.String(), "setup.sql")
 }
 
+// A failing -sql-after file, which runs after httpserve_start, is reported
+// and hidden like a -sql file.
+func TestStartHidesSQLAfterFileText(t *testing.T) {
+	ws := testWS(t, "SELECT 1;\n")
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("lock.sql", []byte(leakySources), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var log syncBuffer
+	_, err := Start(context.Background(), fakeEngine{}, ws, Options{Log: &log, SQLAfter: []string{"lock.sql"}})
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if !strings.HasPrefix(err.Error(), "lock.sql failed") {
+		t.Errorf("error %q does not blame lock.sql", err)
+	}
+	assertHiddenAs(t, "error", err.Error(), "lock.sql")
+	assertHiddenAs(t, "log", log.String(), "lock.sql")
+}
+
 func TestRestartHidesSourcesText(t *testing.T) {
 	ws := testWS(t, "SELECT 1;\n")
 	var log syncBuffer

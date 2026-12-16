@@ -383,6 +383,7 @@ If Windows blocks `metis.exe` from a downloaded zip, unblock it first (see
 metis                           # = metis serve: current folder, in-memory database
 metis -db work.duckdb           # keep tables in a database file
 metis -sql setup.sql -sql views.sql
+metis -sql-after lock.sql       # lock file access once the UI's engine is up
 metis serve -w my-workspace -env prod -port 8080 -no-open
 ```
 
@@ -398,6 +399,7 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
 | `-env <name>` | Run `sources.<name>.sql` instead of `sources.sql`. A folder with only `sources.<name>.sql` files needs `-env`. |
 | `-db <file>` | Open this DuckDB file instead of an in-memory database. Relative to the current folder, created when missing; its folder must exist. |
 | `-sql <file>` | Run this file after the sources file, at every start and restart. Repeatable, run in the order given. Relative to the current folder. |
+| `-sql-after <file>` | Run this file once DuckDB's HTTP server is up, before the UI may send a query, at every start and restart. Repeatable, in order, relative to the current folder. For settings the HTTP server cannot start with, see [Lock file access](#lock-file-access). |
 | `-port <n>` | UI port; without it metis takes a free one. |
 | `-max-rows <n>` | Most rows a UI query may return; default 100000, `0` = no limit. |
 | `-no-open` | Do not open the browser. |
@@ -430,8 +432,8 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   back as `a`, `a_1`, and error messages give line numbers one higher
   (`LINE 2` for your line 1). `metis run` never changes your SQL.
 - A query cannot be cancelled from the UI. Type `r` and Enter in the
-  terminal to restart DuckDB: the running query ends, `sources.sql` and
-  the `-sql` files run again, an in-memory database starts empty, temp
+  terminal to restart DuckDB: the running query ends, `sources.sql`, the
+  `-sql` and the `-sql-after` files run again, an in-memory database starts empty, temp
   tables and `SET` settings are lost.
 - The UI key is new on every start: after restarting metis (not only the
   engine), reload the browser tab.
@@ -465,6 +467,54 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   The filter hides the other schemas from queries too, not only from the
   explorer, so keep it out of `sources.sql`: `metis run` scripts read that
   file and may need every schema.
+
+### Lock file access
+
+By default SQL typed in the UI can read and write every file the user can.
+To let it read only some files, lock DuckDB's file access in a
+`-sql-after` file. It cannot go into `sources.sql` or a `-sql` file: those
+run before DuckDB starts its HTTP server, which refuses to start once
+external access is off.
+
+```sql
+-- lock.sql, used by: metis serve -sql-after lock.sql
+SET memory_limit = '8GB';     -- any other setting goes first: see below
+SET allowed_paths = ['/data/archive/2025.parquet', '/data/archive/2026.parquet'];
+SET allowed_directories = ['/data/lookup/'];
+SET enable_external_access = false;
+SET lock_configuration = true;
+```
+
+The UI then reads the listed files and the files under the listed folders.
+Every other file fails with `Permission Error: Cannot access file ... -
+file system operations are disabled by configuration`, for reads,
+`COPY ... TO` and `ATTACH` alike; `getenv()` fails too.
+`lock_configuration` keeps the UI from turning access back on. The file
+runs again on every restart, and a failing statement in it stops the
+start (exit 1), with its text hidden as for a `-sql` file.
+
+- `allowed_paths` compares whole paths: a glob such as
+  `'/data/archive/*.parquet'` fails even if each file it matches is listed.
+  Use `allowed_directories` for globs over a folder.
+- Views from `sources.sql` read their files when you query them, so those
+  files must be allowed too.
+- No `SET` works from the UI after the lock, also `memory_limit` or
+  `threads`. Put such settings into the same file, before the lock.
+- No extension loads after the lock, also not on its own (autoload). Load
+  what the UI needs in `sources.sql`, for example `LOAD excel;`.
+- DuckDB still spills big sorts and joins into serve's temp folder: the
+  lock does not cover it (checked on DuckDB 2.0.1).
+
+What it does not cover:
+
+- Databases already attached stay as they were: the `-db` file and what
+  `sources.sql` attaches can still be read and written. Attach with
+  `READ_ONLY` when the UI should only read them.
+- `sources.sql`, the `-sql` files and the `-sql-after` file itself run
+  with full access; only SQL from the UI is locked.
+- `metis run` is not locked.
+- It is not a sandbox for the user running metis: they can still read the
+  files with any other program. It limits what SQL in the UI can reach.
 
 ### On a server: SSH tunnel
 

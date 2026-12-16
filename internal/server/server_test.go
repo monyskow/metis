@@ -129,7 +129,8 @@ func TestStartServesAPI(t *testing.T) {
 	want := ".print " + markerSources + "\n" +
 		"SET VARIABLE metis_api_key = '" + s.Token() + "';\n" +
 		"SELECT httpserve_start('127.0.0.1', " + strconv.Itoa(s.Port()) + ", getvariable('metis_api_key')) AS httpserver;\n" +
-		"RESET VARIABLE metis_api_key;\n"
+		"RESET VARIABLE metis_api_key;\n" +
+		".print " + markerServing + "\n"
 	if !strings.HasSuffix(string(got), want) {
 		t.Errorf("stdin after sources:\n%s\nwant suffix:\n%s", got, want)
 	}
@@ -430,6 +431,78 @@ func TestStartSQLFiles(t *testing.T) {
 	}
 	if err := s.Restart(context.Background()); err == nil || !strings.HasPrefix(err.Error(), "a.sql failed") {
 		t.Errorf("restart without a.sql: %v", err)
+	}
+}
+
+// The SQL-after files run after httpserve_start, in the order given, and
+// again on every restart. Start, and Restart, return only once they ran,
+// even though the API answers earlier: until then the /api/ proxy must not
+// forward queries (Running is false).
+func TestStartSQLAfterFiles(t *testing.T) {
+	dir := t.TempDir()
+	order := filepath.Join(dir, "order")
+	ws := testWS(t, "")
+	t.Chdir(dir)
+	const slow = 600 * time.Millisecond
+	if err := os.WriteFile("lock.sql", []byte("-- fake: pids "+order+"\n-- fake: sleep "+slow.String()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("more.sql", []byte("-- fake: pids "+order+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	s := start(t, ws, Options{SQL: []string{"more.sql"}, SQLAfter: []string{"lock.sql", "more.sql"}})
+	if took := time.Since(began); took < slow {
+		t.Errorf("Start returned after %s, before lock.sql ran (%s)", took, slow)
+	}
+	if !s.Running() {
+		t.Error("not running after Start")
+	}
+	in := s.input(1)
+	served := strings.Index(in, ".print "+markerServing+"\n")
+	if served < 0 || served < strings.Index(in, "httpserve_start(") {
+		t.Fatalf("no %q after httpserve_start:\n%s", markerServing, in)
+	}
+	last := served
+	for i, f := range []string{"lock.sql", "more.sql"} {
+		abs := filepath.ToSlash(filepath.Join(dir, f))
+		read := strings.Index(in[last:], "metis: hide begin "+f+"\n.output stderr\n.print metis: hide begin "+f+"\n.output\n.read '"+abs+"'\n")
+		if read < 0 {
+			t.Fatalf("after-file %d (%s) missing, out of order or not between markers:\n%s", i, f, in[served:])
+		}
+		last += read
+		if done := strings.Index(in[last:], ".print "+sqlAfterMarker(i)+"\n"); done < 0 {
+			t.Fatalf("no %q after %s", sqlAfterMarker(i), f)
+		}
+	}
+	if p := pids(t, order); len(p) != 3 {
+		t.Errorf("SQL files ran %d times, want 3", len(p))
+	}
+
+	restarted := make(chan error, 1)
+	go func() { restarted <- s.Restart(context.Background()) }()
+	time.Sleep(slow / 2)
+	if s.Running() {
+		t.Error("running while lock.sql still runs at restart")
+	}
+	if err := <-restarted; err != nil {
+		t.Fatal(err)
+	}
+	if p := pids(t, order); len(p) != 6 {
+		t.Errorf("after restart: %d runs, want 6", len(p))
+	}
+
+	// A failing after-file fails the start and names the file; the
+	// engine, whose API already listened, is gone.
+	if err := os.WriteFile("more.sql", []byte("-- fake: fail 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Restart(context.Background())
+	if err == nil || !strings.HasPrefix(err.Error(), "more.sql failed") || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("restart with a failing more.sql: %v", err)
+	}
+	if s.Running() {
+		t.Error("running after a failed after-file")
 	}
 }
 

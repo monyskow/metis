@@ -98,6 +98,8 @@ func TestServeArgs(t *testing.T) {
 		{name: "sql missing", args: []string{"-w", ws, "-sql", sqlFile, "-sql", missing}, wantCode: exitUsage, wantStderr: "-sql " + missing + " not found"},
 		{name: "sql is a folder", args: []string{"-w", ws, "-sql", ws}, wantCode: exitUsage, wantStderr: "is a folder, want a SQL file"},
 		{name: "sql with a line break", args: []string{"-w", ws, "-sql", "a\nb.sql"}, wantCode: exitUsage, wantStderr: "line break"},
+		{name: "sql-after missing", args: []string{"-w", ws, "-sql-after", missing}, wantCode: exitUsage, wantStderr: "-sql-after " + missing + " not found"},
+		{name: "sql-after with a quote", args: []string{"-w", ws, "-sql-after", "it's.sql"}, wantCode: exitUsage, wantStderr: "-sql-after \"it's.sql\": the path must not contain a quote"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -208,14 +210,14 @@ func TestWarnToolFolder(t *testing.T) {
 }
 
 func TestBanner(t *testing.T) {
-	got := banner("/ws", "", "", nil, "/tmp/metis-serve-1", "http://127.0.0.1:1/")
+	got := banner("/ws", "", "", nil, nil, "/tmp/metis-serve-1", "http://127.0.0.1:1/")
 	want := "workspace  /ws\nsources    none\ndatabase   in memory\ntemp       /tmp/metis-serve-1\nui         http://127.0.0.1:1/\n"
 	if got != want {
 		t.Errorf("banner:\n%s\nwant:\n%s", got, want)
 	}
 	abs, _ := filepath.Abs("x.duckdb")
-	got = banner("/ws", "sources.sql", "x.duckdb", []string{"a.sql", "b.sql"}, "/t", "u")
-	for _, w := range []string{"sources    sources.sql\n", "sql        a.sql\nsql        b.sql\n", "database   " + abs + "\n"} {
+	got = banner("/ws", "sources.sql", "x.duckdb", []string{"a.sql", "b.sql"}, []string{"lock.sql"}, "/t", "u")
+	for _, w := range []string{"sources    sources.sql\n", "sql        a.sql\nsql        b.sql\nsql-after  lock.sql\n", "database   " + abs + "\n"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("banner lacks %q:\n%s", w, got)
 		}
