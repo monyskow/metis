@@ -296,6 +296,32 @@ ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
   run SQL in that DuckDB (a script, or the browser UI of `metis serve`)
   can `SELECT getenv('ERP_PASS')`.
 
+### Windows authentication
+
+On Windows, metis can sign in to SQL Server as the Windows account that
+runs it, with no user or password anywhere. Put `Trusted_Connection=yes`
+in the connection string:
+
+```sql
+LOAD mssql;
+ATTACH 'Server=sql01.corp.example.com,1433;Database=erp;Trusted_Connection=yes' AS erp (TYPE mssql, READ_ONLY);
+```
+
+- The login is the account of the `metis` process: the logged-in user for
+  `metis serve`, the task's account for a scheduled `metis run`. SQL
+  Server needs a login for that account (`CREATE LOGIN [CORP\etl] FROM
+  WINDOWS`).
+- Name the server by its full DNS name, not by an IP address. In a domain
+  Windows signs in with Kerberos, which needs the server's name.
+- Check the sign-in without connecting:
+  `SELECT mssql_winsspi_auth_test('sql01.corp.example.com', 1433);`
+  prints the account and `OK`, or the Windows error.
+- For a server with a self-signed certificate add
+  `TrustServerCertificate=yes` to the connection string.
+- Windows only. On Linux use a SQL login as in [Credentials](#credentials).
+- Tested with a local Windows account against SQL Server on the same
+  machine (NTLM). A domain account with Kerberos is not tested yet (#3).
+
 ### Stored secrets: `metis secret`
 
 Instead of setting the variable yourself, let metis keep the value. The

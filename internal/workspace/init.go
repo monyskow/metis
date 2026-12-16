@@ -25,6 +25,12 @@ var initFiles = map[string]string{
 --     DATABASE 'erp', USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS'));
 -- ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
 
+-- SQL Server on Windows, as the Windows account that runs metis
+-- (see README, Windows authentication):
+-- LOAD mssql;
+-- ATTACH 'Server=host.example.com,1433;Database=erp;Trusted_Connection=yes'
+--     AS erp (TYPE mssql, READ_ONLY);
+
 -- SQLite:
 -- ATTACH 'source/app.sqlite' AS app (TYPE sqlite, READ_ONLY);
 
