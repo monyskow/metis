@@ -1553,8 +1553,10 @@ strict CSP and the response cap described under `metis serve`.
    | `bit` | `BOOLEAN` | |
    | `xml` | `VARCHAR` | |
 
-   Windows authentication: **not tested** (no domain here). Still open
-   (#3).
+   Windows authentication: not tested in this spike (no domain here).
+   Tested later with a local account, see
+   [Windows authentication](#windows-authentication-local-account).
+   A domain account is still open (#3).
 
 Measured on the same machine (SQL Server under x86 emulation):
 
@@ -1565,7 +1567,7 @@ Measured on the same machine (SQL Server under x86 emulation):
 | Offline `LOAD` of all six extensions from `extension_directory` | OK, signature check on |
 
 Still to do for M0: Windows authentication against a domain SQL Server
-(#3). The linux_amd64 and windows_amd64 runs are in the next section.
+(#3); a local account works. The linux_amd64 and windows_amd64 runs are in the next section.
 
 ## Spike results (linux_amd64 and windows_amd64)
 
@@ -1617,7 +1619,7 @@ The run found four bugs, all on Windows and none in the data path: #117,
 | Out of memory with `-max-memory 0` | as documented | partly checked | See [Findings](#findings) |
 | Container memory limit in the banner | OK, cgroup v2 | | `--memory 512m`: `restart above 429 MB, DuckDB memory_limit 322 MB`; `1g`: 858/644 MB; `4g`: 3.4/2.6 GB; `16g` (above the VM) and no limit: 6.7/5.0 GB from the VM's RAM |
 | `go test ./internal/server/ ./internal/uiserver/ ./cmd/metis/` | 6 fail, only under Rosetta | fail: #117, #118 | See [Findings](#findings) |
-| Windows authentication | | not checked | #3, no domain |
+| Windows authentication | not supported | OK, local account (NTLM) | Domain account (Kerberos) still open: #3. See [Windows authentication](#windows-authentication-local-account) |
 
 ### Numbers
 
@@ -1736,11 +1738,37 @@ columns, so those two were read through `mssql_scan` only.
    fixed for #120: the snapshot of `data/` now reads each file's size
    with `os.Lstat`. The metadata write is not changed.
 
+### Windows authentication (local account)
+
+Tested 2026-12-16 on the Parallels Windows 11 ARM64 VM, not domain-joined,
+as the logged-in local account. SQL Server 2025 Developer ran on the same
+VM. metis `5fe072d` windows_amd64 under x64 emulation, mssql from DuckDB
+v2.0.1.
+
+```sql
+LOAD mssql;
+ATTACH 'Server=localhost,1433;Database=master;Trusted_Connection=yes;TrustServerCertificate=yes' AS sqlwin (TYPE mssql, READ_ONLY);
+```
+
+- `mssql_winsspi_auth_test('localhost', 1433)` builds the SSPI token
+  without connecting: `OK: principal=<host>\<user>,
+  spn=MSSQLSvc/localhost:1433, mech=Negotiate`.
+- `metis run`: SQL Server saw the Windows account as `SUSER_SNAME()` and
+  `auth_scheme = NTLM`, the same as `sqlcmd -E`. `mssql_scan` and the
+  attached catalog both worked.
+- The extension asks Windows for the `Negotiate` package, which picks
+  Kerberos in a domain and NTLM otherwise. metis needs no code for it.
+- The extension derives the SPN `MSSQLSvc/<host>:<port>` from the server
+  name and refuses an IP address without a reverse DNS record, so users
+  must name the server by FQDN.
+- Not covered: Kerberos with a domain account, a remote server, and the
+  NTLM fallback against a domain server (#3).
+
 ### Open
 
 | Item | Tracked in |
 |---|---|
-| Windows authentication against a domain SQL Server | #3 |
+| Windows authentication against a domain SQL Server (a local account works) | #3 |
 | Performance on native amd64 hardware | release checklist |
 | A real system-wide out of memory on Windows with `-max-memory 0` | no issue |
 | cgroup v1 memory limits (Docker Desktop runs v2 only) | no issue |

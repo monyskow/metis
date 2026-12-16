@@ -29,7 +29,8 @@ numbers for the mssql dump.
 Status 2026-10-16: done on osx_arm64, verdict go. Results in
 architecture.md, "Spike results (M0)". linux_amd64 and windows_amd64
 repeated 2026-12-16 under emulation (#114, #115), see "Spike results
-(linux_amd64 and windows_amd64)". Open: Windows authentication (#3). If
+(linux_amd64 and windows_amd64)". Windows authentication works with a
+local account (NTLM); open: a domain account (#3). If
 no-go, the fallback decision is between
 dbxlite + official `ui` and an own minimal UI, and M2 is re-planned.
 
@@ -139,7 +140,7 @@ Open: clean shutdown of serve and run on Windows (#37).
 | No mssql build for osx_amd64 and windows_arm64 | Some users excluded | Neither platform is shipped (#18); stated in the platform matrix |
 | httpserver concurrency or multi-statement limits | UI feels slow or breaks on scripts | Measured in M0; UI is for queries, scripts go through `metis run` |
 | Duck-UI config injection outside Docker is awkward | serve is clunky | M0 finds the mechanism; worst case a generated `config.js` or patch kept in the vendored build |
-| Windows auth (SSPI) to SQL Server | Blocks domain-only servers on Windows | Test with a domain account (#3); SQL login is the fallback and the only method on Linux |
+| Windows auth (SSPI) to SQL Server | Blocks domain-only servers on Windows | Works with a local account (NTLM); test with a domain account (#3); SQL login is the fallback and the only method on Linux |
 | Locked-down servers block unsigned binaries | Tool cannot run at all | Ask before M4 whether signing is needed; it changes the release process |
 | DuckDB 2.0 changes the server story | Rework of serve | Integration kept to one package; nothing else depends on httpserver |
 
