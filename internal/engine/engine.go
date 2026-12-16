@@ -108,8 +108,10 @@ func exeSuffix() string {
 // (#103), and DuckDB has no setting that blocks INSTALL but keeps LOAD:
 // allow_community_extensions = false also refuses the shipped mssql. So
 // every download goes through blockedProxy, which nothing can listen on.
-// Nothing metis ships uses HTTP: httpfs is not shipped, and httpserver
-// only listens. SQL can RESET http_proxy unless lock_configuration is on.
+// Nothing metis ships uses HTTP: httpfs is not shipped, httpserver only
+// listens, and mssql's Azure AD token fetch needs an azure secret, which
+// needs the azure extension, also not shipped. SQL can RESET http_proxy
+// unless lock_configuration is on (see docs/architecture.md).
 func (e *Engine) Preamble(tempDir string) string {
 	return fmt.Sprintf(`SET extension_directories = [%s];
 SET autoinstall_known_extensions = false;
