@@ -447,11 +447,14 @@ func TestStartSQLAfterFiles(t *testing.T) {
 	if err := os.WriteFile("lock.sql", []byte("-- fake: pids "+order+"\n-- fake: sleep "+slow.String()+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("more.sql", []byte("-- fake: pids "+order+"\n"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{"more.sql", "late.sql"} {
+		if err := os.WriteFile(f, []byte("-- fake: pids "+order+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
+	var log syncBuffer
 	began := time.Now()
-	s := start(t, ws, Options{SQL: []string{"more.sql"}, SQLAfter: []string{"lock.sql", "more.sql"}})
+	s := start(t, ws, Options{Log: &log, SQL: []string{"more.sql"}, SQLAfter: []string{"lock.sql", "late.sql"}})
 	if took := time.Since(began); took < slow {
 		t.Errorf("Start returned after %s, before lock.sql ran (%s)", took, slow)
 	}
@@ -464,7 +467,7 @@ func TestStartSQLAfterFiles(t *testing.T) {
 		t.Fatalf("no %q after httpserve_start:\n%s", markerServing, in)
 	}
 	last := served
-	for i, f := range []string{"lock.sql", "more.sql"} {
+	for i, f := range []string{"lock.sql", "late.sql"} {
 		abs := filepath.ToSlash(filepath.Join(dir, f))
 		read := strings.Index(in[last:], "metis: hide begin "+f+"\n.output stderr\n.print metis: hide begin "+f+"\n.output\n.read '"+abs+"'\n")
 		if read < 0 {
@@ -492,14 +495,18 @@ func TestStartSQLAfterFiles(t *testing.T) {
 		t.Errorf("after restart: %d runs, want 6", len(p))
 	}
 
-	// A failing after-file fails the start and names the file; the
-	// engine, whose API already listened, is gone.
-	if err := os.WriteFile("more.sql", []byte("-- fake: fail 1\n"), 0o644); err != nil {
+	// A failing after-file fails the start and names the file. It failed
+	// after httpserve_start (a third "httpserver started" in the log), and
+	// the engine, whose API already listened, is gone.
+	if err := os.WriteFile("late.sql", []byte("-- fake: fail 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	err := s.Restart(context.Background())
-	if err == nil || !strings.HasPrefix(err.Error(), "more.sql failed") || !strings.Contains(err.Error(), "boom") {
-		t.Errorf("restart with a failing more.sql: %v", err)
+	if err == nil || !strings.HasPrefix(err.Error(), "late.sql failed") || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("restart with a failing late.sql: %v", err)
+	}
+	if n := strings.Count(log.String(), markerServing+"\n"); n != 3 {
+		t.Errorf("%q printed %d times, want 3 (the failed restart started the API too):\n%s", markerServing, n, log.String())
 	}
 	if s.Running() {
 		t.Error("running after a failed after-file")

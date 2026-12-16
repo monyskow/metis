@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -91,6 +93,28 @@ func TestRealRowLimitOne(t *testing.T) {
 	code, body := one("SELECT * FROM range(2)")
 	if code != 500 || !strings.Contains(body, "more than 1 rows") {
 		t.Errorf("two rows: %d %s", code, body)
+	}
+}
+
+// A -sql-after file that locks the engine (#91) forbids loading
+// extensions. The single-SELECT check calls json_serialize_sql, so it
+// still has to work there, or the limit would silently be off.
+func TestRealRowLimitLocked(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "lock.sql")
+	sql := "SET enable_external_access = false;\nSET lock_configuration = true;\n"
+	if err := os.WriteFile(lock, []byte(sql), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := realServerWith(t, server.Options{SQLAfter: []string{lock}})
+	limited := realProxy(t, s, Options{MaxRows: 3})
+	if code, body := limited("LOAD sqlite_scanner"); code == 200 {
+		t.Fatalf("engine not locked, LOAD ran: %s", body)
+	}
+	if code, body := limited("SELECT * FROM range(3)"); code != 200 || !strings.Contains(body, `"rows":3`) {
+		t.Errorf("three rows: %d %s", code, body)
+	}
+	if code, body := limited("SELECT * FROM range(4)"); code != 500 || !strings.Contains(body, "more than 3 rows") {
+		t.Errorf("four rows under the lock: %d %s, want the row limit error", code, body)
 	}
 }
 
