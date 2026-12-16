@@ -121,3 +121,31 @@ func writeScript(t *testing.T, dir, name, sql string) {
 		t.Fatal(err)
 	}
 }
+
+// A name that could leave the extensions folder (a path, a dot-dot, an
+// absolute path, a space, a NUL, empty) exits 2 before anything is
+// created in the workspace or beside it.
+func TestExtAddRejectsPathNames(t *testing.T) {
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "ws")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"../x", "..", ".", "a/b", `a\b`, "/etc/passwd", "", " fts", "fts\x00", "fts.duckdb_extension", "f-ts", "é"} {
+		var stdout, stderr strings.Builder
+		code := run(context.Background(), []string{"ext", "add", "-w", dir, "--", name}, &stdout, &stderr)
+		if code != exitUsage || !strings.Contains(stderr.String(), "bad extension name") {
+			t.Errorf("%q: exit %d, stderr %q; want %d, bad extension name", name, code, stderr.String(), exitUsage)
+		}
+	}
+	for _, d := range []string{parent, dir} {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d == parent && len(entries) != 1 || d == dir && len(entries) != 0 {
+			t.Errorf("%s holds %d entries after rejected names", d, len(entries))
+		}
+	}
+}

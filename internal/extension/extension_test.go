@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFileURL(t *testing.T) {
@@ -294,5 +296,185 @@ func TestAddNoNetwork(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(req.Dir, "v2.0.1")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("folder created: %v", err)
+	}
+}
+
+// rawRepo serves handler for every request and returns a client that
+// sends all downloads to it, whatever host they name.
+func rawRepo(t *testing.T, handler http.HandlerFunc) *http.Client {
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	target, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &http.Client{Transport: redirect{target}}
+}
+
+func gzipped(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// writeOld puts an installed copy of name, with its .info, into req's
+// folder and returns the folder.
+func writeOld(t *testing.T, req Request) string {
+	t.Helper()
+	folder := filepath.Join(req.Dir, req.Version, req.Platform)
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{".duckdb_extension", ".duckdb_extension.info"} {
+		if err := os.WriteFile(filepath.Join(folder, req.Name+ext), []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return folder
+}
+
+// assertOldCopy fails unless the folder holds only the old extension and
+// its .info: no temporary files, no half-written new copy.
+func assertOldCopy(t *testing.T, req Request) {
+	t.Helper()
+	names := folderNames(t, req)
+	want := []string{req.Name + ".duckdb_extension", req.Name + ".duckdb_extension.info"}
+	if len(names) != 2 || names[0] != want[0] || names[1] != want[1] {
+		t.Errorf("folder holds %v, want %v", names, want)
+	}
+	if b, err := os.ReadFile(filepath.Join(req.Dir, req.Version, req.Platform, want[0])); err != nil || string(b) != "old" {
+		t.Errorf("old copy is %q, %v", b, err)
+	}
+}
+
+// A body cut off in the middle of the gzip stream, or one that is not
+// gzip at all, fails the download and leaves the old copy and no
+// temporary file in the folder.
+func TestAddBrokenDownloadKeepsOldCopy(t *testing.T) {
+	whole := gzipped(t, bytes.Repeat([]byte("x"), 1<<20))
+	for name, body := range map[string][]byte{
+		"truncated": whole[:len(whole)/2],
+		"not gzip":  []byte("<html>502 Bad Gateway</html>"),
+		"empty":     nil,
+	} {
+		client := rawRepo(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) })
+		req := request(t, client, "fts")
+		writeOld(t, req)
+		_, err := Add(context.Background(), req)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: error %v, want a download error", name, err)
+		}
+		assertOldCopy(t, req)
+	}
+}
+
+// A server that drops the connection after promising more bytes than it
+// sends fails the download and leaves the old copy.
+func TestAddConnectionDroppedKeepsOldCopy(t *testing.T) {
+	whole := gzipped(t, bytes.Repeat([]byte("x"), 1<<20))
+	client := rawRepo(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(whole)))
+		_, _ = w.Write(whole[:len(whole)/2])
+	})
+	req := request(t, client, "fts")
+	writeOld(t, req)
+	if _, err := Add(context.Background(), req); err == nil {
+		t.Error("Add succeeded on a short body")
+	}
+	assertOldCopy(t, req)
+}
+
+// An HTTP error other than 404 stops Add: it does not fall through to
+// the community repository, and the old copy stays.
+func TestAddServerError(t *testing.T) {
+	var hosts []string
+	client := rawRepo(t, func(w http.ResponseWriter, r *http.Request) {
+		hosts = append(hosts, r.Host)
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	req := request(t, client, "fts")
+	writeOld(t, req)
+	_, err := Add(context.Background(), req)
+	if err == nil || errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "500") {
+		t.Errorf("error %v, want a 500 error", err)
+	}
+	if len(hosts) != 1 {
+		t.Errorf("asked %v, want only core", hosts)
+	}
+	assertOldCopy(t, req)
+}
+
+// A wrong build over an existing copy also keeps its .info.
+func TestAddWrongBuildKeepsInfo(t *testing.T) {
+	client := fakeRepos(t, map[string][]byte{
+		"extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz": fakeExtension("CPP", "1", "v1.5.6", "osx_arm64"),
+	})
+	req := request(t, client, "fts")
+	writeOld(t, req)
+	if _, err := Add(context.Background(), req); err == nil {
+		t.Fatal("Add accepted a build for another DuckDB")
+	}
+	assertOldCopy(t, req)
+}
+
+// A good download replaces an older copy and its .info completely.
+func TestAddReplacesOldCopy(t *testing.T) {
+	fts := fakeExtension("CPP", "623ee80e0b", "v2.0.1", "osx_arm64")
+	client := fakeRepos(t, map[string][]byte{"extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz": fts})
+	req := request(t, client, "fts")
+	folder := writeOld(t, req)
+	if _, err := Add(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(folder, "fts.duckdb_extension")); !bytes.Equal(got, fts) {
+		t.Errorf("extension not replaced: %q", got)
+	}
+	info := Info(Core, "v2.0.1", "osx_arm64", "fts", "623ee80e0b")
+	if got, _ := os.ReadFile(filepath.Join(folder, "fts.duckdb_extension.info")); !bytes.Equal(got, info) {
+		t.Errorf(".info not replaced: %q", got)
+	}
+	if names := folderNames(t, req); len(names) != 2 {
+		t.Errorf("folder holds %v", names)
+	}
+}
+
+// A server that accepts the request and never answers, or stalls in the
+// body, returns promptly once the context ends, with the context error,
+// and leaves the old copy.
+func TestAddCancelWhileHanging(t *testing.T) {
+	for _, stallBody := range []bool{false, true} {
+		release := make(chan struct{})
+		client := rawRepo(t, func(w http.ResponseWriter, r *http.Request) {
+			if stallBody {
+				w.Header().Set("Content-Length", "1000000")
+				_, _ = w.Write([]byte{0x1f, 0x8b})
+				w.(http.Flusher).Flush()
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+		req := request(t, client, "fts")
+		writeOld(t, req)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		start := time.Now()
+		_, err := Add(ctx, req)
+		cancel()
+		close(release)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("stallBody=%v: error %v, want the context error", stallBody, err)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("stallBody=%v: returned after %v", stallBody, d)
+		}
+		assertOldCopy(t, req)
 	}
 }
