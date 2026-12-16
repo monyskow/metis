@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/monyskow/metis/internal/server"
 )
 
 // fakeEngine is a restarter whose Restart blocks until release.
@@ -74,6 +76,7 @@ type superviseRun struct {
 	served chan error
 	died   chan error
 	keys   chan struct{}
+	memory chan server.MemoryEvent
 	out    *syncBuffer
 	cancel context.CancelFunc
 	code   chan int
@@ -87,6 +90,7 @@ func startSupervise(t *testing.T, withKeys bool) *superviseRun {
 		served: make(chan error, 1),
 		died:   make(chan error, 1),
 		keys:   make(chan struct{}),
+		memory: make(chan server.MemoryEvent),
 		out:    &syncBuffer{},
 		cancel: cancel,
 		code:   make(chan int, 1),
@@ -95,10 +99,15 @@ func startSupervise(t *testing.T, withKeys bool) *superviseRun {
 	if !withKeys {
 		keys = nil
 	}
-	go func() { r.code <- supervise(ctx, r.eng, r.served, r.died, keys, r.out) }()
+	go func() {
+		r.code <- supervise(ctx, r.eng, r.served, r.died, keys, memoryAlerts{r.memory, r.running}, r.out)
+	}()
 	t.Cleanup(cancel)
 	return r
 }
+
+// running is the query the fake UI runs.
+func (r *superviseRun) running() []string { return []string{"SELECT big FROM wide"} }
 
 func (r *superviseRun) exitCode(t *testing.T) int {
 	t.Helper()
@@ -207,6 +216,47 @@ func TestSuperviseStopDuringRestart(t *testing.T) {
 	r.cancel()
 	if c := r.exitCode(t); c != exitOK {
 		t.Errorf("code = %d", c)
+	}
+}
+
+// Over the limit, supervise names the running query, says what is lost
+// and restarts the engine like the restart key; a second event while the
+// restart runs does not start another one.
+func TestSuperviseMemoryOver(t *testing.T) {
+	for _, withKeys := range []bool{true, false} {
+		r := startSupervise(t, withKeys)
+		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, RSS: 9e9, Limit: 8e9}
+		<-r.eng.started
+		r.out.waitFor(t, "DuckDB uses 9.0 GB of memory, more than the -max-memory limit of 8.0 GB; restarting it\n")
+		r.out.waitFor(t, "metis: running query: SELECT big FROM wide\n")
+		r.out.waitFor(t, "COPY TO")
+		r.memory <- server.MemoryEvent{Kind: server.MemoryOver, RSS: 9e9, Limit: 8e9}
+		r.eng.release <- nil
+		r.out.waitFor(t, "engine running again")
+		if n := r.eng.restarts.Load(); n != 1 {
+			t.Errorf("keys %v: %d restarts, want 1", withKeys, n)
+		}
+		r.cancel()
+		if c := r.exitCode(t); c != exitOK {
+			t.Errorf("keys %v: code = %d", withKeys, c)
+		}
+	}
+}
+
+// A warning is one line and no restart.
+func TestSuperviseMemoryWarning(t *testing.T) {
+	r := startSupervise(t, true)
+	r.memory <- server.MemoryEvent{Kind: server.MemoryWarning, RSS: 5e9, Limit: 8e9}
+	r.out.waitFor(t, "metis: warning: DuckDB uses 5.0 GB of memory, over 60% of the -max-memory limit of 8.0 GB; at the limit metis restarts it\n")
+	r.memory <- server.MemoryEvent{Kind: server.MemoryUnreadable, Limit: 8e9, Err: errors.New("ps failed")}
+	r.out.waitFor(t, "cannot read DuckDB's memory use (ps failed)")
+	r.cancel()
+	r.exitCode(t)
+	if n := r.eng.restarts.Load(); n != 0 {
+		t.Errorf("%d restarts, want 0", n)
+	}
+	if strings.Contains(r.out.String(), "running query") {
+		t.Errorf("warning names queries:\n%s", r.out.String())
 	}
 }
 

@@ -101,6 +101,15 @@ type Options struct {
 	// without Stop or Restart asking for it. err describes the exit and
 	// holds the end of the engine's stderr. Restart starts it again.
 	OnExit func(err error)
+
+	// MaxMemory is the engine's resident memory in bytes above which the
+	// watchdog reports MemoryOver to OnMemory; 0 = no watchdog. It reads
+	// the memory every MemoryInterval and warns at MemoryWarnPercent.
+	MaxMemory uint64
+	// OnMemory receives the watchdog's events, from its own goroutine; it
+	// must not block for long. The watchdog only reports: restarting the
+	// engine is up to the receiver, as for OnExit.
+	OnMemory func(MemoryEvent)
 }
 
 // Server is a supervised duckdb process serving the httpserver API.
@@ -205,7 +214,26 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		tmp.remove()
 		return nil, err
 	}
+	if opt.MaxMemory > 0 && opt.OnMemory != nil {
+		go s.watchMemory()
+	}
 	return s, nil
+}
+
+// watchMemory runs the memory watchdog until Stop.
+func (s *Server) watchMemory() {
+	t := time.NewTicker(MemoryInterval)
+	defer t.Stop()
+	watchMemory(s.life, t.C, s.pid, readRSS, s.opt.MaxMemory, s.opt.OnMemory)
+}
+
+// pid returns the process id of the running engine, 0 when none runs.
+func (s *Server) pid() int {
+	p := s.cur.Load()
+	if p == nil || p.exited() {
+		return 0
+	}
+	return p.cmd.Process.Pid
 }
 
 // absFiles resolves the paths of Options.SQL or Options.SQLAfter.

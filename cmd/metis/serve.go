@@ -81,6 +81,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	noOpen := fs.Bool("no-open", false, "do not open the browser")
 	db := fs.String("db", "", "open database `file` (relative to the current folder; created when missing) instead of an in-memory database")
 	maxRows := fs.Int64("max-rows", uiserver.DefaultMaxRows, "most rows a UI query may return; 0 = no limit")
+	maxMem := fs.String("max-memory", "", "restart the engine when it uses more than `size` of memory, e.g. 8GB or 512MB (default 80% of the RAM; 0 = never)")
 	var sqlFiles stringList
 	fs.Var(&sqlFiles, "sql", "run `file` after the sources file, at every start (relative to the current folder; repeatable, in order)")
 	var sqlAfterFiles stringList
@@ -106,6 +107,11 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	if *maxRows == 0 {
 		*maxRows = -1 // uiserver: negative = no limit
+	}
+	memLimit, err := maxMemory(*maxMem, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "metis: %v\n", err)
+		return exitUsage
 	}
 
 	ws, err := workspace.Open(*dir)
@@ -177,6 +183,9 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	warnToolFolder(ws.Root, eng.Home, stderr)
 
 	died := make(chan error, 1)
+	// The watchdog sends at most three events per engine process, and the
+	// supervise loop takes them at once: the buffer never fills up.
+	memory := make(chan server.MemoryEvent, 8)
 	engineLog := lineout.NewPrefixer(errw, "duckdb: ")
 	defer engineLog.Flush()
 	if sources != "" {
@@ -198,6 +207,13 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			default:
 			}
 		},
+		MaxMemory: memLimit,
+		OnMemory: func(ev server.MemoryEvent) {
+			select {
+			case memory <- ev:
+			default:
+			}
+		},
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -209,8 +225,9 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	ref.s.Store(srv)
 
+	queries := &inflight{}
 	hs := &http.Server{
-		Handler:           h,
+		Handler:           queries.wrap(h),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No ReadTimeout or WriteTimeout: a query may run for a long time.
@@ -233,7 +250,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}()
 	}
 
-	code = supervise(ctx, srv, served, died, keys, errw)
+	code = supervise(ctx, srv, served, died, keys, memoryAlerts{memory, queries.queries}, errw)
 
 	// The engine goes first, or at the same time: a long query in flight then
 	// ends at once instead of holding the UI server's shutdown.
@@ -406,11 +423,24 @@ type restarter interface {
 	Running() bool
 }
 
+// memoryAlerts is what supervise needs for the memory watchdog: its
+// events, and the queries the UI is running, to name them. A nil events
+// channel means no watchdog.
+type memoryAlerts struct {
+	events  <-chan server.MemoryEvent
+	running func() []string
+}
+
 // supervise waits until metis serve should end and returns the exit code.
-// Meanwhile it restarts the engine on the restart key, in the background so
-// signals and UI server errors still count, and reports engine crashes.
-func supervise(ctx context.Context, eng restarter, served, died <-chan error, keys <-chan struct{}, out io.Writer) int {
+// Meanwhile it restarts the engine on the restart key or when it uses too
+// much memory, in the background so signals and UI server errors still
+// count, and reports engine crashes.
+func supervise(ctx context.Context, eng restarter, served, died <-chan error, keys <-chan struct{}, mem memoryAlerts, out io.Writer) int {
 	var restarting chan error // non-nil while a restart runs
+	restart := func() {
+		restarting = make(chan error, 1)
+		go func(done chan<- error) { done <- eng.Restart(ctx) }(restarting)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -437,8 +467,22 @@ func supervise(ctx context.Context, eng restarter, served, died <-chan error, ke
 				continue
 			}
 			fmt.Fprintln(out, "metis: restarting the engine; temp tables and SET settings are lost")
-			restarting = make(chan error, 1)
-			go func(done chan<- error) { done <- eng.Restart(ctx) }(restarting)
+			restart()
+		case ev := <-mem.events:
+			if ev.Kind != server.MemoryOver {
+				reportMemory(out, ev, nil)
+				continue
+			}
+			// A restart already running ends the engine that grew.
+			if restarting != nil {
+				continue
+			}
+			var running []string
+			if mem.running != nil {
+				running = mem.running()
+			}
+			reportMemory(out, ev, running)
+			restart()
 		case err := <-restarting:
 			restarting = nil
 			if err != nil {

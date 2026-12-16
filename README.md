@@ -402,6 +402,7 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
 | `-sql-after <file>` | Run this file once DuckDB's HTTP server is up, before the UI may send a query, at every start and restart. Repeatable, in order, relative to the current folder. For settings the HTTP server cannot start with, see [Lock file access](#lock-file-access). |
 | `-port <n>` | UI port; without it metis takes a free one. |
 | `-max-rows <n>` | Most rows a UI query may return; default 100000, `0` = no limit. |
+| `-max-memory <size>` | Restart DuckDB when it uses more memory than this, such as `8GB` or `512MB` (KB, MB, GB count in 1000s, KiB, MiB, GiB in 1024s; at least 100MB). Default 80% of the machine's RAM, `0` = never. |
 | `-no-open` | Do not open the browser. |
 
 - The database is in memory unless you pass `-db`: tables you create are
@@ -437,6 +438,14 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   tables and `SET` settings are lost.
 - The UI key is new on every start: after restarting metis (not only the
   engine), reload the browser tab.
+- metis watches how much memory DuckDB uses, a few times a second. A
+  query can make it grow by several GB per second (the HTTP server builds
+  the whole result in memory, outside `memory_limit`), which on macOS
+  ends in swap. At 60% of `-max-memory` metis prints one warning line.
+  Above the limit it restarts DuckDB, as `r` does, and prints the query
+  that was running and that in-memory tables are lost; the query in the
+  UI fails with "the DuckDB engine does not answer". Write big results to
+  a file with `COPY ... TO` instead. `-max-memory 0` turns this off.
 - If DuckDB dies, the UI shows an error until you restart it with `r`.
   Without a terminal (a service, `nohup`), `metis serve` exits with 1.
 - `-port` picks the UI port; without it metis takes a free one. DuckDB's own
