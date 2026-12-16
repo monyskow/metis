@@ -218,7 +218,12 @@ No other repository is used. Then `LOAD fts;` works offline in `metis run`
 scripts, `sources.sql` and `metis serve`, also when the workspace is
 copied to a machine without network (of the same platform). Some
 extensions, such as `spatial`, never load on their own and always need
-the `LOAD`. Running `ext add` again replaces the file. It exits 2 for a
+the `LOAD`. Running `ext add` again replaces the file. On Windows it
+cannot while a running `metis serve` (or another running metis) has the
+extension loaded: `ext add` then leaves the old file as it is, exits 1
+and asks you to stop `metis serve` and run `ext add` again. On macOS and
+Linux the file is replaced, and the running serve keeps the copy it
+loaded until it restarts. It exits 2 for a
 name neither repository has for this version and platform (a typo, or an
 extension not built for it) and for an extension metis ships, and 1 when
 the download fails (no network). Some community extensions, such as

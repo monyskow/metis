@@ -1245,9 +1245,14 @@ files get mode 0644, so serve or a scheduled run under another account
 can read them. Last the pair is swapped in: an older extension is moved
 aside, the new extension and then the new `.info` are renamed into
 place, and if a rename fails the old extension is put back, so the
-folder never holds an old extension next to a new `.info`. On Windows
-moving aside already fails while a running engine has the old file
-loaded. A failed download or check leaves the folder as it was. Names
+folder never holds an old extension next to a new `.info`. On Windows a
+loaded DLL can be renamed but not deleted (seen in #119), so after the
+move aside metis opens the old file for writing; a sharing violation
+means a running engine has it loaded, and the old file goes back under
+its name and `ext add` fails with `ErrInUse` (exit 1), asking to stop
+`metis serve`. Checking after the move means no new `LOAD` can pick up
+the old file in between. macOS and Linux skip the check: the running
+engine keeps the old inode. A failed download or check leaves the folder as it was. Names
 are compared with the shipped ones without case, as DuckDB does. `ext add` refuses a name
 metis ships (`engine.Extensions`, including `httpserver`, see above) and
 a workspace that is the tool folder, which is never written to. Exit

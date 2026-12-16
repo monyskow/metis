@@ -59,6 +59,10 @@ func (r Repository) downloadURL(version, platform, name string) string {
 // for them.
 var ErrNotFound = errors.New("extension not found")
 
+// ErrInUse means a running engine, such as metis serve, has the extension
+// loaded, so Add left the old copy as it was. It happens on Windows only.
+var ErrInUse = errors.New("a running metis has it loaded")
+
 // errMissing is a 404 from one repository; Add then tries the next.
 var errMissing = errors.New("missing in this repository")
 
@@ -85,7 +89,8 @@ type Result struct {
 // req.Platform, and puts it with its .info file into
 // req.Dir/req.Version/req.Platform/, replacing an older copy. A failed
 // download or check leaves the folder as it was. Errors wrap ErrNotFound
-// when neither repository has the file.
+// when neither repository has the file, and ErrInUse when a running
+// engine has the older copy loaded (Windows only), which then stays.
 func Add(ctx context.Context, req Request) (Result, error) {
 	folder := filepath.Join(req.Dir, req.Version, req.Platform)
 	for _, repo := range Repositories {
@@ -200,9 +205,15 @@ func publicFile(path string) error {
 // swapIn moves the new extension tmp and its .info infoTmp to path and
 // path.info. The old extension is moved aside first and put back when a
 // later step fails, so the folder then holds the old pair: an old
-// extension next to a new .info would fail LOAD on the version. On
-// Windows the first step already fails while a running engine has the
-// old file loaded.
+// extension next to a new .info would fail LOAD on the version.
+//
+// On Windows a running engine that has the old file loaded does not stop
+// the move aside (a loaded DLL can be renamed), only its removal at the
+// end. So the moved-aside file is checked first, and when it is loaded it
+// goes back under its name and swapIn fails with ErrInUse. Checking after
+// the move means no new LOAD can pick up the old file in between. On
+// macOS and Linux a loaded file never counts as in use: the running
+// engine keeps the old inode and the removal succeeds.
 func swapIn(tmp, infoTmp, path string) error {
 	backup := path + ".old"
 	hadOld, err := moveAside(path, backup)
@@ -215,6 +226,11 @@ func swapIn(tmp, infoTmp, path string) error {
 		}
 		return errors.Join(cause, os.Rename(backup, path))
 	}
+	if hadOld {
+		if err := refuseInUse(backup, path); err != nil {
+			return restore(err)
+		}
+	}
 	if err := os.Rename(tmp, path); err != nil {
 		return restore(fmt.Errorf("install %s: %w", path, err))
 	}
@@ -226,6 +242,20 @@ func swapIn(tmp, infoTmp, path string) error {
 	}
 	if err := os.Remove(backup); err != nil {
 		return fmt.Errorf("installed %s, but the old copy %s is left: %w", path, backup, err)
+	}
+	return nil
+}
+
+// refuseInUse returns an error wrapping ErrInUse when backup, the old
+// extension moved aside from path, is loaded by a running engine.
+func refuseInUse(backup, path string) error {
+	loaded, err := inUse(backup)
+	if err != nil {
+		return fmt.Errorf("replace %s: %w", path, err)
+	}
+	if loaded {
+		return fmt.Errorf("cannot replace %s: %w; stop metis serve (or any running metis that loaded it) and run metis ext add again",
+			path, ErrInUse)
 	}
 	return nil
 }
