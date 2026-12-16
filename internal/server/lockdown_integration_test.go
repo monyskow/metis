@@ -93,11 +93,12 @@ func mustFail(t *testing.T, s *server.Server, sql string) {
 // The serve engine starts with -unsigned (#58). Once it serves, SQL through
 // the API must not be able to load an extension DuckDB's or Query.Farm's
 // keys did not sign, or to trust a key of its own. Nothing is written to
-// HOME or the tool folder.
+// HOME or the tool folder, also by INSTALL with the network on (#103).
 func TestRealLockedDown(t *testing.T) {
 	eng := realEngine(t)
 	home := emptyHome(t)
 	before := treeSums(t, eng.RepoDir)
+	extBefore := treeSums(t, eng.ExtDir)
 	// sources.sql runs after 'forbidden' and can still load extensions.
 	ws := realWS(t, "LOAD sqlite_scanner;\n")
 	s, err := server.Start(context.Background(), eng, ws, server.Options{StopTimeout: realStopTimeout})
@@ -146,6 +147,22 @@ func TestRealLockedDown(t *testing.T) {
 	mustPost(t, s, "SET extension_directories = ['"+filepath.ToSlash(dst)+"']")
 	mustFail(t, s, "LOAD mssql")
 
+	// INSTALL goes to a scratch folder, so a broken block cannot overwrite
+	// the tool folder's extensions.
+	installDir := t.TempDir()
+	mustPost(t, s, "SET extension_directories = ['"+filepath.ToSlash(installDir)+"']")
+	mustFail(t, s, "INSTALL fts")
+	mustFail(t, s, "FORCE INSTALL excel")
+	mustFail(t, s, "INSTALL h3 FROM community")
+	if sums := treeSums(t, installDir); len(sums) != 0 {
+		t.Errorf("INSTALL wrote %v", sums)
+	}
+	// The known gap (#103): the block is not one-way, SQL can undo it.
+	mustPost(t, s, "RESET http_proxy")
+	if v := mustPostValue(t, s, "SELECT current_setting('http_proxy') AS v"); v != `""` {
+		t.Errorf("http_proxy after RESET = %s, want empty", v)
+	}
+
 	// The real mssql and httpserver work after 'forbidden'.
 	mustPost(t, s, "SET extension_directories = ['"+filepath.ToSlash(eng.ExtDir)+"']")
 	mustPost(t, s, "LOAD mssql")
@@ -157,6 +174,9 @@ func TestRealLockedDown(t *testing.T) {
 	assertEmptyDir(t, home)
 	if after := treeSums(t, eng.RepoDir); !sameSums(before, after) {
 		t.Errorf("%s changed: %v, was %v", eng.RepoDir, after, before)
+	}
+	if after := treeSums(t, eng.ExtDir); !sameSums(extBefore, after) {
+		t.Errorf("%s changed: %v, was %v", eng.ExtDir, after, extBefore)
 	}
 }
 

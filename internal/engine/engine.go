@@ -102,13 +102,29 @@ func exeSuffix() string {
 // workspace for metis run, a folder under the OS temp folder for serve.
 // extension_directories replaces extension_directory, which DuckDB 2
 // deprecates with a warning on stdout; DuckDB 1.5 accepts both.
+//
+// autoinstall_known_extensions = false stops only automatic installs. An
+// explicit INSTALL would still download into the tool's extension folder
+// (#103), and DuckDB has no setting that blocks INSTALL but keeps LOAD:
+// allow_community_extensions = false also refuses the shipped mssql. So
+// every download goes through blockedProxy, which nothing can listen on.
+// Nothing metis ships uses HTTP: httpfs is not shipped, httpserver only
+// listens, and mssql's Azure AD token fetch needs an azure secret, which
+// needs the azure extension, also not shipped. SQL can RESET http_proxy
+// unless lock_configuration is on (see docs/architecture.md).
 func (e *Engine) Preamble(tempDir string) string {
 	return fmt.Sprintf(`SET extension_directories = [%s];
 SET autoinstall_known_extensions = false;
 SET autoload_known_extensions = true;
+SET http_proxy = %s;
 SET temp_directory = %s;
-`, Quote(filepath.ToSlash(e.ExtDir)), Quote(filepath.ToSlash(tempDir)))
+`, Quote(filepath.ToSlash(e.ExtDir)), Quote(blockedProxy), Quote(filepath.ToSlash(tempDir)))
 }
+
+// blockedProxy is the http_proxy of every engine. Port 0 cannot be
+// connected to, so a download fails at once with "Could not establish
+// connection".
+const blockedProxy = "127.0.0.1:0"
 
 // unsignedCheck is the variable the check in Repositories goes through, so
 // the check prints no result.

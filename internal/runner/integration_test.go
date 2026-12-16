@@ -186,3 +186,86 @@ func TestRealRunWritesParquetMetadata(t *testing.T) {
 		}
 	}
 }
+
+// A script that runs INSTALL fails the run, with DuckDB's connection error
+// in the log, and downloads nothing into the extension folder (#103).
+func TestRealRunInstallIsBlocked(t *testing.T) {
+	home := os.Getenv(engine.HomeEnv)
+	if home == "" {
+		t.Skipf("%s not set", engine.HomeEnv)
+	}
+	eng, err := engine.New(home)
+	if err != nil {
+		t.Skipf("no usable engine: %v", err)
+	}
+	eng.ExtDir = t.TempDir()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "10_a.sql"), []byte("INSTALL fts;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspace.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := runner.Run(context.Background(), eng, ws, runner.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Status != runner.StatusFailed {
+		t.Fatalf("status %s, want failed", rep.Status)
+	}
+	log, _ := os.ReadFile(filepath.Join(dir, rep.Log))
+	if !strings.Contains(string(log), "Could not establish connection") {
+		t.Errorf("log lacks the connection error:\n%s", log)
+	}
+	err = filepath.WalkDir(eng.ExtDir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			t.Errorf("INSTALL wrote %s", p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A script can ATTACH a SQLite file through the shipped scanner while the
+// preamble's http_proxy is set.
+func TestRealRunAttachSqliteWithBlock(t *testing.T) {
+	home := os.Getenv(engine.HomeEnv)
+	if home == "" {
+		t.Skipf("%s not set", engine.HomeEnv)
+	}
+	eng, err := engine.New(home)
+	if err != nil {
+		t.Skipf("no usable engine: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "ATTACH 'x.db' AS s (TYPE sqlite);\n" +
+		"CREATE TABLE s.t AS SELECT 42 AS answer;\n" +
+		"COPY (SELECT answer FROM s.t) TO 'data/raw/a.parquet' (FORMAT parquet);\n"
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "10_a.sql"), []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspace.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := runner.Run(context.Background(), eng, ws, runner.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Status != runner.StatusOK {
+		log, _ := os.ReadFile(filepath.Join(dir, rep.Log))
+		t.Fatalf("status %s\n%s", rep.Status, log)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "raw", "a.parquet")); err != nil {
+		t.Error(err)
+	}
+}

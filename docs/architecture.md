@@ -1140,8 +1140,42 @@ an extension through a relative path):
 SET extension_directories = ['<tool>/extensions'];
 SET autoinstall_known_extensions = false;
 SET autoload_known_extensions = true;
+SET http_proxy = '127.0.0.1:0';
 SET temp_directory = '<workspace>/tmp';
 ```
+
+`autoinstall_known_extensions = false` stops only the automatic install.
+An explicit `INSTALL` (plain, `FROM core`, `FROM community`, `FORCE`, or
+`FROM 'http://...'`) still downloads into the first
+`extension_directories` entry, the tool folder (#103). DuckDB 2.0.1 has
+no setting that blocks `INSTALL` and keeps `LOAD`:
+`allow_community_extensions = false` lets `INSTALL fts` through and
+refuses the shipped `mssql`, and `disabled_filesystems = 'HTTPFileSystem'`
+does not cover downloads. So `http_proxy` points at port 0, where nothing
+can listen: every download fails at once with `Could not establish
+connection` and nothing is written, also with the network on. `https://`
+repositories need `httpfs`, which is not shipped. Nothing metis ships
+uses HTTP, so the proxy changes nothing else (checked 2026-12-16 from the
+strings in the 2.0.1 osx_arm64 binaries, and for `mssql` by running it):
+`httpserver` only listens; `excel`,
+`sqlite_scanner`, `postgres_scanner` and `mysql_scanner` have no HTTP
+client of their own; `mssql` fetches Azure AD tokens from
+`login.microsoftonline.com` only for an `azure_secret`, and an `azure`
+secret needs the `azure` extension, which is not shipped (`CREATE SECRET
+(TYPE azure, ...)` fails with an autoload error). `mssql` with a given
+`access_token`, SQL logins and Kerberos do not use HTTP. Shipping `azure`
+later would need this checked again.
+The same preamble runs in `metis run`, `metis serve` and `metis doctor`,
+which closes the hole in all three. Unlike the one-way settings below,
+the block holds only until SQL runs `RESET http_proxy` or `SET
+http_proxy = ...` (from `sources.sql`, a `-sql` file, a run script or the
+API; `TestRealLockedDown` shows it). metis does not lock it itself, as
+that needs `lock_configuration = true`, which would break `-sql-after`
+files that set other settings. A workspace that wants the block one-way
+sets `lock_configuration = true` in a `-sql-after` file. `INSTALL` from a
+local file still copies a signed extension into the folder; it is not a
+download. Tests: `TestRealPreambleBlocksInstall` (`internal/engine`, skips
+without network) and `TestRealLockedDown` (`internal/server`).
 
 Extensions are fetched once, at build time, for the pinned DuckDB version
 and each platform, and placed in the versioned layout DuckDB expects. The
@@ -2177,7 +2211,8 @@ Other findings:
    `.info` into the first entry, the tool folder. Neither that setting
    nor `autoinstall_known_extensions = false` stops an explicit `INSTALL`
    from the built-in repositories. Offline it fails with `Could not
-   establish connection`.
+   establish connection`. Fixed in #103 with `http_proxy` (see
+   [Offline extension loading](#offline-extension-loading)).
 
 ### Could not check
 
