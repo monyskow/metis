@@ -2,11 +2,14 @@ package runner
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -182,4 +185,120 @@ func TestFormatElapsed(t *testing.T) {
 func firstLine(s string) string {
 	line, _, _ := strings.Cut(s, "\n")
 	return line
+}
+
+// assertLineCleared fails unless the last thing on the terminal is a wipe
+// of the progress line, so the shell prompt never lands after stale text.
+func assertLineCleared(t *testing.T, got string) {
+	t.Helper()
+	if !progressDraw.MatchString(got) {
+		t.Fatalf("no progress line was drawn:\n%q", got)
+	}
+	draws := progressDraw.FindAllStringIndex(got, -1)
+	rest := got[draws[len(draws)-1][1]:]
+	if loc := progressClear.FindStringIndex(rest); loc == nil || loc[0] != 0 {
+		t.Errorf("last progress line not wiped; followed by %q", firstLine(rest))
+	}
+}
+
+// A failed stage still clears the progress line before the run ends.
+func TestProgressClearedWhenStageFails(t *testing.T) {
+	ws := testWS(t, map[string]string{
+		"scripts/10_a.sql": "-- fake: sleep 300ms\n-- fake: fail 3\n",
+	})
+	var term terminal
+	rep := mustRun(t, ws, Options{Out: &term, Progress: &term, progressEvery: 30 * time.Millisecond})
+	if rep.Status != StatusFailed {
+		t.Fatalf("status %s, want failed", rep.Status)
+	}
+	assertLineCleared(t, term.String())
+}
+
+// Ctrl-C (a cancelled context) stops the redraw and clears the line.
+func TestProgressClearedWhenCancelled(t *testing.T) {
+	ws := testWS(t, map[string]string{"scripts/10_slow.sql": "-- fake: sleep 30s\n"})
+	var term terminal
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	time.AfterFunc(400*time.Millisecond, cancel)
+	rep, err := Run(ctx, fakeEngine{}, ws, Options{Out: &term, Progress: &term, progressEvery: 30 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Status != StatusCancelled {
+		t.Fatalf("status %s, want cancelled", rep.Status)
+	}
+	assertLineCleared(t, term.String())
+	// Nothing may be drawn once Run has returned.
+	before := term.String()
+	time.Sleep(100 * time.Millisecond)
+	if term.String() != before {
+		t.Errorf("progress drawn after Run returned")
+	}
+}
+
+// If data/ becomes unreadable after the stage started, the run goes on, the
+// line says so, and the report still carries the "not measured" null.
+func TestProgressDataUnreadableMidStage(t *testing.T) {
+	ws := testWS(t, map[string]string{"scripts/10_a.sql": "-- fake: sleep 300ms\n-- fake: echo done\n"})
+	var calls atomic.Int32
+	var term terminal
+	rep := mustRun(t, ws, Options{
+		Out: &term, Progress: &term, progressEvery: 30 * time.Millisecond,
+		snapshot: func(*workspace.Workspace) (workspace.Snapshot, error) {
+			if calls.Add(1) == 1 {
+				return workspace.Snapshot{}, nil
+			}
+			return nil, errors.New("data/ is gone")
+		},
+	})
+	if rep.Status != StatusOK {
+		t.Fatalf("status %s, want ok", rep.Status)
+	}
+	if rep.Stages[0].DataChanges != nil {
+		t.Errorf("data_changes = %v, want null", rep.Stages[0].DataChanges)
+	}
+	got := term.String()
+	if !strings.Contains(got, "stage 10: data/ not readable") {
+		t.Errorf("no unreadable line in:\n%q", got)
+	}
+	assertLineCleared(t, got)
+}
+
+// The log and the run report are the same with and without a progress line.
+func TestProgressLeavesLogAndReportUnchanged(t *testing.T) {
+	scripts := map[string]string{
+		"scripts/10_a.sql": "-- fake: write data/raw/a.parquet\n-- fake: sleep 200ms\n-- fake: echo hi\n",
+		"scripts/20_b.sql": "-- fake: echo bye\n-- fake: fail 3\n",
+	}
+	run := func(withProgress bool) (string, string) {
+		ws := testWS(t, scripts)
+		opt := contractOpts
+		opt.Out = &bytes.Buffer{}
+		if withProgress {
+			opt.Progress = &terminal{}
+			opt.progressEvery = 20 * time.Millisecond
+		}
+		rep := mustRun(t, ws, opt)
+		if withProgress && opt.Progress.(*terminal).String() == "" {
+			t.Fatal("no progress drawn; test proves nothing")
+		}
+		// Time stamps differ between runs; the statuses and changes do not.
+		var b strings.Builder
+		for _, st := range rep.Stages {
+			b.WriteString(string(st.Status) + " ")
+			for _, c := range st.DataChanges {
+				b.WriteString(c.Path + " ")
+			}
+		}
+		return normalizedLog(t, rep, ws.Root), b.String()
+	}
+	logOff, repOff := run(false)
+	logOn, repOn := run(true)
+	if logOn != logOff {
+		t.Errorf("log differs with progress:\n%s\nvs\n%s", logOn, logOff)
+	}
+	if repOn != repOff {
+		t.Errorf("report differs with progress: %q vs %q", repOn, repOff)
+	}
 }
