@@ -1589,7 +1589,7 @@ the release checklist.
 
 **Verdict: no blocker on either platform.** Every checklist item works.
 The run found four bugs, all on Windows and none in the data path: #117,
-#118, #119, #120.
+#118, #119, #120. #117 is fixed by #122 and #119 by #123.
 
 ### Checklist
 
@@ -1709,7 +1709,7 @@ columns, so those two were read through `mssql_scan` only.
    tests that skip as root, run as uid 1000.
 5. **Windows test failures.** `TestServeArgs/workspace_is_a_file` (a
    file as `-w` is reported as missing, #117, also seen with the real
-   binary) and `TestStartErrors/database`, `/use`, `/detach` (the test
+   binary; fixed by #122) and `TestStartErrors/database`, `/use`, `/detach` (the test
    expects forward slashes, #118, test only). `TestRealExtAdd` failed
    once on cleanup with access denied on `fts.duckdb_extension` and
    passed 4 times after; probably a short-lived handle (Defender or an
@@ -1721,7 +1721,8 @@ columns, so those two were read through `mssql_scan` only.
    lets the loaded file be renamed, so the new file is installed, the
    loaded one stays as `<name>.duckdb_extension.old`, and `ext add`
    exits 1. Serve keeps working; the next `ext add` after serve stops
-   removes the `.old` file.
+   removes the `.old` file. Fixed by #123: `ext add` now leaves the
+   loaded file in place and asks to stop serve first.
 7. **Progress size on Windows** (#120): the directory listing on NTFS
    shows a stale size for a file another process holds open, so the
    line says `0 B written` until the `COPY` ends. Also seen: for a
