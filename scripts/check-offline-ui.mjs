@@ -15,15 +15,20 @@
 //     the editor asks for completions in time, so not on every run);
 //   - any <link rel=preconnect|dns-prefetch|prefetch|preload> to such a host
 //     left in the page (these never show up as CDP requests);
-//   - any connection to the deny-all proxy Chrome is pointed at (loopback
-//     bypasses a proxy by default, so only outbound traffic reaches it),
-//     except Chrome's own background traffic to the exact hosts in
-//     CHROME_BACKGROUND, which it makes even on about:blank;
+//   - any connection to the page proxy, a deny-all proxy set on the
+//     browser context the UI tab runs in (loopback bypasses a proxy by
+//     default, so only outbound traffic reaches it), except the browser's
+//     own requests to its default search engine in PROFILE_BACKGROUND. The
+//     browser's background traffic that does not belong to that context
+//     (time, update, sign-in, telemetry, edge.microsoft.com) goes to a second
+//     deny-all proxy set for the whole browser, is refused there and only
+//     counted, whatever the host;
 //   - any CSP violation, except those extension fetches and one eval report
 //     from assets/store-*.js (zod tests `Function("")` inside try/catch and
 //     falls back without eval).
 //
-// Needs Node 22+ (global WebSocket) and Chrome or Chromium. No npm packages.
+// Needs Node 22+ (global WebSocket) and Chrome, Chromium or Edge. No npm
+// packages.
 //
 // Usage: node scripts/check-offline-ui.mjs [-dist DIR] [-chrome PATH] [-inject KIND[:URL]]... [-keep]
 //   -dist    distribution folder from scripts/build.sh (default: $METIS_HOME,
@@ -63,7 +68,7 @@ const EVAL_PROBE_SOURCE = /\/assets\/store-[\w-]+\.js$/;
 const EVAL_PROBE_TEXT =
   /^(Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script|Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script)/;
 // Chrome flags on top of startChrome's, so Chrome itself makes as little
-// background traffic as it can. The deny-all proxy is added in check.
+// background traffic as it can. The deny-all proxies are added in check.
 const QUIET_CHROME = [
   "--disable-domain-reliability",
   "--disable-client-side-phishing-detection",
@@ -75,20 +80,14 @@ const QUIET_CHROME = [
   "--no-service-autorun",
   "--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions,PrivacySandboxSettings4,NetworkTimeServiceQuerying",
 ];
-// Hosts Chrome itself talked to on about:blank with every background
-// networking flag (time, update, sign-in, autofill, Android checkin),
-// seen on osx_arm64 and ubuntu-latest. The proxy refuses them and the check
-// only counts them. Exact names: anything else, fonts.googleapis.com and
-// fonts.gstatic.com included, fails.
-const CHROME_BACKGROUND = new Set([
-  "accounts.google.com",
-  "android.clients.google.com",
-  "clients2.google.com",
-  "content-autofill.googleapis.com",
-  "update.googleapis.com",
-  "www.google.com",
-  "www.gstatic.com",
-]);
+// Hosts the browser itself calls from the UI tab's browser context even on
+// about:blank: Chrome preconnects to its default search engine and asks it
+// about omnibox features (www.google.com/async/folae), Edge preconnects to
+// www.bing.com (seen with Chrome 158 and Edge on osx_arm64). A proxy sees
+// only "CONNECT host:443", so these cannot be told apart by frame; exact
+// host names are the fallback. A page request to them still fails, because
+// it also shows up as a CDP request.
+const PROFILE_BACKGROUND = new Set(["www.bing.com", "www.google.com"]);
 const MARKER = "metis-offline-42";
 const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
 
@@ -560,18 +559,26 @@ async function check(opts, env, rec, proxyHits, failures) {
   // An empty folder, as for "metis" run anywhere: no sources.sql, an
   // in-memory database.
   mkdirSync(env.ws, { recursive: true });
-  env.proxy = await denyAllProxy(proxyHits);
+  env.browserProxy = await denyAllProxy(proxyHits.browser);
+  env.pageProxy = await denyAllProxy(proxyHits.page);
   env.serve = startServe(env.bin, env.ws);
   const url = await env.serve.waitURL(120_000);
   log(`serve ${url}`);
 
   env.browser = startChrome(env.chrome, env.profile, [
-    `--proxy-server=http://127.0.0.1:${env.proxy.address().port}`,
+    `--proxy-server=http://127.0.0.1:${env.browserProxy.address().port}`,
     ...QUIET_CHROME,
   ]);
   env.cdp = await CDP.connect(await devtoolsURL(env.profile, env.browser.exited));
   const pages = await attachAll(env.cdp, rec);
-  const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank"), rec);
+  // The UI tab gets a browser context of its own with its own proxy, so
+  // whatever the page, its frames and workers send leaves through the page
+  // proxy, and the browser's own background traffic through the other one.
+  // This tells them apart by origin, not by a list of hosts.
+  const { browserContextId } = await env.cdp.send("Target.createBrowserContext", {
+    proxyServer: `http://127.0.0.1:${env.pageProxy.address().port}`,
+  });
+  const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank", browserContextId), rec);
   try {
     await ui.run(url);
     log("query result shown");
@@ -589,7 +596,7 @@ async function check(opts, env, rec, proxyHits, failures) {
   }
   for (const inj of opts.inject) {
     log(`injecting ${inj.kind}${inj.url ? ` ${inj.url}` : ""}`);
-    if (inj.kind === "tab") await newPage(env.cdp, pages, inj.url);
+    if (inj.kind === "tab") await newPage(env.cdp, pages, inj.url, browserContextId);
     else await ui.inject(inj);
   }
   await sleep(3000); // late requests
@@ -598,7 +605,8 @@ async function check(opts, env, rec, proxyHits, failures) {
 
 async function main() {
   const failures = [];
-  const proxyHits = [];
+  // Request lines that reached the page proxy and the browser proxy.
+  const proxyHits = { page: [], browser: [] };
   const rec = new Recorder();
   const env = {};
   let setupError = null;
@@ -623,23 +631,26 @@ async function main() {
       if (failures.length || setupError) console.log(`--- metis serve output\n${env.serve.output()}---`);
       if (env.diag && existsSync(env.diag)) await bestEffort("serve.log", () => writeFileSync(join(env.diag, "serve.log"), env.serve.output()));
     }
-    env.proxy?.close();
+    env.browserProxy?.close();
+    env.pageProxy?.close();
     if (env.diag && existsSync(env.diag)) await bestEffort("trace.txt", () => writeFileSync(join(env.diag, "trace.txt"), traceText()));
   }
 
   for (const r of rec.offending) failures.push(`outbound request: ${r}`);
-  const background = proxyHits.filter((h) => CHROME_BACKGROUND.has(proxyHost(h)));
-  for (const h of proxyHits) {
-    if (!CHROME_BACKGROUND.has(proxyHost(h))) failures.push(`outbound request through the proxy: ${h}`);
+  const profileBackground = proxyHits.page.filter((h) => PROFILE_BACKGROUND.has(proxyHost(h)));
+  for (const h of proxyHits.page) {
+    if (!PROFILE_BACKGROUND.has(proxyHost(h))) failures.push(`outbound request through the page proxy: ${h}`);
   }
   for (const v of rec.violations) failures.push(`CSP violation: ${v}`);
 
   if (!setupError) {
     log(
       `${rec.local} local requests (${rec.api} POST /api/), ${rec.allowed.length} known extension fetches, ` +
-        `${rec.known.length} known CSP reports, ${background.length} Chrome background requests refused by the proxy`,
+        `${rec.known.length} known CSP reports, ${proxyHits.browser.length + profileBackground.length} browser background requests refused by the proxies`,
     );
     for (const k of rec.known) log(`  known: ${k}`);
+    const hosts = [...new Set([...proxyHits.browser, ...profileBackground].map(proxyHost))].sort();
+    if (hosts.length) log(`  browser background hosts: ${hosts.join(", ")}`);
   }
   if (env.tmp) {
     if (opts.keep) log(`kept ${env.tmp}`);
