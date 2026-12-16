@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Run the Go tests in the local Parallels Windows VM.
+#   scripts/test-windows.sh
+# Test binaries are cross-compiled on this machine (one per package with tests), so the VM
+# does not need Go. The VM reaches the repo through the shared Mac home folder (\\Mac\Home),
+# so the repo must live under $HOME.
+# Environment:
+#   WINDOWS_VM            VM name (default "Windows 11")
+#   WINDOWS_GOARCH        architecture of the test binaries (default amd64: metis ships no
+#                         windows_arm64 build, and the ARM VM runs amd64 under emulation)
+#   METIS_HOME_WINDOWS    folder of a Windows metis build (its bin\duckdb.exe) for the
+#                         real-engine tests, as a path under $HOME; without it they skip
+# Exit codes: 0 all tests passed, 1 a test or a setup step failed.
+# Every run uses its own folder under dist/, so it never touches files of other runs.
+
+set -euo pipefail
+
+readonly vm_name="${WINDOWS_VM:-Windows 11}"
+readonly goarch="${WINDOWS_GOARCH:-amd64}"
+
+die() {
+	echo "test-windows: $*" >&2
+	exit 1
+}
+
+# to_windows_path turns a path relative to $HOME into its \\Mac\Home\... form.
+to_windows_path() {
+	# shellcheck disable=SC1003 # the quote holds a literal backslash for tr
+	printf '\\\\Mac\\Home\\%s' "$(printf '%s' "$1" | tr '/' '\\')"
+}
+
+# ensure_vm_running starts or resumes the VM when it is not running.
+ensure_vm_running() {
+	local status
+	status=$(prlctl status "$vm_name" | awk '{print $NF}')
+	case "$status" in
+	running) ;;
+	suspended | paused) prlctl resume "$vm_name" ;;
+	stopped) prlctl start "$vm_name" ;;
+	*) die "unexpected VM status: $status" ;;
+	esac
+}
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+case "$repo_root" in
+"$HOME"/*) repo_in_home=${repo_root#"$HOME"/} ;;
+*) die "repo must live under \$HOME to be visible in the VM" ;;
+esac
+
+ensure_vm_running
+
+mkdir -p dist
+out_dir=$(mktemp -d "$repo_root/dist/wintest.XXXXXX")
+trap 'rm -rf "$out_dir"' EXIT
+out_in_home="$repo_in_home/dist/$(basename "$out_dir")"
+
+script="\$ErrorActionPreference='Stop'; \$failed=0"
+if [ -n "${METIS_HOME_WINDOWS:-}" ]; then
+	home_in_home=${METIS_HOME_WINDOWS#"$HOME"/}
+	[ "$home_in_home" != "$METIS_HOME_WINDOWS" ] || die "METIS_HOME_WINDOWS must be under \$HOME"
+	script="$script; \$env:METIS_HOME='$(to_windows_path "$home_in_home")'"
+fi
+
+# Windows cannot use a \\server path as the working directory, and tests that change directory
+# and back fail on a mapped share. So the sources are copied to a local folder of the VM, named
+# after this run, and the test binaries (which stay on the share) run from there. The copy is
+# removed at the end; nothing else in the VM is touched.
+source_on_share=$(to_windows_path "$repo_in_home")
+work_dir="\$env:TEMP\\metis-check-$(basename "$out_dir")"
+script="$script; \$work=\"$work_dir\""
+script="$script; try { robocopy '$source_on_share' \$work /E /XD '$source_on_share\\dist' '$source_on_share\\.git' '$source_on_share\\.claude' /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$LASTEXITCODE -ge 8) { throw 'copying the sources failed' }"
+
+packages=$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}|{{.ImportPath}}{{end}}' ./...)
+while IFS= read -r line; do
+	[ -n "$line" ] || continue
+	package_dir=${line%%|*}
+	import_path=${line#*|}
+	test_exe="$out_dir/$(printf '%s' "$import_path" | tr '/.' '__').test.exe"
+	CGO_ENABLED=0 GOOS=windows GOARCH="$goarch" go test -c -o "$test_exe" "$import_path"
+	exe_in_home="$out_in_home/$(basename "$test_exe")"
+	package_in_work=${package_dir#"$repo_root"}
+	# Each binary runs from its package folder in the copy, like `go test` does.
+	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; & '$(to_windows_path "$exe_in_home")'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
+done <<<"$packages"
+script="$script } finally { Set-Location \$env:TEMP; Remove-Item -Recurse -Force \$work -ErrorAction SilentlyContinue }; exit \$failed"
+
+# prlctl exec refuses a long command line with a misleading "Unable to open new session",
+# so the commands go into a script file that the VM reads from the share.
+printf '%s\n' "$script" >"$out_dir/run.ps1"
+prlctl exec "$vm_name" --current-user powershell -NoProfile -ExecutionPolicy Bypass \
+	-File "$(to_windows_path "$out_in_home/run.ps1")"
