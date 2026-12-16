@@ -194,25 +194,42 @@ the run still succeeds.
 ### Extensions metis does not ship
 
 metis ships `mssql`, `httpserver`, `sqlite_scanner`, `postgres_scanner`,
-`mysql_scanner` and `excel`, and never downloads extensions. To use
-another DuckDB core extension, such as `fts` or `spatial`, copy its file
-by hand into the workspace's `extensions/` folder, in the layout DuckDB
-uses:
+`mysql_scanner` and `excel`, and never downloads extensions while it
+runs. To use another DuckDB core or community extension, such as `fts`,
+`spatial` or `h3`, fetch it once into the workspace on a machine with
+network:
+
+```sh
+metis ext add fts          # current folder as the workspace
+metis ext add -w ~/etl h3
+```
+
+`metis ext add <name>` downloads the extension for the DuckDB version and
+platform of this metis (the ones `metis doctor` shows) from DuckDB's core
+repository, or from the community repository when core does not have it,
+and puts it into the workspace's `extensions/` folder:
 
 ```
 <workspace>/extensions/v2.0.1/osx_arm64/fts.duckdb_extension
+<workspace>/extensions/v2.0.1/osx_arm64/fts.duckdb_extension.info
 ```
 
-The version and platform are the ones `metis doctor` shows. Download the
-file on a machine with network from
+No other repository is used. Then `LOAD fts;` works offline in `metis run`
+scripts, `sources.sql` and `metis serve`, also when the workspace is
+copied to a machine without network (of the same platform). Some
+extensions, such as `spatial`, never load on their own and always need
+the `LOAD`. Running `ext add` again replaces the file. It exits 2 for a
+name neither repository has for this version and platform (a typo, or an
+extension not built for it) and for an extension metis ships, and 1 when
+the download fails (no network).
+
+A core extension can also be copied by hand: download
 `http://extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz`
-(the same version and platform) and unpack it. Then `LOAD fts;` works in
-`metis run` scripts, `sources.sql` and `metis serve`. Some extensions,
-such as `spatial`, never load on their own and always need the `LOAD`.
+(the same version and platform), unpack it and put it into the folder
+above. A community extension also needs the `.info` file that `ext add`
+writes next to it.
 
 - Signature checks stay on: a changed or unsigned file is refused.
-  Community extensions also need the `.info` file `INSTALL` writes next
-  to them, so for now only core extensions work by hand.
 - The tool folder is searched first, so a file in `extensions/` cannot
   replace an extension metis ships. One exception: `httpserver` ships
   from the Query.Farm repository and loads with `LOAD httpserver FROM
@@ -220,8 +237,8 @@ such as `spatial`, never load on their own and always need the `LOAD`.
   load an `httpserver.duckdb_extension` from `extensions/` (still only a
   signed one). `metis serve` always loads its own. Don't put an
   `httpserver` file there; `metis doctor` reports one as a problem.
-- After a metis upgrade with a new DuckDB version, fetch the files again
-  for the new version. `metis doctor` lists the extensions in the folder
+- After a metis upgrade with a new DuckDB version, run `metis ext add`
+  again for each extension. `metis doctor` lists the extensions in the folder
   and flags the ones built for another DuckDB version or platform.
 - Extensions you add are not part of the metis zip and not covered by
   `LICENSES/THIRD_PARTY_NOTICES.md`. Their licences are yours to check.

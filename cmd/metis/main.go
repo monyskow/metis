@@ -43,6 +43,7 @@ Usage:
   metis run [flags] [scripts]   run scripts stage by stage
   metis doctor [flags]          check the tool folder and the workspace
   metis init <dir>              create a workspace with examples (optional)
+  metis ext add <name>          download a DuckDB extension into the workspace
   metis secret set|list|rm      store passwords for getenv() in sources.sql
   metis version                 print versions
 
@@ -84,6 +85,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return cmdSecret(ctx, args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(ctx, args[1:], stdout, stderr)
+	case "ext":
+		return cmdExt(ctx, args[1:], stdout, stderr)
 	case "version", "-version", "--version":
 		return cmdVersion(ctx, stdout, stderr)
 	case "help", "-h", "-help", "--help":

@@ -9,6 +9,7 @@ import (
 
 	"github.com/monyskow/metis/internal/engine"
 	"github.com/monyskow/metis/internal/engine/enginetest"
+	"github.com/monyskow/metis/internal/extension"
 	"github.com/monyskow/metis/internal/server"
 	"github.com/monyskow/metis/internal/workspace"
 )
@@ -95,5 +96,44 @@ func TestRealServeIgnoresUserCopyOfHTTPServer(t *testing.T) {
 	mustPost(t, s, "LOAD httpserver")
 	if body := mustPost(t, s, "SELECT 6 * 7 AS answer"); !strings.Contains(body, "42") {
 		t.Errorf("body %q", body)
+	}
+}
+
+// Extensions fetched by metis ext add, a core one (fts) and a community
+// one built on the C API (h3), load with a plain LOAD from the API under
+// the serve lockdown (#110).
+func TestRealServeLoadsAddedExtensions(t *testing.T) {
+	eng := realEngine(t)
+	ws := realWS(t, "")
+	eng.UserExtDir = filepath.Join(ws.Root, workspace.ExtensionsDir)
+	ctx := context.Background()
+	version, err := eng.Version(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform, err := eng.Platform(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"fts", "h3"} {
+		req := extension.Request{Name: name, Version: version, Platform: platform, Dir: eng.UserExtDir}
+		if _, err := extension.Add(ctx, req); err != nil {
+			t.Skipf("ext add %s failed, no network? %v", name, err)
+		}
+	}
+	s, err := server.Start(ctx, eng, ws, server.Options{StopTimeout: realStopTimeout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Stop)
+
+	mustPost(t, s, "LOAD fts")
+	mustPost(t, s, "LOAD h3")
+	body := mustPost(t, s, "SELECT stem('running', 'porter') AS s, h3_latlng_to_cell(52.2, 21.0, 5)::VARCHAR AS c")
+	if !strings.Contains(body, `"run"`) {
+		t.Errorf("stem and h3: %s", body)
+	}
+	if got := strings.Trim(mustPostValue(t, s, "SELECT current_setting('allow_unsigned_extensions')::VARCHAR AS v"), `"`); got != "false" {
+		t.Errorf("allow_unsigned_extensions = %q", got)
 	}
 }

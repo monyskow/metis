@@ -81,7 +81,7 @@ needs it: `metis` alone serves the current folder.
   tmp/                   # metis run only: DuckDB spill files
   metis.duckdb           # optional cache, opened by metis serve -db metis.duckdb; safe to delete
   secrets.json           # optional: passwords stored by metis secret, see Secrets
-  extensions/            # optional: extensions added by hand, v<duckdb version>/<platform>/
+  extensions/            # optional: extensions from metis ext add or copied by hand, v<duckdb version>/<platform>/
   .gitignore             # data/, logs/, tmp/, sources*.sql, secrets.json*, *.duckdb
 ```
 
@@ -257,10 +257,10 @@ The same for every command.
 
 | Code | Meaning | When |
 |---|---|---|
-| 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `secret`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
-| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file, a `-sql` or a `-sql-after` file, or a `-db` file DuckDB cannot open), the engine died, a restart for memory failed, or the engine was stopped after 3 restarts for memory in 2 minutes, with no terminal to restart it; the startup data over `-max-memory` at the first start, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
-| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port`, `-max-rows` or `-max-memory`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `run` and `serve`: a stored secret that cannot be decrypted (set by another user, on another machine or another system), a `secrets.json` that is not a valid secrets file. `secret`: a bad name, an empty value, two different values typed, `rm` of a name not stored. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` or `-sql-after` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
-| 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
+| 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `secret`, `ext add`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file, a `-sql` or a `-sql-after` file, or a `-db` file DuckDB cannot open), the engine died, a restart for memory failed, or the engine was stopped after 3 restarts for memory in 2 minutes, with no terminal to restart it; the startup data over `-max-memory` at the first start, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `ext add`: the download fails (no network, HTTP error), the file is not built for this DuckDB version or platform, or it cannot be written. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
+| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port`, `-max-rows` or `-max-memory`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `run` and `serve`: a stored secret that cannot be decrypted (set by another user, on another machine or another system), a `secrets.json` that is not a valid secrets file. `secret`: a bad name, an empty value, two different values typed, `rm` of a name not stored. `ext add`: a bad name, a name metis ships, a name neither DuckDB repository has for this version and platform, the tool folder as workspace. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` or `-sql-after` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
+| 130 | interrupted | `ext add`: CTRL+C during the download. `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
 Rule of thumb: 2 means changing the command line (or the workspace files
 it names) fixes it; anything else that goes wrong is 1. A folder without
@@ -1220,6 +1220,42 @@ are not in `LICENSES/THIRD_PARTY_NOTICES.md`. Tests:
 `TestRealUserCopyOfRepositoryExtension` (`internal/engine`) and
 `TestDoctorUserExtension*` (`cmd/metis`); the ones that load `fts` fetch
 it with a scratch engine and skip without network.
+
+`metis ext add <name>` (#110, `cmd/metis/ext.go`, `internal/extension`)
+fills that folder. It is the only part of metis that downloads, and it
+does so in Go (`net/http`), not through DuckDB's `INSTALL`, which the
+`http_proxy` block stops. It asks the bundled engine for its version and
+platform, tries `https://extensions.duckdb.org/<ver>/<platform>/<name>.duckdb_extension.gz`
+(core) and on a 404 the same path on `community-extensions.duckdb.org`
+(community); no other repository, and no flag to name one. Both hosts
+serve the same files over HTTPS as over the HTTP URL `INSTALL` uses; the
+signature check at `LOAD` is what protects the file either way. The
+file is unpacked into a temporary file in the target folder and checked
+against the metadata before the signature (8 fields of 32 bytes): the
+platform must match, and for a `CPP` extension the DuckDB version too.
+For a C API extension (`C_STRUCT`, such as `h3`) field 5 is the lowest C
+API version, not the DuckDB version, so it is not compared; that is why
+`duckdb_write_info` in `scripts/lib/duckdb.sh` refuses `h3`. In both
+ABIs field 4 is the version `INSTALL` writes into the `.info` file. Then
+`<name>.duckdb_extension.info` is written, for core and community alike
+as `INSTALL` does, with the fields `INSTALL` writes on 2.0.1 except the
+HTTP etag (104) and the key fingerprint (107), which `LOAD` does not
+check; the value lengths are LEB128 as in DuckDB's serializer. Last the
+extension is renamed into place, replacing an older copy. A failed
+download or check leaves the folder as it was. `ext add` refuses a name
+metis ships (`engine.Extensions`, including `httpserver`, see above) and
+a workspace that is the tool folder, which is never written to. Exit
+codes: 2 for a bad or shipped name and for a name neither repository has
+for this version and platform (the two cases look the same: a 404 from
+both), 1 for a network or disk error, 130 for CTRL+C. Go's HTTP client
+honours `HTTPS_PROXY`. Tests: `internal/extension` (URLs, metadata of
+both ABIs, `.info` bytes against what `INSTALL` wrote for `fts` and
+`h3`, a fake repository server, a closed port for no network);
+`TestRealAddMatchesInstall` compares files and `.info` fields with a
+real `INSTALL`; `TestRealExtAdd` (`cmd/metis`) adds `fts` and `h3` and
+loads both in `metis run` and doctor; `TestRealServeLoadsAddedExtensions`
+(`internal/server`) loads both under the serve lockdown. The real ones
+skip without network.
 
 Extensions are fetched once, at build time, for the pinned DuckDB version
 and each platform, and placed in the versioned layout DuckDB expects. The
