@@ -436,7 +436,7 @@ func supervise(ctx context.Context, eng restarter, served, died <-chan error, ke
 			if eng.Running() {
 				// A crash report from before the restart is stale now.
 				select {
-				case <-died:
+				case <-died: //nolint:errcheck // stale crash report, dropped on purpose
 				default:
 				}
 			}
