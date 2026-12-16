@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -476,5 +477,48 @@ func TestAddCancelWhileHanging(t *testing.T) {
 			t.Errorf("stallBody=%v: returned after %v", stallBody, d)
 		}
 		assertOldCopy(t, req)
+	}
+}
+
+// When the .info cannot be put in place (here a folder blocks its name),
+// the old extension is back and no temporary file is left.
+func TestAddFailedInfoRenameRestoresOldCopy(t *testing.T) {
+	fts := fakeExtension("CPP", "623ee80e0b", "v2.0.1", "osx_arm64")
+	client := fakeRepos(t, map[string][]byte{"extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz": fts})
+	req := request(t, client, "fts")
+	folder := writeOld(t, req)
+	info := filepath.Join(folder, "fts.duckdb_extension.info")
+	if err := os.Remove(info); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(info, "blocker"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Add(context.Background(), req); err == nil {
+		t.Fatal("Add succeeded with a folder in place of the .info")
+	}
+	assertOldCopy(t, req)
+}
+
+// Both files are readable for other accounts, as INSTALL leaves them:
+// serve or a scheduled run may run as another user.
+func TestAddFileModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix file modes on Windows")
+	}
+	fts := fakeExtension("CPP", "623ee80e0b", "v2.0.1", "osx_arm64")
+	client := fakeRepos(t, map[string][]byte{"extensions.duckdb.org/v2.0.1/osx_arm64/fts.duckdb_extension.gz": fts})
+	res, err := Add(context.Background(), request(t, client, "fts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{res.Path, res.Path + ".info"} {
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := st.Mode().Perm(); mode != 0o644 {
+			t.Errorf("%s has mode %v, want 0644", path, mode)
+		}
 	}
 }

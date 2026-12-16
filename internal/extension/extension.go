@@ -174,33 +174,87 @@ func install(tmp string, req Request, repo Repository, folder string) (Result, e
 	}
 	path := filepath.Join(folder, req.Name+".duckdb_extension")
 	info := Info(repo, req.Version, req.Platform, req.Name, meta.ExtensionVersion)
-	// The .info goes first, so a community extension is never in place
-	// without one.
-	if err := writeFile(path+".info", info); err != nil {
+	infoTmp, err := writeTemp(path+".info", info)
+	if err != nil {
 		return Result{}, err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return Result{}, fmt.Errorf("install %s: %w", path, err)
+	if err := errors.Join(publicFile(tmp), publicFile(infoTmp)); err != nil {
+		return Result{}, errors.Join(err, removeIfExists(infoTmp))
+	}
+	if err := swapIn(tmp, infoTmp, path); err != nil {
+		return Result{}, errors.Join(err, removeIfExists(infoTmp))
 	}
 	return Result{Path: path, Repository: repo, Metadata: meta}, nil
 }
 
-// writeFile writes b to path through a temporary file in the same folder,
-// so a reader sees the old file or the new one, never a part.
-func writeFile(path string, b []byte) error {
+// publicFile makes a file from os.CreateTemp (mode 0600) readable for
+// everyone, as INSTALL leaves it: metis serve or a scheduled metis run
+// may run under another account than the one that ran ext add.
+func publicFile(path string) error {
+	if err := os.Chmod(path, 0o644); err != nil {
+		return fmt.Errorf("install %s: %w", path, err)
+	}
+	return nil
+}
+
+// swapIn moves the new extension tmp and its .info infoTmp to path and
+// path.info. The old extension is moved aside first and put back when a
+// later step fails, so the folder then holds the old pair: an old
+// extension next to a new .info would fail LOAD on the version. On
+// Windows the first step already fails while a running engine has the
+// old file loaded.
+func swapIn(tmp, infoTmp, path string) error {
+	backup := path + ".old"
+	hadOld, err := moveAside(path, backup)
+	if err != nil {
+		return err
+	}
+	restore := func(cause error) error {
+		if !hadOld {
+			return cause
+		}
+		return errors.Join(cause, os.Rename(backup, path))
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return restore(fmt.Errorf("install %s: %w", path, err))
+	}
+	if err := os.Rename(infoTmp, path+".info"); err != nil {
+		return restore(fmt.Errorf("install %s.info: %w", path, errors.Join(err, os.Rename(path, tmp))))
+	}
+	if !hadOld {
+		return nil
+	}
+	if err := os.Remove(backup); err != nil {
+		return fmt.Errorf("installed %s, but the old copy %s is left: %w", path, backup, err)
+	}
+	return nil
+}
+
+// moveAside renames path to backup and reports whether path existed.
+func moveAside(path, backup string) (bool, error) {
+	err := os.Rename(path, backup)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("replace %s: %w", path, err)
+	}
+	return true, nil
+}
+
+// writeTemp writes b to a new temporary file next to path and returns its
+// name, which does not end in .info, so LOAD never reads it.
+func writeTemp(path string, b []byte) (string, error) {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
+		return "", fmt.Errorf("write %s: %w", path, err)
 	}
 	_, writeErr := f.Write(b)
 	closeErr := f.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
-		return fmt.Errorf("write %s: %w", path, errors.Join(err, removeIfExists(f.Name())))
+		return "", fmt.Errorf("write %s: %w", path, errors.Join(err, removeIfExists(f.Name())))
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return fmt.Errorf("write %s: %w", path, errors.Join(err, removeIfExists(f.Name())))
-	}
-	return nil
+	return f.Name(), nil
 }
 
 // removeIfExists removes a temporary file; one already gone is fine.

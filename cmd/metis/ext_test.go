@@ -149,3 +149,20 @@ func TestExtAddRejectsPathNames(t *testing.T) {
 		}
 	}
 }
+
+// A shipped name in any case is refused: DuckDB matches names without case.
+func TestExtAddShippedNamesAnyCase(t *testing.T) {
+	t.Setenv(engine.HomeEnv, t.TempDir())
+	dir := t.TempDir()
+	for name, want := range map[string]string{
+		"EXCEL":      "metis ships excel already",
+		"HttpServer": "metis ships httpserver already, LOAD httpserver FROM query_farm",
+		"Mssql":      "metis ships mssql already",
+	} {
+		var stdout, stderr strings.Builder
+		code := run(context.Background(), []string{"ext", "add", "-w", dir, name}, &stdout, &stderr)
+		if code != exitUsage || !strings.Contains(stderr.String(), want) {
+			t.Errorf("%s: exit %d, stderr %q; want %d with %q", name, code, stderr.String(), exitUsage, want)
+		}
+	}
+}

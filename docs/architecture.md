@@ -1240,9 +1240,15 @@ ABIs field 4 is the version `INSTALL` writes into the `.info` file. Then
 `<name>.duckdb_extension.info` is written, for core and community alike
 as `INSTALL` does, with the fields `INSTALL` writes on 2.0.1 except the
 HTTP etag (104) and the key fingerprint (107), which `LOAD` does not
-check; the value lengths are LEB128 as in DuckDB's serializer. Last the
-extension is renamed into place, replacing an older copy. A failed
-download or check leaves the folder as it was. `ext add` refuses a name
+check; the value lengths are LEB128 as in DuckDB's serializer. Both
+files get mode 0644, so serve or a scheduled run under another account
+can read them. Last the pair is swapped in: an older extension is moved
+aside, the new extension and then the new `.info` are renamed into
+place, and if a rename fails the old extension is put back, so the
+folder never holds an old extension next to a new `.info`. On Windows
+moving aside already fails while a running engine has the old file
+loaded. A failed download or check leaves the folder as it was. Names
+are compared with the shipped ones without case, as DuckDB does. `ext add` refuses a name
 metis ships (`engine.Extensions`, including `httpserver`, see above) and
 a workspace that is the tool folder, which is never written to. Exit
 codes: 2 for a bad or shipped name and for a name neither repository has

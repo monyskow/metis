@@ -87,10 +87,13 @@ func checkExtensionName(name string) error {
 	if !extensionNameRE.MatchString(name) {
 		return fmt.Errorf("bad extension name %q: letters, digits and _ only", name)
 	}
-	if slices.Contains(engine.Extensions, name) {
-		return fmt.Errorf("metis ships %s already, %s works without ext add", name, strings.TrimSuffix(engine.Load(name), ";"))
+	// DuckDB matches extension names without case, so EXCEL is excel.
+	i := slices.IndexFunc(engine.Extensions, func(shipped string) bool { return strings.EqualFold(shipped, name) })
+	if i < 0 {
+		return nil
 	}
-	return nil
+	shipped := engine.Extensions[i]
+	return fmt.Errorf("metis ships %s already, %s works without ext add", shipped, strings.TrimSuffix(engine.Load(shipped), ";"))
 }
 
 // extensionRequest asks the bundled engine for its DuckDB version and
