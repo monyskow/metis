@@ -128,8 +128,6 @@ Open: clean shutdown of serve and run on Windows (#37).
   Duck-UI turns out to be the wrong shape for the workflow.
 - Switch the UI transport to the Quack protocol once DuckDB 2.0 is out and
   a frontend supports it.
-- Progress reporting for long `COPY` statements.
-- Parquet key-value metadata with the source query, written by `metis run`.
 
 ## Risks
 
@@ -139,17 +137,23 @@ Open: clean shutdown of serve and run on Windows (#37).
 | No mssql build for osx_amd64 and windows_arm64 | Some users excluded | Neither platform is shipped (#18); stated in the platform matrix |
 | httpserver concurrency or multi-statement limits | UI feels slow or breaks on scripts | Measured in M0; UI is for queries, scripts go through `metis run` |
 | Duck-UI config injection outside Docker is awkward | serve is clunky | M0 finds the mechanism; worst case a generated `config.js` or patch kept in the vendored build |
-| Windows/Kerberos auth to SQL Server | Blocks corporate use on Linux servers | Test early in M0 with a domain account; document SQL login as the fallback |
+| Windows auth (SSPI) to SQL Server | Blocks domain-only servers on Windows | Test with a domain account (#3); SQL login is the fallback and the only method on Linux |
 | Locked-down servers block unsigned binaries | Tool cannot run at all | Ask before M4 whether signing is needed; it changes the release process |
 | DuckDB 2.0 changes the server story | Rework of serve | Integration kept to one package; nothing else depends on httpserver |
 
 ## Decisions needed from the owner
 
 1. SQL Server authentication in the target environments: SQL login,
-   Windows domain, or both.
+   Windows domain, or both. Decided 2026-12-16: SQL login only on Linux,
+   both SQL login and Windows domain (SSPI) on Windows; Kerberos on Linux
+   is not needed (#3).
 2. Whether macOS Intel must be supported. Decided 2026-10-17: no,
    osx_amd64 is not shipped (#18).
 3. Whether servers enforce binary signing (AppLocker, Gatekeeper
    notarization).
 4. Typical data sizes, to pick sensible defaults for `--parallel` and
-   Parquet row group size.
+   Parquet row group size. Answered 2026-12-16: from 10 thousand to
+   100 million rows per table. The range is too wide for one tuned value,
+   so the defaults stay: `-parallel` is the CPU count capped at 4, and the
+   row group size is DuckDB's own default; a script sets `ROW_GROUP_SIZE`
+   in its `COPY` when it needs another.
