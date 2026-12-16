@@ -374,6 +374,17 @@ func (s *Server) Restart(ctx context.Context) error {
 	return err
 }
 
+// Halt kills the engine, without waiting for a running query, and leaves
+// it down; queries fail until Restart starts it again. The Server stays
+// usable, unlike after Stop.
+func (s *Server) Halt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.cur.Swap(nil); p != nil {
+		p.kill()
+	}
+}
+
 // Stop ends the engine: it closes stdin so DuckDB exits on its own, and kills
 // it after StopTimeout, for example when a query is still running. It also
 // aborts a start or restart in progress, and removes TempDir. Calling it

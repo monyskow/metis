@@ -450,9 +450,11 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   set; `sources.sql` or a `-sql` file can set another `memory_limit`.
   If the data loaded at start (`sources.sql`, `-sql`, `-sql-after`, for
   example a big table in the in-memory database) is already over the
-  limit, metis does not restart DuckDB in a loop: it says so and exits 1,
-  or with a terminal waits for `r`. Raise `-max-memory`, keep big tables
-  on disk with `-db`, or check `memory_limit` in `sources.sql`.
+  limit, DuckDB does not start: metis says so. After 3 restarts for memory
+  within 2 minutes, metis stops DuckDB instead of restarting it again.
+  Either way it exits 1, or with a terminal waits for `r`. Raise
+  `-max-memory`, keep big tables on disk with `-db`, or check
+  `memory_limit` in `sources.sql`.
 - If DuckDB dies, the UI shows an error until you restart it with `r`.
   Without a terminal (a service, `nohup`), `metis serve` exits with 1, also
   when a restart for memory fails.

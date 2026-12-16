@@ -64,6 +64,16 @@ func TestRealMemoryWatchdog(t *testing.T) {
 	if code, body, err := post(context.Background(), s, s.Token(), "SELECT 42 AS answer"); err != nil || code != http.StatusOK {
 		t.Fatalf("after restart: %d %v %s", code, err, body)
 	}
+
+	// Halt leaves the engine down, without OnExit, until Restart.
+	s.Halt()
+	if s.Running() || s.PID() != 0 {
+		t.Fatalf("after Halt: running %v, pid %d", s.Running(), s.PID())
+	}
+	if err := s.Restart(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mustPost(t, s, "SELECT 1 AS back")
 }
 
 // Options.MemoryLimit becomes DuckDB's memory_limit on every start, before

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -228,7 +229,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 		fmt.Fprintf(errw, "metis: %s\n", engineError(err))
 		if errors.Is(err, server.ErrOverMemory) {
-			fmt.Fprintln(errw, startupMemoryAdvice)
+			fmt.Fprintln(errw, memoryAdvice)
 		}
 		return exitFailed
 	}
@@ -429,6 +430,7 @@ func warnToolFolder(root, home string, stderr io.Writer) {
 // restarter is the part of server.Server that supervise needs.
 type restarter interface {
 	Restart(ctx context.Context) error
+	Halt()
 	Running() bool
 	PID() int
 }
@@ -443,14 +445,18 @@ type memoryAlerts struct {
 	over <-chan server.MemoryEvent
 	// running returns the queries the UI is running, to name them.
 	running func() []string
-	// now is the clock for memoryLoopWindow; nil = time.Now.
+	// now is the clock for memoryRestartWindow; nil = time.Now.
 	now func() time.Time
 }
 
-// memoryLoopWindow: an engine that goes over the limit this soon after it
-// started, with no UI query running, was filled by its startup data
-// (sources.sql, -sql, -sql-after), and a restart would end the same way.
-const memoryLoopWindow = 30 * time.Second
+// After memoryRestartLimit restarts for memory within memoryRestartWindow,
+// metis stops the engine instead of restarting it again: whatever fills it
+// (its startup data, or a query a closed browser tab left running) would
+// most likely do it again.
+const (
+	memoryRestartLimit  = 3
+	memoryRestartWindow = 2 * time.Minute
+)
 
 // sendOver puts ev into ch, a channel with one slot, replacing an event
 // still waiting there: the watchdog is the only sender, so this never
@@ -477,8 +483,10 @@ type supervisor struct {
 	mem  memoryAlerts
 	out  io.Writer
 
-	restarting  chan error // non-nil while a restart runs
-	engineSince time.Time  // when the running engine started
+	restarting chan error // non-nil while a restart runs
+	// memoryRestarts are the times of the recent restarts for memory; r
+	// clears them.
+	memoryRestarts []time.Time
 	// pendingOver is a MemoryOver that came during a restart: about the
 	// old engine, or about the new one if it was ready before the restart
 	// was reported done. Decided when it is.
@@ -493,7 +501,7 @@ func supervise(ctx context.Context, eng restarter, served, died <-chan error, ke
 	if mem.now == nil {
 		mem.now = time.Now
 	}
-	s := &supervisor{ctx: ctx, eng: eng, keys: keys, mem: mem, out: out, engineSince: mem.now()}
+	s := &supervisor{ctx: ctx, eng: eng, keys: keys, mem: mem, out: out}
 	for {
 		code := -1
 		select {
@@ -511,6 +519,7 @@ func supervise(ctx context.Context, eng restarter, served, died <-chan error, ke
 				continue
 			}
 			fmt.Fprintln(out, "metis: restarting the engine; temp tables and SET settings are lost")
+			s.memoryRestarts = nil
 			s.restart()
 		case ev := <-mem.events:
 			reportMemory(out, ev, nil)
@@ -550,8 +559,9 @@ func (s *supervisor) died(err error) int {
 	return -1
 }
 
-// overLimit restarts the engine ev is about, unless its startup data is
-// what fills it (see memoryLoopWindow). It returns an exit code, or -1.
+// overLimit restarts the engine ev is about, or stops it after too many
+// restarts for memory (see memoryRestartLimit). It returns an exit code,
+// or -1.
 func (s *supervisor) overLimit(ev server.MemoryEvent) int {
 	// The watchdog reports once per engine process: an event about an
 	// engine that is gone must not restart its successor.
@@ -562,29 +572,39 @@ func (s *supervisor) overLimit(ev server.MemoryEvent) int {
 	if s.mem.running != nil {
 		running = s.mem.running()
 	}
-	if len(running) == 0 && s.mem.now().Sub(s.engineSince) < memoryLoopWindow {
-		fmt.Fprintf(s.out, "metis: DuckDB uses %s of memory, more than the -max-memory limit of %s, %s after it started and with no UI query running\n",
-			sizeText(ev.Used), sizeText(ev.Limit), s.mem.now().Sub(s.engineSince).Round(time.Second))
-		return s.startupOverLimit()
+	now := s.mem.now()
+	s.memoryRestarts = slices.DeleteFunc(s.memoryRestarts, func(t time.Time) bool {
+		return now.Sub(t) >= memoryRestartWindow
+	})
+	if len(s.memoryRestarts) < memoryRestartLimit {
+		reportMemory(s.out, ev, running)
+		s.memoryRestarts = append(s.memoryRestarts, now)
+		s.restart()
+		return -1
 	}
-	reportMemory(s.out, ev, running)
-	s.restart()
-	return -1
+	// Not left running: the watchdog reports an engine only once, so one
+	// over the limit would go on growing unwatched.
+	s.eng.Halt()
+	fmt.Fprintf(s.out, "metis: DuckDB uses %s of memory, more than the -max-memory limit of %s; stopped it, as it was restarted %d times in %s for going over -max-memory\n",
+		sizeText(ev.Used), sizeText(ev.Limit), len(s.memoryRestarts), memoryRestartWindow)
+	for _, q := range running {
+		fmt.Fprintf(s.out, "metis: running query: %s\n", q)
+	}
+	return s.engineStopped()
 }
 
-// startupMemoryAdvice is what to do when the startup data does not fit.
-const startupMemoryAdvice = "metis: raise -max-memory, keep big tables on disk with -db, or check memory_limit in sources.sql"
+// memoryAdvice is what to do when the engine keeps going over the limit.
+const memoryAdvice = "metis: raise -max-memory, keep big tables on disk with -db, or check memory_limit in sources.sql"
 
-// startupOverLimit says that the engine's startup data needs more memory
-// than the limit, so metis does not restart it on its own. It returns
-// exitFailed without a terminal, or -1 to let the user retry with r.
-func (s *supervisor) startupOverLimit() int {
-	fmt.Fprintln(s.out, "metis: the data loaded at start (sources.sql, -sql, -sql-after) needs more memory than -max-memory allows; not restarting the engine automatically")
-	fmt.Fprintln(s.out, startupMemoryAdvice)
+// engineStopped tells what to do once metis stopped restarting the engine
+// for memory. It returns exitFailed without a terminal, or -1 to wait for
+// r.
+func (s *supervisor) engineStopped() int {
+	fmt.Fprintln(s.out, memoryAdvice)
 	if s.keys == nil {
 		return exitFailed
 	}
-	fmt.Fprintln(s.out, "metis: type r and Enter to try again")
+	fmt.Fprintln(s.out, "metis: queries fail until the engine runs again; type r and Enter to start it")
 	return -1
 }
 
@@ -599,7 +619,9 @@ func (s *supervisor) restarted(err error, died <-chan error) int {
 		}
 		fmt.Fprintf(s.out, "metis: restart failed: %s\n", engineError(err))
 		if errors.Is(err, server.ErrOverMemory) {
-			return s.startupOverLimit()
+			// The start itself went over: restarting again would too.
+			fmt.Fprintln(s.out, "metis: the data loaded at start (sources.sql, -sql, -sql-after) needs more memory than -max-memory allows")
+			return s.engineStopped()
 		}
 		if s.keys == nil {
 			// A watchdog restart failed with nobody to type r: exit, as
@@ -608,7 +630,6 @@ func (s *supervisor) restarted(err error, died <-chan error) int {
 		}
 		return -1
 	}
-	s.engineSince = s.mem.now()
 	if s.eng.Running() {
 		// A crash report from before the restart is stale now.
 		select {

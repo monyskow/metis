@@ -19,6 +19,7 @@ type fakeEngine struct {
 	running  atomic.Bool
 	pid      atomic.Int32 // 1 at first, one more after each good restart
 	restarts atomic.Int32
+	halts    atomic.Int32
 	started  chan struct{} // one value per Restart call
 	release  chan error    // the result of the pending Restart
 }
@@ -47,6 +48,11 @@ func (e *fakeEngine) Restart(ctx context.Context) error {
 }
 
 func (e *fakeEngine) Running() bool { return e.running.Load() }
+
+func (e *fakeEngine) Halt() {
+	e.halts.Add(1)
+	e.running.Store(false)
+}
 
 func (e *fakeEngine) PID() int { return int(e.pid.Load()) }
 
@@ -86,7 +92,6 @@ type superviseRun struct {
 	keys   chan struct{}
 	memory chan server.MemoryEvent
 	over   chan server.MemoryEvent
-	idle   atomic.Bool  // the fake UI runs no query
 	later  atomic.Int64 // added to the clock, in nanoseconds
 	out    *syncBuffer
 	cancel context.CancelFunc
@@ -118,13 +123,8 @@ func startSupervise(t *testing.T, withKeys bool) *superviseRun {
 	return r
 }
 
-// running is the query the fake UI runs, unless idle.
-func (r *superviseRun) running() []string {
-	if r.idle.Load() {
-		return nil
-	}
-	return []string{"SELECT big FROM wide"}
-}
+// running is the query the fake UI runs.
+func (r *superviseRun) running() []string { return []string{"SELECT big FROM wide"} }
 
 // now is the clock, moved on by later.
 func (r *superviseRun) now() time.Time { return time.Now().Add(time.Duration(r.later.Load())) }
@@ -339,51 +339,84 @@ func TestSuperviseMemoryOverDuringRestart(t *testing.T) {
 	})
 }
 
-// An engine that goes over the limit soon after it started, with no UI
-// query running, is not restarted: its startup data is what fills it, and
-// a restart would end the same way. With a terminal r retries; without one
-// metis exits 1. Later on the same engine is restarted.
-func TestSuperviseMemoryLoop(t *testing.T) {
-	ev := server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
+// overAndRestart sends a MemoryOver about the current engine and lets the
+// restart it starts succeed.
+func (r *superviseRun) overAndRestart(t *testing.T) {
+	t.Helper()
+	r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: r.eng.PID(), Used: 9e9, Limit: 8e9}
+	r.release(t)
+}
+
+// release lets the pending restart succeed and waits until supervise has
+// reported it.
+func (r *superviseRun) release(t *testing.T) {
+	t.Helper()
+	<-r.eng.started
+	done := strings.Count(r.out.String(), "engine running again")
+	r.eng.release <- nil
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.Count(r.out.String(), "engine running again") == done {
+		if time.Now().After(deadline) {
+			t.Fatalf("restart not reported:\n%s", r.out.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// After memoryRestartLimit restarts for memory within the window, the next
+// MemoryOver stops the engine instead: it is not left running over the
+// limit. With a terminal r starts it again and clears the count; without
+// one metis exits 1.
+func TestSuperviseMemoryRestartLimit(t *testing.T) {
 	t.Run("with a terminal", func(t *testing.T) {
 		r := startSupervise(t, true)
-		r.idle.Store(true)
-		r.over <- ev
-		r.out.waitFor(t, "type r and Enter to try again")
-		r.out.waitFor(t, "raise -max-memory")
+		for range memoryRestartLimit {
+			r.overAndRestart(t)
+		}
+		r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: r.eng.PID(), Used: 9e9, Limit: 8e9}
+		r.out.waitFor(t, "more than the -max-memory limit of 8.0 GB; stopped it, as it was restarted 3 times in 2m0s for going over -max-memory\n")
+		r.out.waitFor(t, "type r and Enter to start it")
+		if r.eng.Running() || r.eng.halts.Load() != 1 {
+			t.Errorf("running %v, %d halts; want stopped once", r.eng.Running(), r.eng.halts.Load())
+		}
 		r.keys <- struct{}{}
-		<-r.eng.started
-		r.eng.release <- nil
-		r.out.waitFor(t, "engine running again")
+		r.release(t)
+		// The count starts again after r: this one restarts.
+		r.overAndRestart(t)
 		r.cancel()
 		r.exitCode(t)
-		if n := r.eng.restarts.Load(); n != 1 {
-			t.Errorf("%d restarts, want 1 (the key)", n)
+		if n := r.eng.restarts.Load(); n != memoryRestartLimit+2 {
+			t.Errorf("%d restarts, want %d", n, memoryRestartLimit+2)
 		}
 	})
 	t.Run("without a terminal", func(t *testing.T) {
 		r := startSupervise(t, false)
-		r.idle.Store(true)
-		r.over <- ev
+		for range memoryRestartLimit {
+			r.overAndRestart(t)
+		}
+		r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: r.eng.PID(), Used: 9e9, Limit: 8e9}
 		if c := r.exitCode(t); c != exitFailed {
 			t.Errorf("code = %d, want %d", c, exitFailed)
 		}
-		if n := r.eng.restarts.Load(); n != 0 {
-			t.Errorf("%d restarts, want 0", n)
+		if r.eng.halts.Load() != 1 {
+			t.Error("engine not stopped")
+		}
+		if !strings.Contains(r.out.String(), "raise -max-memory") {
+			t.Errorf("no advice:\n%s", r.out.String())
 		}
 	})
-	t.Run("after the window", func(t *testing.T) {
+	t.Run("restarts older than the window", func(t *testing.T) {
 		r := startSupervise(t, false)
-		r.idle.Store(true)
-		// Taken by the loop, so it has read the clock for its start.
-		r.memory <- server.MemoryEvent{Kind: server.MemoryWarning, Used: 5e9, Limit: 8e9}
-		r.later.Store(int64(memoryLoopWindow + time.Second))
-		r.over <- ev
-		<-r.eng.started
-		r.eng.release <- nil
-		r.out.waitFor(t, "engine running again")
+		for range memoryRestartLimit {
+			r.overAndRestart(t)
+		}
+		r.later.Store(int64(memoryRestartWindow))
+		r.overAndRestart(t)
 		r.cancel()
 		r.exitCode(t)
+		if r.eng.halts.Load() != 0 {
+			t.Error("engine stopped")
+		}
 	})
 }
 
@@ -395,14 +428,14 @@ func TestSuperviseRestartOverMemory(t *testing.T) {
 		r.over <- server.MemoryEvent{Kind: server.MemoryOver, PID: 1, Used: 9e9, Limit: 8e9}
 		<-r.eng.started
 		r.eng.release <- fmt.Errorf("%w: 9000 MB used, limit 8000 MB", server.ErrOverMemory)
-		r.out.waitFor(t, "needs more memory than -max-memory allows")
+		r.out.waitFor(t, "needs more memory than -max-memory allows\nmetis: raise -max-memory")
 		if !withKeys {
 			if c := r.exitCode(t); c != exitFailed {
 				t.Errorf("code = %d, want %d", c, exitFailed)
 			}
 			continue
 		}
-		r.out.waitFor(t, "type r and Enter to try again")
+		r.out.waitFor(t, "type r and Enter to start it")
 		r.cancel()
 		if c := r.exitCode(t); c != exitOK {
 			t.Errorf("code = %d", c)
