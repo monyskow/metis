@@ -50,6 +50,8 @@ Serves the Duck-UI on 127.0.0.1 with one DuckDB engine behind it and opens
 the browser. CTRL+C stops both. The engine starts on an in-memory database
 unless -db names a file. It runs sources.sql (or sources.<env>.sql) first,
 when there is one, then each -sql file in order, again on every restart.
+Each -sql-after file runs once the engine's API is up, before the UI may
+use it: a place to lock file access (see the README).
 Without -db nothing is written to the workspace; DuckDB spills to a folder
 under the OS temp folder (TMPDIR, or TEMP on Windows, moves it).
 `
@@ -81,6 +83,8 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	maxRows := fs.Int64("max-rows", uiserver.DefaultMaxRows, "most rows a UI query may return; 0 = no limit")
 	var sqlFiles stringList
 	fs.Var(&sqlFiles, "sql", "run `file` after the sources file, at every start (relative to the current folder; repeatable, in order)")
+	var sqlAfterFiles stringList
+	fs.Var(&sqlAfterFiles, "sql-after", "run `file` after the engine's API started, before the UI uses it, at every start (relative to the current folder; repeatable, in order)")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, serveUsage)
 		fs.PrintDefaults()
@@ -119,7 +123,13 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return workspaceExit(err)
 	}
 	for _, f := range sqlFiles {
-		if err := checkSQLFlag(f); err != nil {
+		if err := checkSQLFlag("-sql", f); err != nil {
+			fmt.Fprintf(stderr, "metis: %v\n", err)
+			return workspaceExit(err)
+		}
+	}
+	for _, f := range sqlAfterFiles {
+		if err := checkSQLFlag("-sql-after", f); err != nil {
 			fmt.Fprintf(stderr, "metis: %v\n", err)
 			return workspaceExit(err)
 		}
@@ -178,6 +188,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		Env:         *env,
 		Database:    *db,
 		SQL:         sqlFiles,
+		SQLAfter:    sqlAfterFiles,
 		Log:         engineLog,
 		Hide:        hide,
 		StopTimeout: engineStopTimeout,
@@ -209,7 +220,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 	url := "http://" + ln.Addr().String() + "/"
 	keys := readRestartKey(terminalStdin(), errw)
-	fmt.Fprintf(stdout, "\n%s\n", banner(ws.Root, sources, *db, sqlFiles, srv.TempDir(), url))
+	fmt.Fprintf(stdout, "\n%s\n", banner(ws.Root, sources, *db, sqlFiles, sqlAfterFiles, srv.TempDir(), url))
 	fmt.Fprintln(stdout, "Press CTRL+C to stop.")
 	if keys != nil {
 		fmt.Fprintln(stdout, "Type r and Enter to restart the engine, which cancels a running query.")
@@ -243,7 +254,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 // banner is what serve prints once the UI is up, one "name  value" line
 // each. The ui line is what scripts look for (scripts/lib/serve.mjs).
-func banner(root, sources, db string, sql []string, tmp, url string) string {
+func banner(root, sources, db string, sql, sqlAfter []string, tmp, url string) string {
 	if sources == "" {
 		sources = "none"
 	}
@@ -258,6 +269,9 @@ func banner(root, sources, db string, sql []string, tmp, url string) string {
 	row("sources", sources)
 	for _, f := range sql {
 		row("sql", f)
+	}
+	for _, f := range sqlAfter {
+		row("sql-after", f)
 	}
 	row("database", db)
 	row("temp", tmp)
@@ -352,21 +366,21 @@ func fileInPath(dir string) string {
 	}
 }
 
-// checkSQLFlag checks that a -sql file exists and that the engine's stdin
-// can carry its path: the CLI's .read takes it quoted, with no escape for a
-// quote, and a line break would end the line.
-func checkSQLFlag(f string) error {
+// checkSQLFlag checks that the file f of flag (-sql or -sql-after) exists
+// and that the engine's stdin can carry its path: the CLI's .read takes it
+// quoted, with no escape for a quote, and a line break would end the line.
+func checkSQLFlag(flag, f string) error {
 	if strings.ContainsAny(f, "'\r\n") {
-		return fmt.Errorf("-sql %q: the path must not contain a quote or a line break", f)
+		return fmt.Errorf("%s %q: the path must not contain a quote or a line break", flag, f)
 	}
 	fi, err := os.Stat(f)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("-sql %s not found", f)
+		return fmt.Errorf("%s %s not found", flag, f)
 	case err != nil:
 		return err // permission or I/O error: keep the real cause
 	case fi.IsDir():
-		return fmt.Errorf("-sql %s is a folder, want a SQL file", f)
+		return fmt.Errorf("%s %s is a folder, want a SQL file", flag, f)
 	}
 	return nil
 }

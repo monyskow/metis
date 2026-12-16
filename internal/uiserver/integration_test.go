@@ -24,6 +24,12 @@ import (
 // point at a distribution folder built by scripts/build.sh.
 func realServer(t *testing.T) *server.Server {
 	t.Helper()
+	return realServerWith(t, server.Options{})
+}
+
+// realServerWith is realServer with opt; StopTimeout is set here.
+func realServerWith(t *testing.T, opt server.Options) *server.Server {
+	t.Helper()
 	home := os.Getenv(engine.HomeEnv)
 	if home == "" {
 		t.Skipf("%s not set", engine.HomeEnv)
@@ -41,7 +47,8 @@ func realServer(t *testing.T) *server.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := server.Start(context.Background(), eng, ws, server.Options{StopTimeout: 2 * time.Second})
+	opt.StopTimeout = 2 * time.Second
+	s, err := server.Start(context.Background(), eng, ws, opt)
 	if err != nil {
 		t.Fatal(err)
 	}

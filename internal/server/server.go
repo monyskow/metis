@@ -89,6 +89,13 @@ type Options struct {
 	// every start and restart; absolute or relative to the current folder.
 	// Errors that quote them are hidden like those of the sources file.
 	SQL []string
+	// SQLAfter lists files that run after httpserve_start succeeded, in
+	// this order, on every start and restart; absolute or relative to the
+	// current folder. The engine counts as started, and the API is used,
+	// only once they ran, so they can lock settings that would block
+	// httpserve_start (enable_external_access = false,
+	// lock_configuration = true). Errors are hidden as for SQL.
+	SQLAfter []string
 
 	// OnExit is called, from its own goroutine, when a running engine exits
 	// without Stop or Restart asking for it. err describes the exit and
@@ -103,6 +110,7 @@ type Server struct {
 	sources string    // workspace-relative, "" = none
 	db      string    // absolute path of Options.Database, "" = in memory
 	sql     []sqlFile // Options.SQL
+	after   []sqlFile // Options.SQLAfter
 	tmp     *tempDir  // TempDir and its lock
 	opt     Options
 	token   string
@@ -159,13 +167,13 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 			return nil, err
 		}
 	}
-	files := make([]sqlFile, len(opt.SQL))
-	for i, f := range opt.SQL {
-		abs, err := filepath.Abs(f)
-		if err != nil {
-			return nil, err
-		}
-		files[i] = sqlFile{label: f, path: abs}
+	files, err := absFiles(opt.SQL)
+	if err != nil {
+		return nil, err
+	}
+	after, err := absFiles(opt.SQLAfter)
+	if err != nil {
+		return nil, err
 	}
 	// Spill files go here, not into the workspace: without a database file
 	// metis serve writes nothing there, and a read-only folder works. The
@@ -182,6 +190,7 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		sources: sources,
 		db:      db,
 		sql:     files,
+		after:   after,
 		tmp:     tmp,
 		opt:     opt,
 		token:   token,
@@ -197,6 +206,19 @@ func Start(ctx context.Context, eng Engine, ws *workspace.Workspace, opt Options
 		return nil, err
 	}
 	return s, nil
+}
+
+// absFiles resolves the paths of Options.SQL or Options.SQLAfter.
+func absFiles(paths []string) ([]sqlFile, error) {
+	files := make([]sqlFile, len(paths))
+	for i, f := range paths {
+		abs, err := filepath.Abs(f)
+		if err != nil {
+			return nil, err
+		}
+		files[i] = sqlFile{label: f, path: abs}
+	}
+	return files, nil
 }
 
 // TempDir is the engine's temp folder under the OS temp folder, where
@@ -338,10 +360,14 @@ const (
 	markerOpened   = "metis: database opened"
 	markerDatabase = "metis: database attached"
 	markerSources  = "metis: sources done"
+	markerServing  = "metis: httpserver started"
 )
 
 // sqlMarker follows the i-th Options.SQL file, from 0.
 func sqlMarker(i int) string { return fmt.Sprintf("metis: sql %d done", i+1) }
+
+// sqlAfterMarker follows the i-th Options.SQLAfter file, from 0.
+func sqlAfterMarker(i int) string { return fmt.Sprintf("metis: sql-after %d done", i+1) }
 
 // step is a marker on the engine's stdin, and what broke when the engine
 // exited after the marker before it but before this one.
@@ -364,6 +390,10 @@ func (s *Server) steps() []step {
 	}
 	for i, f := range s.sql {
 		st = append(st, step{sqlMarker(i), f.label + " failed"})
+	}
+	st = append(st, step{markerServing, "engine failed to start the httpserver API"})
+	for i, f := range s.after {
+		st = append(st, step{sqlAfterMarker(i), f.label + " failed"})
 	}
 	return st
 }
@@ -414,8 +444,12 @@ const tokenVar = "metis_api_key"
 //     trust file and makes extensions signed with that key loadable.
 //  5. The database, the sources file, the Options.SQL files,
 //     httpserve_start.
+//  6. The Options.SQLAfter files. The API already listens, but the server
+//     is not ready, and the /api/ proxy forwards nothing, until the last
+//     marker went by (see waitReady).
 //
-// The sources file and each Options.SQL file run between redact markers:
+// The sources file and each Options.SQL and Options.SQLAfter file run
+// between redact markers:
 // DuckDB errors that quote them are hidden from every output (see
 // startProcess).
 //
@@ -459,10 +493,15 @@ func (s *Server) input(port int) string {
 		in += redact.Wrap(f.label, ".read "+engine.Quote(filepath.ToSlash(f.path))+"\n") +
 			".print " + sqlMarker(i) + "\n"
 	}
-	return in +
-		"SET VARIABLE " + tokenVar + " = " + engine.Quote(s.token) + ";\n" +
+	in += "SET VARIABLE " + tokenVar + " = " + engine.Quote(s.token) + ";\n" +
 		fmt.Sprintf("SELECT httpserve_start(%s, %d, getvariable('%s')) AS httpserver;\n", engine.Quote(Host), port, tokenVar) +
-		"RESET VARIABLE " + tokenVar + ";\n"
+		"RESET VARIABLE " + tokenVar + ";\n" +
+		".print " + markerServing + "\n"
+	for i, f := range s.after {
+		in += redact.Wrap(f.label, ".read "+engine.Quote(filepath.ToSlash(f.path))+"\n") +
+			".print " + sqlAfterMarker(i) + "\n"
+	}
+	return in
 }
 
 // killWait bounds how long kill waits for Wait after the kill signal. Wait
@@ -504,7 +543,7 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 	if s.sources != "" {
 		files = append(files, redact.File{Label: s.sources, Path: filepath.Join(s.root, s.sources)})
 	}
-	for _, f := range s.sql {
+	for _, f := range append(slices.Clone(s.sql), s.after...) {
 		files = append(files, redact.File{Label: f.label, Path: f.path})
 	}
 	hide := redact.New(files...).WithValues(s.opt.Hide...).Keep(s.markers()...)
@@ -560,7 +599,8 @@ func (s *Server) startProcess(ctx context.Context, port int) (*process, error) {
 }
 
 // waitReady polls the API with a query until it answers, the process exits
-// or ctx ends.
+// or ctx ends. With Options.SQLAfter files it also waits for the marker
+// after the last one: the API answers while they still run.
 func (s *Server) waitReady(ctx context.Context, p *process, port int) error {
 	url := "http://" + net.JoinHostPort(Host, strconv.Itoa(port)) + "/"
 	nonce, err := NewToken()
@@ -578,9 +618,14 @@ func (s *Server) waitReady(ctx context.Context, p *process, port int) error {
 		case <-pingCtx.Done():
 		}
 	}()
+	afterDone := func() bool { return len(s.after) == 0 || p.steps.seen(sqlAfterMarker(len(s.after)-1)) }
 	for {
-		if ok, err := s.ping(pingCtx, url, nonce); ok || err != nil {
+		ok, err := s.ping(pingCtx, url, nonce)
+		if err != nil {
 			return err
+		}
+		if ok && afterDone() {
+			return nil
 		}
 		select {
 		case <-p.done:
@@ -637,7 +682,7 @@ func (s *Server) startError(p *process) error {
 			continue
 		}
 		if i == len(steps)-1 {
-			return p.exitError("engine failed to start the httpserver API")
+			return p.exitError("engine exited during start")
 		}
 		return p.exitError(steps[i+1].failed)
 	}

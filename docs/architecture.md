@@ -214,8 +214,8 @@ The same for every command.
 | Code | Meaning | When |
 |---|---|---|
 | 0 | done | `run`: every script ok. `doctor`: all good. `init`, `version`, `secret`, `-h`. `serve` (also `metis` with no arguments, or with a flag first): stopped with CTRL+C or SIGTERM after the UI was up |
-| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file or a `-sql` file, or a `-db` file DuckDB cannot open), the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
-| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port` or `-max-rows`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `run` and `serve`: a stored secret that cannot be decrypted (set by another user, on another machine or another system), a `secrets.json` that is not a valid secrets file. `secret`: a bad name, an empty value, two different values typed, `rm` of a name not stored. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
+| 1 | failed | `run`: a script failed; the engine is missing or broken; `logs/`, `data/` or `tmp/` cannot be created; the log or report cannot be written; the workspace folder, `scripts/`, the sources file or `secrets.json` cannot be read (permission, I/O). `serve`: the same engine and file problems, its temp folder under the OS temp folder cannot be created, the UI not embedded in the binary, the engine failed to start (also a failing statement in the sources file, a `-sql` or a `-sql-after` file, or a `-db` file DuckDB cannot open), the engine died with no terminal to restart it, the UI server failed, the UI port cannot be opened for any reason other than "`-port` taken" (no free port, too many open files, ...). `doctor`: problems found. `init`: files cannot be created. `secret`: `secrets.json` cannot be read or written, the system store fails (for example a locked Keychain); the same store failure in `run` and `serve` |
+| 2 | bad arguments | unknown command or flag, wrong number of arguments, bad `-stage-filter`, `-port` or `-max-rows`, the `-w` folder missing or not a folder, `sources.<env>.sql` missing, only `sources.<env>.sql` files and no `-env`, unknown script, no scripts to run, no script matches the stage filter, a script path with a quote. `run` and `serve`: a stored secret that cannot be decrypted (set by another user, on another machine or another system), a `secrets.json` that is not a valid secrets file. `secret`: a bad name, an empty value, two different values typed, `rm` of a name not stored. `serve`: the `-port` given is in use by another program (`EADDRINUSE`, `WSAEADDRINUSE` on Windows); a `-sql` or `-sql-after` file missing, a folder, or with a quote or line break in its path; the folder of `-db` missing, `-db` a folder, or with a line break in its path |
 | 130 | interrupted | `run`: CTRL+C or SIGTERM during the run; running scripts are killed, the rest is skipped, the log and report are still written. `serve`: interrupted while the engine was starting |
 
 Rule of thumb: 2 means changing the command line (or the workspace files
@@ -400,16 +400,16 @@ Compatibility rules:
 ## `metis serve`
 
 ```
-metis serve [-w <dir>] [-env <name>] [-db <file>] [-sql <file>]... [-port <ui-port>] [-max-rows <n>] [-no-open]
+metis serve [-w <dir>] [-env <name>] [-db <file>] [-sql <file>]... [-sql-after <file>]... [-port <ui-port>] [-max-rows <n>] [-no-open]
 metis [flags]     # the same: no command, or a flag first, is serve
 ```
 
 The workspace is any existing folder (`-w`, default the current one);
 `sources.sql` is optional (see [metis run](#metis-run) for the two cases
-that stay exit 2). `-db` and `-sql` paths are relative to the current
-folder, not to `-w`, like any other file argument, and are checked before
-anything starts: a missing `-sql` file, or a missing folder for `-db`, is
-exit 2. When `-db` is not given and the workspace has a `metis.duckdb`
+that stay exit 2). `-db`, `-sql` and `-sql-after` paths are relative to
+the current folder, not to `-w`, like any other file argument, and are
+checked before anything starts: a missing `-sql` or `-sql-after` file, or
+a missing folder for `-db`, is exit 2. When `-db` is not given and the workspace has a `metis.duckdb`
 (which serve opened by default before #75), metis prints
 `found metis.duckdb, not opened; use -db metis.duckdb`, with the path as
 `-db` takes it from the current folder: relative when the workspace is at
@@ -478,6 +478,11 @@ Scheduler or with redirected stdin it never waits.
    .print metis: hide end
    .print metis: sql 1 done
    SELECT httpserve_start('127.0.0.1', <api-port>, '<token>') AS httpserver;
+   .print metis: httpserver started
+   .print metis: hide begin lock.sql      -- each -sql-after file, in order
+   .read '<absolute path of lock.sql>'
+   .print metis: hide end
+   .print metis: sql-after 1 done
    ```
    The alias keeps the token out of the result header DuckDB prints, which
    `metis serve` shows in the terminal.
@@ -528,6 +533,20 @@ Scheduler or with redirected stdin it never waits.
      (`CREATE OR REPLACE`, `IF NOT EXISTS`). A path with a quote or a line
      break is refused (exit 2): the CLI's `.read` has no escape for a
      quote.
+   - The `-sql-after` files run after `httpserve_start`, on every start
+     and restart, hidden and reported like the `-sql` files (#91). They
+     exist for settings `httpserve_start` refuses to start under:
+     `enable_external_access = false` fails it with "httpserve_start is
+     disabled because enable_external_access is false". Set afterwards,
+     the server keeps running and each request's new connection gets the
+     locked settings, so a workspace can set `allowed_paths`,
+     `allowed_directories`, `enable_external_access = false` and
+     `lock_configuration = true` for SQL from the UI. Spilling into the
+     serve temp folder still works under the lock: the buffer manager's
+     temp files do not go through the external-access check (checked on
+     DuckDB 2.0.1 with a 600 MB window sort, `TestRealSQLAfterLocksFileAccess`),
+     so metis adds nothing to `allowed_directories`. Databases attached
+     before the lock (`-db`, `sources.sql`) stay readable and writable.
    - With `-db`, WAL replay happens at the `ATTACH`, and DuckDB
      checkpoints attached databases on exit.
    `<api-port>` is chosen free on loopback; if another program takes it
@@ -553,16 +572,20 @@ Scheduler or with redirected stdin it never waits.
      `httpserve_start` and ignores the end of stdin.
    - Ready means a query with the token returns 200 and a random value it
      selected (`/ping` answers without a token, and a foreign service on the
-     port could answer 200, so neither proves anything). If DuckDB exits first,
+     port could answer 200, so neither proves anything), and, with
+     `-sql-after` files, the marker after the last one went by: the API
+     answers while they still run, and the `/api/` proxy forwards nothing
+     until the engine is ready, so no UI query runs before the lock. If DuckDB exits first,
      the `.print` markers tell which step broke: `LOAD httpserver`,
      forbidding new repositories, attaching the `-db` file (for example
      locked by another process: "duckdb failed to open data.duckdb" with
      DuckDB's message), making it the default (`USE`, `DETACH memory`),
      `sources.sql` or a `-sql` file ("setup.sql failed" with DuckDB's
-     message, its text hidden), or `httpserve_start`.
+     message, its text hidden), `httpserve_start`, or a `-sql-after`
+     file (the same way).
    - Restart (the only cancel, see limits) kills the process and starts it
-     again with the same token and port; `sources.sql` and the `-sql`
-     files run again, an in-memory database starts empty. If the
+     again with the same token and port; `sources.sql`, the `-sql` and the
+     `-sql-after` files run again, an in-memory database starts empty. If the
      port was picked automatically and is taken meanwhile, the engine moves
      to a new free port, so the `/api/` proxy reads the address per request.
    - httpserver handles one connection at a time and keeps idle
@@ -740,8 +763,8 @@ Scheduler or with redirected stdin it never waits.
    a running query at worst (on Windows the job object ends it at once,
    see [Shutdown on Windows](#shutdown-on-windows)).
 6. When stdin is a terminal, typing `r` and Enter restarts the engine:
-   the only way to cancel a stuck query (issue #8). sources.sql and the
-   `-sql` files run again, temp tables, `SET` settings and an in-memory
+   the only way to cancel a stuck query (issue #8). sources.sql, the
+   `-sql` and the `-sql-after` files run again, temp tables, `SET` settings and an in-memory
    database are lost. The UI has no restart button.
    The restart runs in the background; another `r` meanwhile is refused.
    As a background job (`metis serve &`) metis ignores SIGTTIN, so reading
@@ -1026,7 +1049,8 @@ httpserver FROM query_farm`, `SET allow_extension_repositories =
 the `-sql` files or the API from adding a repository with a key of its own
 (`CREATE EXTENSION REPOSITORY ... USING PUBLIC KEY`), which would make
 extensions signed with that key loadable. Other settings still work, so
-there is no `lock_configuration`. `metis run` never gets `-unsigned`.
+metis sets no `lock_configuration`; a workspace may, in a `-sql-after`
+file (see step 2). `metis run` never gets `-unsigned`.
 Tests: `TestRealLockedDown`, `TestRealSQLFileLockedDown` and
 `TestRealReadOnlyTrustFolder` (`internal/server`) and the serve part of
 `scripts/smoke.sh`.
