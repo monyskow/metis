@@ -284,3 +284,71 @@ EOF
   done <"$work/order"
   )
 }
+
+# Replaces the one occurrence of <old> in the files under <dist> that match
+# <glob> with <new>, as plain text on one line (<old> holds no newline).
+# Fails when <old> occurs zero times or more than once over all those
+# files: a Duck-UI release that changed the code must stop the build, not
+# ship it unpatched. awk does the work because bash pattern expansions take
+# seconds on a minified bundle; ENVIRON passes the texts without the
+# backslash processing of awk -v.
+duckui_replace_once() { # dist glob old new
+  local dist="$1" glob="$2" old="$3" new="$4" file count found=0 target="" final_newline=""
+  if [ -z "$old" ] || [[ "$old" == *$'\n'* ]]; then
+    echo "duckui_replace_once: the text to replace must be one non-empty line" >&2
+    return 1
+  fi
+  # The glob must expand, so it is unquoted.
+  # shellcheck disable=SC2206
+  local files=("$dist"/$glob)
+  for file in "${files[@]}"; do
+    [ -f "$file" ] || continue
+    count="$(OLD="$old" awk '
+      {
+        rest = $0
+        while ((at = index(rest, ENVIRON["OLD"])) > 0) {
+          n++
+          rest = substr(rest, at + length(ENVIRON["OLD"]))
+        }
+      }
+      END { print n + 0 }' "$file")" || return 1
+    [ "$count" = 0 ] && continue
+    found=$((found + count))
+    target="$file"
+  done
+  if [ "$found" != 1 ]; then
+    echo "Duck-UI bundle changed: want exactly one '$old' in $dist/$glob, found $found." >&2
+    echo "Review the new Duck-UI code and update duckui_skip_wasm_extension_installs in scripts/lib/duckui.sh." >&2
+    return 1
+  fi
+  # awk ends every line it prints with a newline; the last line gets one
+  # only when the file had one, so nothing but <old> changes.
+  [ -n "$(tail -c1 "$target")" ] || final_newline=1
+  OLD="$old" NEW="$new" FINAL_NEWLINE="$final_newline" awk '
+    NR > 1 { printf "\n" }
+    {
+      line = $0
+      at = index(line, ENVIRON["OLD"])
+      if (at > 0) line = substr(line, 1, at - 1) ENVIRON["NEW"] substr(line, at + length(ENVIRON["OLD"]))
+      printf "%s", line
+    }
+    END { if (ENVIRON["FINAL_NEWLINE"] != "") printf "\n" }' "$target" >"$target.part" || return 1
+  mv "$target.part" "$target"
+}
+
+# Stops the in-browser DuckDB-WASM engine from installing the excel and
+# ducklake extensions at start. Both are fetched from extensions.duckdb.org,
+# which the metis CSP blocks, so the install always fails: excel only logs a
+# warning, ducklake also shows the "Some extensions failed to load" toast on
+# every page load. Neither extension works offline anyway. parquet stays in
+# the list because it is built into duckdb-wasm and fetches nothing.
+# The backticks are JavaScript template literals, not shell expansions.
+# shellcheck disable=SC2016
+duckui_skip_wasm_extension_installs() { # dist
+  duckui_replace_once "$1" 'assets/engine-*.js' \
+    'try{await t.query(`INSTALL excel`),await t.query(`LOAD excel`)}catch(e){console.warn(`[DuckDB] Failed to install/load excel extension:`,e)}' \
+    '' || return 1
+  duckui_replace_once "$1" 'assets/store-*.js' \
+    'for(let e of[`parquet`,`ducklake`])try{' \
+    'for(let e of[`parquet`])try{' || return 1
+}

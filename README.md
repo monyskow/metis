@@ -778,7 +778,9 @@ Python cell (and that a Python cell shows metis's message), then stops
 serve with SIGTERM and
 expects exit code 0 (on Windows it kills the process tree instead and
 does not check the exit). It fails on any request or resource hint to a
-host other than 127.0.0.1, localhost or [::1], and on any CSP violation.
+host other than 127.0.0.1, localhost or [::1], on any CSP violation, and
+on a failed extension install in the in-browser engine (the cause of
+Duck-UI's "Some extensions failed to load" toast).
 Needs Node 22+ and Chrome, Chromium or Edge (Edge only with `-chrome`
 or `CHROME`); no npm packages. Run it before a
 release on each platform. Exit codes: 0 ok, 1 check failed, 2 setup error.
@@ -794,8 +796,8 @@ node scripts/check-offline-ui.mjs -inject fetch:https://example.com/   # must fa
 `preconnect:URL`, `script:URL`, `inline` or `eval`.
 
 Allowed, and listed in the output: the in-browser engine's fetch of the
-`excel`, `ducklake` and (not every run) `autocomplete` WASM extensions
-from `extensions.duckdb.org` (CSP blocks it), one CSP eval report from `assets/store-*.js` (zod probing
+`autocomplete` WASM extension from `extensions.duckdb.org` (not every run;
+CSP blocks it), one CSP eval report from `assets/store-*.js` (zod probing
 `Function("")`), and the browser's own background traffic, which the
 proxies refuse. The UI tab runs in a browser context of its own with its
 own proxy, so the browser's background traffic (update, sign-in,
