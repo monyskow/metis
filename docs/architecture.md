@@ -791,7 +791,12 @@ Scheduler or with redirected stdin it never waits.
    and `check-offline-ui.mjs` fails on any `excel` or `ducklake` fetch
    and on Duck-UI's "[DuckDB] Failed to install" warning.
    DuckLake and Excel do not work in the in-browser engine, as before;
-   Excel works through `/api/`. One `script-src`
+   Excel works through `/api/`. The patched chunks keep their upstream
+   names, which `assets/` serves as immutable and Duck-UI's service worker
+   caches first, so a browser that loaded an unpatched build of the same
+   Duck-UI version on the same origin (a fixed `-port`) keeps the old code.
+   No release shipped Duck-UI v2.6.1 unpatched; a later change to the patch
+   on an unchanged Duck-UI version would need new chunk names. One `script-src`
    eval report comes from a library probing `Function("")` inside
    try/catch (zod's JIT check); it falls back without eval.
    `/databases/manifest.json` (sample datasets) is not in the tarball and
