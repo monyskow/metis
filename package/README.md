@@ -36,7 +36,7 @@ and the Windows Task Scheduler. Always pass `-w` there.
 | Windows | Linux / macOS |
 |---|---|
 | `.\metis.exe run -w C:\etl` | `./metis run -w ~/etl` |
-| `.\metis.exe run -w C:\etl -stage-filter 10,20` | `./metis run -w ~/etl -stage-filter 10,20` |
+| `.\metis.exe run -w C:\etl -stage-filter '10,20'` | `./metis run -w ~/etl -stage-filter 10,20` |
 | `.\metis.exe run -w C:\etl scripts\10_a.sql` | `./metis run -w ~/etl scripts/10_a.sql` |
 
 Each run writes `logs/run-<timestamp>.log` and `.json` in the workspace.
