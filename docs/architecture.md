@@ -49,9 +49,9 @@ metis-<version>-<os>-<arch>/
     postgres_scanner.duckdb_extension
     mysql_scanner.duckdb_extension
     excel.duckdb_extension
-  README.md
   extension_repositories/
     query_farm.duckdb_extension.repo.json   # trust file: Query.Farm's two public keys
+  README.md            # short user guide, source package/README.md; build.sh fails without it
   LICENSE              # metis, MIT
   LICENSES/            # DuckDB, Mbed TLS, OpenSSL, httpserver, Duck-UI, fonts, THIRD_PARTY_NOTICES.md, sources/ (mysql_scanner LGPL source)
 ```
