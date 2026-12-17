@@ -397,7 +397,9 @@ class UI extends Page {
     await this.eval("window.metisCheckOldPage = true");
     this.rec.pageLoads++;
     await this.cdp.send("Page.reload", {}, this.sid);
-    for (const deadline = Date.now() + 30_000; await this.eval("window.metisCheckOldPage === true"); await sleep(100)) {
+    // While the old page goes away, CDP may refuse the evaluate: not loaded yet.
+    const oldPage = () => this.eval("window.metisCheckOldPage === true").catch(() => true);
+    for (const deadline = Date.now() + 30_000; await oldPage(); await sleep(100)) {
       if (Date.now() > deadline) throw new Error("UI: the page does not reload");
     }
     await this.boot();
