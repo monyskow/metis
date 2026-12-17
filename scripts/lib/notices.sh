@@ -70,6 +70,20 @@ notices_downloads() { # duckdb-version
   # The line range is for v2.0.1; duckdb_line_range fails if it moved.
   echo "duckdb-merge_sort_tree.hpp $d/src/include/duckdb/execution/merge_sort_tree.hpp#L27-L49 merge sort tree (src/include/duckdb/execution/merge_sort_tree.hpp, from salesforce.com)|MIT|$cli"
   echo "robin-hood-hashing-LICENSE $gh/martinus/robin-hood-hashing/3.11.5/LICENSE robin-hood-hashing 3.11.5 hash constants (src/common/checksum.cpp, src/common/types/hash.cpp)|MIT|$cli"
+  # Apache Arrow code in DuckDB's own sources, built into the core by
+  # src/common/adbc: a cut-down nanoarrow (nanoarrow.h and three files in
+  # src/common/adbc/nanoarrow) and the ADBC API header, taken from ADBC
+  # 0.7.0 ("Updating ADBC to 0.7", 2710e619e2). Each carries only the ASF
+  # header, so the upstream NOTICE files and the plain Apache-2.0 text go
+  # with it. DuckDB does not record its nanoarrow version; NOTICE.txt is the
+  # same in 0.1.0, 0.2.0 and the commit the Duck-UI list pins. The upstream
+  # LICENSE.txt files are not used: ADBC's lists Go and Python modules and
+  # nanoarrow's adds flatcc, none of which DuckDB compiles in.
+  echo "duckdb-nanoarrow.h $d/src/include/duckdb/common/arrow/nanoarrow/nanoarrow.h#L1-L16 Apache Arrow nanoarrow (src/include/duckdb/common/arrow/nanoarrow/nanoarrow.h, src/common/adbc/nanoarrow/allocator.cpp, metadata.cpp, schema.cpp)|Apache-2.0|$cli"
+  echo "arrow-nanoarrow-NOTICE.txt $gh/apache/arrow-nanoarrow/665794510011c07d4a6932b248608c2c02113796/NOTICE.txt Apache Arrow nanoarrow (NOTICE, arrow-nanoarrow 6657945100)|Apache-2.0|$cli"
+  echo "duckdb-adbc.h $d/src/include/duckdb/common/adbc/adbc.h#L7-L22 Apache Arrow ADBC 0.7.0 API (src/include/duckdb/common/adbc/adbc.h, options.h, adbc-init.hpp)|Apache-2.0|$cli"
+  echo "arrow-adbc-NOTICE.txt $gh/apache/arrow-adbc/efb72b4729e0f99c7d1f6723c1a966e011fa478f/NOTICE.txt Apache Arrow ADBC (NOTICE, apache-arrow-adbc-0.7.0)|Apache-2.0|$cli"
+  echo "apache-LICENSE-2.0.txt https://www.apache.org/licenses/LICENSE-2.0.txt Apache License 2.0 text (Apache Arrow nanoarrow and ADBC above)|Apache-2.0|$cli"
   echo "duckdb-linenoise-LICENSE $d/tools/shell/linenoise/LICENSE linenoise|BSD-2-Clause|bin/duckdb"
   echo "unicode-cldr-LICENSE $gh/unicode-org/cldr/release-$CLDR_VERSION/LICENSE Unicode CLDR $CLDR_VERSION data (icu extension)|Unicode-3.0|bin/duckdb"
 
