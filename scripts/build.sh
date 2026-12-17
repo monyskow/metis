@@ -167,6 +167,9 @@ if ! duckdb_wasm_base_found; then
   echo "Duck-UI bundle layout changed: want one duckdb-wasm base build (duckdb-base-*.wasm and its worker, each behind a URL stub) in $UI_DIST/assets" >&2
   exit 1
 fi
+# The in-browser engine would fetch the excel and ducklake extensions at
+# start, which the CSP blocks; see duckui_skip_wasm_extension_installs.
+duckui_skip_wasm_extension_installs "$UI_DIST"
 
 # The pinned version must have a checksum file with every value. A trial
 # version (DUCKDB_VERSION override) may have none, then nothing is verified.

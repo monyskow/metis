@@ -10,9 +10,11 @@
 //     cell that does not show metis's "Python cells do not work" message;
 //   - any request from a page or worker to a host other than 127.0.0.1,
 //     localhost or [::1] (CDP Network events), except the known in-browser
-//     fetch of the excel, ducklake and autocomplete WASM extensions from
-//     extensions.duckdb.org, which the CSP blocks (autocomplete only when
-//     the editor asks for completions in time, so not on every run);
+//     fetch of the autocomplete WASM extension from extensions.duckdb.org,
+//     which the CSP blocks (only when the editor asks for completions in
+//     time, so not on every run). The excel and ducklake fetches at start
+//     are removed by scripts/build.sh, so they fail the check like any
+//     other outbound request;
 //   - any <link rel=preconnect|dns-prefetch|prefetch|preload> to such a host
 //     left in the page (these never show up as CDP requests);
 //   - any connection to the page proxy, a deny-all proxy set on the
@@ -24,9 +26,12 @@
 //     deny-all proxy set for the whole browser, is refused there and only
 //     counted, whatever the host. A probe tab first proves that the UI's
 //     context really uses the page proxy (setup error otherwise);
-//   - any CSP violation, except those extension fetches and one eval report
+//   - any CSP violation, except that extension fetch and one eval report
 //     from assets/store-*.js (zod tests `Function("")` inside try/catch and
-//     falls back without eval).
+//     falls back without eval);
+//   - a "[DuckDB] Failed to install" console warning: a failed extension
+//     install at start, which for ducklake also shows Duck-UI's "Some
+//     extensions failed to load" toast.
 //
 // Needs Node 22+ (global WebSocket) and Chrome, Chromium or Edge. No npm
 // packages.
@@ -63,7 +68,9 @@ import { findDist, startServe, stopServe } from "./lib/serve.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const EXTENSION_HOST = "extensions.duckdb.org";
-const EXTENSION_PATH = /\/(excel|ducklake|autocomplete)\.duckdb_extension/;
+const EXTENSION_PATH = /\/autocomplete\.duckdb_extension/;
+// Duck-UI's warning when an extension install at start fails.
+const FAILED_INSTALL = /\[DuckDB\] Failed to install/;
 // The one eval probe: zod's JIT check, bundled into the store chunk.
 const EVAL_PROBE_SOURCE = /\/assets\/store-[\w-]+\.js$/;
 const EVAL_PROBE_TEXT =
@@ -218,6 +225,7 @@ class Recorder {
     this.known = [];
     this.evalIssues = 0;
     this.evalConsole = 0;
+    this.failedInstalls = [];
     this.inflight = new Map(); // session:requestId -> {url, type, at}
     this.failed = [];
   }
@@ -284,6 +292,8 @@ class Recorder {
   // is known only when every URL in it is a known extension fetch, or when it
   // is the first eval refusal (the zod probe, also reported as an issue).
   logText(text) {
+    // Duck-UI warns before its toast; the toast itself never reaches the log.
+    if (FAILED_INSTALL.test(text)) this.failedInstalls.push(text.slice(0, 300));
     if (!/Refused to|Content Security Policy/.test(text)) return;
     const urls = text.match(/https?:\/\/[^\s'"]+/g) || [];
     if (urls.length > 0 && urls.every(isKnownExtension)) return;
@@ -683,6 +693,7 @@ async function main() {
     if (!PROFILE_BACKGROUND.has(proxyHost(h))) failures.push(`outbound request through the page proxy: ${h}`);
   }
   for (const v of rec.violations) failures.push(`CSP violation: ${v}`);
+  for (const w of rec.failedInstalls) failures.push(`in-browser extension install failed: ${w}`);
 
   if (!setupError) {
     log(

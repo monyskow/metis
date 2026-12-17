@@ -3,6 +3,7 @@ package ui
 import (
 	"io/fs"
 	"path"
+	"strings"
 	"testing"
 )
 
@@ -51,5 +52,42 @@ func TestBundleDuckDBWASM(t *testing.T) {
 	}
 	if worker != 1 {
 		t.Errorf("found %d duckdb-browser-base worker files under assets/, want 1", worker)
+	}
+}
+
+// TestBundleSkipsWASMExtensionInstalls checks that build.sh removed the
+// boot-time installs of the excel and ducklake WASM extensions from the
+// embedded bundle (duckui_skip_wasm_extension_installs in
+// scripts/lib/duckui.sh). The CSP blocks those fetches, and the failed
+// ducklake install shows a "Some extensions failed to load" toast on every
+// page load.
+func TestBundleSkipsWASMExtensionInstalls(t *testing.T) {
+	if !Available() {
+		t.Skip("Duck-UI bundle not embedded; run scripts/build.sh")
+	}
+	removed := []string{
+		"INSTALL excel",
+		"[`parquet`,`ducklake`]",
+	}
+	err := fs.WalkDir(FS(), "assets", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || path.Ext(name) != ".js" {
+			return nil
+		}
+		content, err := fs.ReadFile(FS(), name)
+		if err != nil {
+			return err
+		}
+		for _, text := range removed {
+			if strings.Contains(string(content), text) {
+				t.Errorf("%s still holds %q: the in-browser engine would fetch the extension at start", name, text)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

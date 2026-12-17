@@ -777,10 +777,26 @@ Scheduler or with redirected stdin it never waits.
    | `connect-src 'self' data: blob:` | `/api/` and bundle files only; no `https:` |
    | `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, `frame-ancestors 'none'` | Hardening; nothing in the UI needs more |
 
-   Expected console noise with this CSP: the in-browser engine's fetch of
-   the `excel` and `ducklake` WASM extensions from `extensions.duckdb.org` is
-   blocked (connect-src), and sometimes `autocomplete` too when the editor
-   asks for completions; Duck-UI logs it and continues. One `script-src`
+   Expected console noise with this CSP: sometimes the in-browser engine's
+   fetch of the `autocomplete` WASM extension from `extensions.duckdb.org`,
+   when the editor asks for completions, is blocked (connect-src); Duck-UI
+   logs it and continues. Duck-UI also installs `excel` and `ducklake` when
+   the engine starts. Those fetches always failed under this CSP, and the
+   failed `ducklake` install showed a "Some extensions failed to load" toast
+   on every page load, so `scripts/build.sh` removes both installs from the
+   bundle (`duckui_skip_wasm_extension_installs` in `scripts/lib/duckui.sh`,
+   an exact text replacement in `assets/engine-*.js` and
+   `assets/store-*.js`). The build fails when a Duck-UI bump no longer has
+   that exact text, `internal/ui/bundle_test.go` checks the embedded bundle,
+   and `check-offline-ui.mjs` fails on any `excel` or `ducklake` fetch
+   and on Duck-UI's "[DuckDB] Failed to install" warning.
+   DuckLake and Excel do not work in the in-browser engine, as before;
+   Excel works through `/api/`. The patched chunks keep their upstream
+   names, which `assets/` serves as immutable and Duck-UI's service worker
+   caches first, so a browser that loaded an unpatched build of the same
+   Duck-UI version on the same origin (a fixed `-port`) keeps the old code.
+   No release shipped Duck-UI v2.6.1 unpatched; a later change to the patch
+   on an unchanged Duck-UI version would need new chunk names. One `script-src`
    eval report comes from a library probing `Function("")` inside
    try/catch (zod's JIT check); it falls back without eval.
    `/databases/manifest.json` (sample datasets) is not in the tarball and
@@ -1515,10 +1531,10 @@ strict CSP and the response cap described under `metis serve`.
 2. **Network after build.** The release tarball bundles both DuckDB-WASM
    builds and fonts. With a deny-all proxy and the strict CSP, page load,
    profile creation, catalog browse and queries made no outbound request.
-   The in-browser WASM engine tries to fetch `excel` and `ducklake` from
-   `extensions.duckdb.org` at boot; CSP blocks it, the UI logs it and
-   continues. Pyodide (Python cells), the "Try a dataset" cards, Duck Brain
-   (AI) and maps reach the internet only when used, and CSP blocks them.
+   The in-browser WASM engine tried to fetch `excel` and `ducklake` from
+   `extensions.duckdb.org` at boot; CSP blocked it. The build now removes
+   those installs (see the CSP notes above). Pyodide (Python cells), the
+   "Try a dataset" cards, Duck Brain (AI) and maps reach the internet only when used, and CSP blocks them.
    STUN is off with `DUCK_UI_STUN_URLS = ""`.
    Duck-UI publishes `duck-ui-<ver>-dist.tar.gz` with checksums on each
    GitHub release. metis pins one version and its SHA-256 instead of
