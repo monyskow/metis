@@ -665,8 +665,9 @@ Scheduler or with redirected stdin it never waits.
      and `.mjs` only, `no-cache` with a content-hash ETag), which hide Duck-UI's notebook Python
      cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
      offline and under this CSP they always fail. Duck-UI v2.6.1 has no
-     setting to turn them off, and metis does not patch the bundle or ship
-     Pyodide (decision in #73). So:
+     setting to turn them off, and metis neither patches the bundle for
+     Python cells nor ships Pyodide (decision in #73; the one build-time
+     bundle patch is the extension install fix, see below). So:
      - `ui.css` hides the Python item of the "add cell" menu (the menu item
        with the `lucide-square-terminal` icon, in a menu that also has the
        SQL and Markdown icons: items have no id, and CSS cannot match their
