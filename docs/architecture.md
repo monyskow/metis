@@ -663,7 +663,7 @@ Scheduler or with redirected stdin it never waits.
    - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`
      and `.mjs` only, `no-cache` with a content-hash ETag), which hide Duck-UI's notebook Python
      cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
-     offline and under this CSP they always fail. Duck-UI v2.4.0 has no
+     offline and under this CSP they always fail. Duck-UI v2.6.1 has no
      setting to turn them off, and metis does not patch the bundle or ship
      Pyodide (decision in #73). So:
      - `ui.css` hides the Python item of the "add cell" menu (the menu item
@@ -683,7 +683,7 @@ Scheduler or with redirected stdin it never waits.
      Limits: the hidden menu item is still reachable with the arrow keys,
      and the SQL badge still takes Enter when focused with Tab; either
      gives a Python cell that shows the message above. The selectors match
-     v2.4.0 markup; `TestBundleOverrides` (runs when the bundle is
+     v2.6.1 markup; `TestBundleOverrides` (runs when the bundle is
      embedded) and `scripts/check-offline-ui.mjs` fail when a Duck-UI bump
      breaks them.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
@@ -789,20 +789,20 @@ Scheduler or with redirected stdin it never waits.
    What the UI loads at start in httpserver mode: all bundle chunks, the
    fonts, `sw.js` and `workbox-*.js` (Duck-UI registers a service worker,
    which precaches the small top-level files and caches `env.js`
-   network-first), and the DuckDB-WASM `eh` build: `duckdb-eh-*.wasm`
-   (about 35 MB) and its workers. The WASM engine always boots, because the
-   in-browser connection is always in Duck-UI's list, so `eh` stays.
+   network-first), and the DuckDB-WASM build: `duckdb-base-*.wasm`
+   (about 34 MB) and its worker. The WASM engine always boots, because the
+   in-browser connection is always in Duck-UI's list.
 
-   The `mvp` build (`duckdb-mvp-*.wasm` and its worker, about 42 MB) is
-   removed by `scripts/build.sh`; the binary shrinks from about 105 MB to
-   62 MB. It is only the fallback for browsers without WebAssembly
-   exception handling: Chrome and Edge before 95, Firefox before 100,
-   Safari before 15.2. These are not supported; the UI does not start
-   there. The tiny JS stubs that export the `mvp` URLs stay, because
-   Duck-UI imports them on every start. The build fails if the `eh` or
-   `mvp` files cannot be found, so a Duck-UI bump that changes the layout
-   does not ship a broken bundle. The service worker does not precache
-   either build.
+   Duck-UI v2.6.1 bundles DuckDB-WASM `1.33.1-dev118.0` (DuckDB v2.0.0),
+   which has one build, `base`, in place of the earlier `eh` and `mvp`
+   builds. It needs WebAssembly exception handling: Chrome and Edge 95,
+   Firefox 100, Safari 15.2 or later; older browsers are not supported and
+   the UI does not start there. `scripts/build.sh` embeds the bundle as
+   released (the binary is about 61 MB) and fails unless it finds exactly
+   one `base` wasm and worker behind their URL stubs, so a Duck-UI bump
+   that changes the layout does not ship a broken bundle;
+   `TestBundleDuckDBWASM` checks the embedded bundle the same way. The
+   service worker does not precache the build.
    The UI port is taken before the engine starts, so a busy `-port` fails
    at once. The HTTP server has a header timeout but no write timeout: a
    long query is legitimate.

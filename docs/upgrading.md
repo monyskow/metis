@@ -8,6 +8,14 @@ release, newest first.
 To see which DuckDB your metis bundles, run `metis doctor` and look at the
 `duckdb` line.
 
+## Duck-UI v2.6.1: the browser engine is DuckDB 2.0
+
+Applies to the release after #137. The bundled Duck-UI moves from v2.4.0
+to v2.6.1, and its in-browser engine from DuckDB-WASM 1.5.5 to DuckDB-WASM
+2.0.0. Queries in the browser's own engine now follow the DuckDB 2.0 SQL
+changes, like the metis engine (see "Browser UI" under DuckDB 1.5 to 2.0
+below). Nothing changes for your workspace.
+
 ## serve starts in memory
 
 Applies to the release after #75. Not a DuckDB change, but it changes

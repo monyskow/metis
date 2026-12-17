@@ -143,47 +143,30 @@ fi
 duckui_notices="$(duckui_list "$DUCKUI_LIST")"
 duckui_fetch_texts "$duckui_notices" "$UI_CACHE/notices" "$DUCKUI_SUMS"
 
-# duckdb-wasm ships two builds: eh (needs WebAssembly exception handling)
-# and mvp (fallback for browsers without it). Current browsers all load eh,
-# so the mvp wasm and worker are dropped to save about 42 MB. Each build is
-# reached through tiny JS stubs (duckdb-<v>-*.js, duckdb-browser-<v>.worker-*.js)
-# that only export the hashed asset URL. Duck-UI imports the stubs of both
-# builds on startup, so they stay; only the files they point at are removed.
-duckdb_wasm_assets() { # variant -> prints the wasm and main worker paths
-  local v="$1" stub ref wasm="" worker=""
-  for stub in "$UI_DIST"/assets/duckdb-"$v"-*.js "$UI_DIST"/assets/duckdb-browser-"$v".worker-*.js; do
+# duckdb-wasm ships one build, base: duckdb-base-*.wasm and its worker,
+# reached through tiny JS stubs (duckdb-base-*.js,
+# duckdb-browser-base.worker-*.js) that only export the hashed asset URL.
+# The UI blocks on this engine at start, so a bundle without it is broken.
+# Earlier duckdb-wasm versions had eh and mvp builds instead, so a layout
+# change upstream is caught here rather than in the browser.
+duckdb_wasm_base_found() {
+  local stub ref wasm=0 worker=0
+  for stub in "$UI_DIST"/assets/duckdb-base-*.js "$UI_DIST"/assets/duckdb-browser-base.worker-*.js; do
     # Stubs are tiny. The real worker matches the same glob but is no stub.
     [ -f "$stub" ] && [ "$(wc -c <"$stub")" -lt 1024 ] || continue
-    ref="$(grep -oE "/assets/duckdb-(browser-)?${v}[-.][^\`\"' ]+" "$stub" | sort -u || true)"
-    [ -n "$ref" ] || continue
-    if [ "$(printf '%s\n' "$ref" | wc -l)" -ne 1 ]; then
-      { echo "$stub references several $v assets:"; printf '  %s\n' "$ref"; } >&2
-      return 1
-    fi
+    ref="$(grep -oE "/assets/duckdb-(browser-)?base[-.][^\`\"' ]+" "$stub" || true)"
+    [ -n "$ref" ] && [ -f "$UI_DIST$ref" ] || continue
     case "$ref" in
-      *.wasm) [ -z "$wasm" ] || { echo "several $v wasm stubs" >&2; return 1; }; wasm="$UI_DIST$ref" ;;
-      *.worker-*.js) [ -z "$worker" ] || { echo "several $v worker stubs" >&2; return 1; }; worker="$UI_DIST$ref" ;;
+      *.wasm) wasm=$((wasm + 1)) ;;
+      *.worker-*.js) worker=$((worker + 1)) ;;
     esac
   done
-  if [ ! -f "$wasm" ] || [ ! -f "$worker" ]; then
-    echo "Duck-UI bundle layout changed: no duckdb-wasm $v build found (wasm '$wasm', worker '$worker')" >&2
-    return 1
-  fi
-  echo "$wasm"
-  echo "$worker"
+  [ "$wasm" = 1 ] && [ "$worker" = 1 ]
 }
-# The UI blocks on the in-browser eh engine at start, so a bundle without it
-# is broken. Check it before dropping mvp, which would leave nothing to load.
-if ! duckdb_wasm_assets eh >/dev/null; then
-  echo "the eh build must stay: Duck-UI cannot start without duckdb-eh-*.wasm and its worker" >&2
+if ! duckdb_wasm_base_found; then
+  echo "Duck-UI bundle layout changed: want one duckdb-wasm base build (duckdb-base-*.wasm and its worker, each behind a URL stub) in $UI_DIST/assets" >&2
   exit 1
 fi
-mvp_out="$(duckdb_wasm_assets mvp)"
-mvp_assets=()
-while IFS= read -r f; do
-  mvp_assets+=("$f")
-done <<<"$mvp_out"
-rm -f -- "${mvp_assets[@]}"
 
 # The pinned version must have a checksum file with every value. A trial
 # version (DUCKDB_VERSION override) may have none, then nothing is verified.

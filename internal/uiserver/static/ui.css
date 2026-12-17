@@ -5,7 +5,7 @@
  * Duck-UI notebook Python cells load Pyodide from cdn.jsdelivr.net. metis
  * serve is offline and its CSP allows same-origin loads only, so a Python
  * cell can never run. These rules hide the ways to create one. They match
- * Duck-UI v2.4.0; TestBundleOverrides in internal/uiserver fails when a
+ * Duck-UI v2.6.1; TestBundleOverrides in internal/uiserver fails when a
  * Duck-UI bump drops the markup they rely on.
  */
 

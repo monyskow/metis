@@ -6,8 +6,10 @@ import (
 	"testing"
 )
 
-// TestBundleDuckDBWASM checks that scripts/build.sh kept the DuckDB-WASM eh
-// build and dropped the mvp one. CI does not run build.sh, so there the
+// TestBundleDuckDBWASM checks that the embedded bundle holds the one
+// DuckDB-WASM build Duck-UI loads (base: its wasm and worker) and none of
+// the eh and mvp builds of earlier duckdb-wasm versions, which would mean
+// an unreviewed bundle layout. CI does not run build.sh, so there the
 // bundle is not embedded and the test skips; it only runs on local and
 // release builds.
 func TestBundleDuckDBWASM(t *testing.T) {
@@ -25,27 +27,29 @@ func TestBundleDuckDBWASM(t *testing.T) {
 		}
 		return ok
 	}
-	eh := 0
+	wasm, worker := 0, 0
 	for _, e := range entries {
 		name := e.Name()
 		switch {
-		case match("duckdb-eh-*.wasm", name):
-			eh++
-		case match("duckdb-mvp-*.wasm", name):
-			t.Errorf("mvp wasm is embedded: assets/%s", name)
-		case match("duckdb-browser-mvp.worker-*.js", name):
-			// The tiny stubs that export the asset URL stay; the real
-			// worker must not.
+		case match("duckdb-base-*.wasm", name):
+			wasm++
+		case match("duckdb-browser-base.worker-*.js", name):
+			// The tiny stub that exports the worker URL matches too.
 			info, err := e.Info()
 			if err != nil {
 				t.Fatal(err)
 			}
 			if info.Size() >= 1024 {
-				t.Errorf("mvp worker is embedded: assets/%s (%d bytes)", name, info.Size())
+				worker++
 			}
+		case match("duckdb-eh-*.wasm", name), match("duckdb-mvp-*.wasm", name):
+			t.Errorf("wasm of an older duckdb-wasm layout is embedded: assets/%s", name)
 		}
 	}
-	if eh != 1 {
-		t.Errorf("found %d duckdb-eh-*.wasm files under assets/, want 1", eh)
+	if wasm != 1 {
+		t.Errorf("found %d duckdb-base-*.wasm files under assets/, want 1", wasm)
+	}
+	if worker != 1 {
+		t.Errorf("found %d duckdb-browser-base worker files under assets/, want 1", worker)
 	}
 }
