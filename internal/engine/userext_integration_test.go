@@ -98,15 +98,16 @@ func TestRealUserExtensionQuotedPathAndChangedFile(t *testing.T) {
 	if err := e.LoadExtension(context.Background(), "fts"); err != nil {
 		t.Fatalf("LOAD fts from a path with a quote and a space: %v", err)
 	}
-	b, err := os.ReadFile(file)
-	if err != nil {
+	// Windows refuses to open a just-loaded extension for writing for a
+	// short while after duckdb.exe exits (#134), but lets it be renamed, as
+	// any loaded DLL. So the loaded file moves aside and the changed copy
+	// takes its name.
+	loaded := file + ".loaded"
+	if err := os.Rename(file, loaded); err != nil {
 		t.Fatal(err)
 	}
-	b[len(b)/2] ^= 0xff
-	if err := os.WriteFile(file, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	err = e.LoadExtension(context.Background(), "fts")
+	enginetest.CopyChanged(t, loaded, file)
+	err := e.LoadExtension(context.Background(), "fts")
 	if err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Errorf("LOAD of a changed fts: %v, want a signature error", err)
 	}
@@ -168,7 +169,9 @@ func TestRealUserCopyOfRepositoryExtension(t *testing.T) {
 	cmd := e.Command(ctx, "", "-list", "-noheader")
 	cmd.Stdin = strings.NewReader(e.Preamble(t.TempDir()) + "LOAD httpserver;\n")
 	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), filepath.ToSlash(plain)) {
+	// DuckDB prints the path with backslashes on Windows (#134).
+	text := filepath.ToSlash(string(out))
+	if err == nil || !strings.Contains(text, "signature") || !strings.Contains(text, filepath.ToSlash(plain)) {
 		t.Errorf("plain LOAD httpserver: %v %s, want a signature error for %s", err, out, plain)
 	}
 }
