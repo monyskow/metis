@@ -801,6 +801,26 @@ Scheduler or with redirected stdin it never waits.
      `scripts/check-offline-ui.mjs` fails when the profile screen shows in
      a fresh browser or anything but one `metis` profile exists after the
      first start and after a reload.
+   - Start page and theme (#150). Duck-UI's home tab lists a welcome
+     header, "Quick start" cards, a "Try a dataset" section with data
+     loaded from the internet, and "Resources" and "More from the author"
+     links to other sites. `ui.css` hides, by position and icon (the
+     sections have no ids): the header except the version label, the
+     sections after "Quick start", and its "Explore with examples"
+     (`flask-conical`) and "Connect local DuckDB" (`server`) cards. "Share
+     live" is hidden by the `radio` rule and "Duck Brain" by the manifest
+     flag. The SQL query, Notebook and Dashboards cards stay.
+     - Light theme by default: Duck-UI keeps the theme in localStorage
+       `vite-ui-theme` and per profile in its database (copied into
+       localStorage when the profile loads), and with no value follows
+       the operating system. `first-run.js` sets `light` only when the
+       key is missing, so a choice made with the toggle, which writes both,
+       stays. Switching to another profile keeps the browser's current
+       value until that profile has its own.
+     `TestBundleStartPage` fails when a Duck-UI bump changes the home
+     template, the hidden cards' icons or the theme store, and
+     `scripts/check-offline-ui.mjs` checks the trimmed page and the theme
+     in a browser that prefers dark.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can
