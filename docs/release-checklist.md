@@ -50,6 +50,14 @@ or a linked library version no longer matches `versions.env`, but it
 cannot notice a newly added library. Check that the notices file is in the
 zip and flag any licence that is not permissive.
 
+Some licence texts sit inside DuckDB's own sources, not in `third_party/`
+(for example `src/include/duckdb/execution/merge_sort_tree.hpp`). On a
+DuckDB pin change, search `src/` of the new tag for `Copyright` and
+`Permission is hereby granted` outside the DuckDB header, for the CLI and
+for the DuckDB commit duckdb-wasm uses. A URL ending in
+`#L<first>-L<last>` takes only those lines of a file; the build fails when
+they are not all comment lines, so a moved block shows up as an error.
+
 The Duck-UI part of that file lists the third-party code inside the Duck-UI
 bundle. If `DUCKUI_VERSION` changed, review `notices/duck-ui/manual.list`
 (the refs and versions of the prebuilt bundles and the wasm, the comments

@@ -6,7 +6,9 @@
 #
 # notices/duck-ui/<version>.list names one text per line:
 #   <file> <url>[!<member>] <component>|<licence>|<shipped in>
-# A <member> is a file inside the .tgz (or .crate) at <url>. The list is
+# A <member> is a file inside the .tgz (or .crate) at <url>. A <url> that
+# ends in "#L<first>-L<last>" names a licence block in the middle of a
+# source file; only those lines are printed (duckdb_line_range). The list is
 # written by scripts/update-duckui-notices.sh from a rebuild of Duck-UI and
 # the reviewed notices/duck-ui/manual.list; the texts are pinned by SHA-256
 # under "notices/" in checksums/duck-ui-<version>.sha256. Duck-UI is pinned
@@ -127,9 +129,14 @@ duckui_fetch_texts() { # list dir [sums]
   rm -rf "$2/.tgz"
 }
 
-# The part of a file that holds its licence: the leading comment of a
-# source file, the License section of a README, else the whole file.
-_duckui_text() { # file
+# The part of a file that holds its licence: the lines a "#L<first>-L<last>"
+# anchor at the end of its source names, the leading comment of a source
+# file, the License section of a README, else the whole file.
+_duckui_text() { # file source
+  if [[ "$2" == *'#L'[0-9]* ]]; then
+    duckdb_line_range "$2" "$1"
+    return
+  fi
   # awk reads the file itself: in a pipe, its early exit would fail the
   # writer under pipefail.
   case "$1" in
@@ -172,7 +179,7 @@ duckui_notices_write() { # dir list
   while read -r file src rest; do
     [ -n "$file" ] || continue
     i=$((i + 1))
-    _duckui_text "$dir/$file" >"$work/$i.text"
+    _duckui_text "$dir/$file" "$src" >"$work/$i.text" || exit 1
     LC_ALL=C grep -iE "$DUCKUI_COPYRIGHT_RE" "$work/$i.text" |
       LC_ALL=C sed -E 's,^[[:space:]]*([*#]|//)?[[:space:]]*,,' >"$work/$i.copy" || true
     # The body without copyright lines and without leading or trailing

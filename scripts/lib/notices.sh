@@ -24,7 +24,8 @@
 # Prints "<file> <url> <component>|<licence>|<shipped in>" per text. The
 # texts are pinned under "notices/" in the checksum file. A .c or .cpp file
 # is a source whose leading comment holds the licence (only that is used); a
-# README.md contributes only its "## License" section.
+# README.md contributes only its "## License" section; a URL that ends in
+# "#L<first>-L<last>" contributes only those lines (duckdb_line_range).
 notices_downloads() { # duckdb-version
   local d="https://raw.githubusercontent.com/duckdb/duckdb/$1"
   local t="$d/third_party" gh=https://raw.githubusercontent.com
@@ -61,6 +62,14 @@ notices_downloads() { # duckdb-version
   echo "duckdb-vergesort-LICENSE $t/vergesort/LICENSE vergesort|MIT|$cli"
   echo "duckdb-yyjson-LICENSE $t/yyjson/LICENSE yyjson|MIT|$cli"
   echo "duckdb-zstd-LICENSE $t/zstd/LICENSE Zstandard|BSD-3-Clause|$cli"
+  # Two MIT notices inside DuckDB's own sources. merge_sort_tree.hpp (used
+  # by the window functions) carries the full text as a comment block after
+  # its includes. checksum.cpp and types/hash.cpp take hash constants from
+  # robin-hood-hashing and name only "MIT License Copyright (c) 2018-2021
+  # Martin Ankerl" with a link to its LICENSE at 3.11.5, which is the text.
+  # The line range is for v2.0.1; duckdb_line_range fails if it moved.
+  echo "duckdb-merge_sort_tree.hpp $d/src/include/duckdb/execution/merge_sort_tree.hpp#L27-L49 merge sort tree (src/include/duckdb/execution/merge_sort_tree.hpp, from salesforce.com)|MIT|$cli"
+  echo "robin-hood-hashing-LICENSE $gh/martinus/robin-hood-hashing/3.11.5/LICENSE robin-hood-hashing 3.11.5 hash constants (src/common/checksum.cpp, src/common/types/hash.cpp)|MIT|$cli"
   echo "duckdb-linenoise-LICENSE $d/tools/shell/linenoise/LICENSE linenoise|BSD-2-Clause|bin/duckdb"
   echo "unicode-cldr-LICENSE $gh/unicode-org/cldr/release-$CLDR_VERSION/LICENSE Unicode CLDR $CLDR_VERSION data (icu extension)|Unicode-3.0|bin/duckdb"
 
@@ -289,11 +298,15 @@ EOF
 
 _notices_section() { # component licence where source file
   local text fence='```'
-  case "$5" in
-    *.c | *.cpp) text="$(sed -n '1,/\*\//p' "$5")" ;;
-    *README.md) text="$(awk '/^## /{on = ($0 == "## License")} on' "$5")" ;;
-    *) text="$(cat "$5")" ;;
-  esac
+  if [[ "$4" == *'#L'[0-9]* ]]; then
+    text="$(duckdb_line_range "$4" "$5")" || return 1
+  else
+    case "$5" in
+      *.c | *.cpp) text="$(sed -n '1,/\*\//p' "$5")" ;;
+      *README.md) text="$(awk '/^## /{on = ($0 == "## License")} on' "$5")" ;;
+      *) text="$(cat "$5")" ;;
+    esac
+  fi
   # A line that opens or closes a fence (up to 3 spaces, then ``` or ~~~)
   # would end the outer fence early.
   if grep -Eq '^ {0,3}(`{3,}|~{3,})' <<<"$text"; then
