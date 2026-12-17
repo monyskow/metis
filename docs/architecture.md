@@ -659,7 +659,8 @@ Scheduler or with redirected stdin it never waits.
      Host header the browser sent, normally `127.0.0.1:<ui-port>`; through an
      SSH tunnel on another local port it is that port, so the tunnel works
      without flags. `Cache-Control: no-store`. After `window.env` it adds
-     `<link rel="stylesheet" href="/metis/ui.css">` to the page (see below).
+     `<link rel="stylesheet" href="/metis/ui.css">` to the page and turns
+     off the Live session (both below).
    - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`
      and `.mjs` only, `no-cache` with a content-hash ETag), which hide Duck-UI's notebook Python
      cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
@@ -686,6 +687,37 @@ Scheduler or with redirected stdin it never waits.
      v2.6.1 markup; `TestBundleOverrides` (runs when the bundle is
      embedded) and `scripts/check-offline-ui.mjs` fail when a Duck-UI bump
      breaks them.
+   - Live session off (#146). Duck-UI v2.6.1 has a "Share live" feature:
+     two browsers connect peer to peer over WebRTC, and the guest sees the
+     workspace and queries shared tables. metis serve is a local tool, so
+     it does not offer that, and Duck-UI has no setting to turn it off.
+     The CSP cannot stop it either: `connect-src` does not cover WebRTC.
+     So, in three layers:
+     - `ui.css` hides the entry points, all with the lucide `radio` icon:
+       the "Share live" item of the sidebar rail
+       (`nav[aria-label="Primary"] button[aria-label^="Share live"]`), the
+       "Share live" card of the home tab, and the "Live" block with "Start a
+       live session" in a dashboard's share dialog.
+     - env.js deletes `window.RTCPeerConnection` (and
+       `webkitRTCPeerConnection`) before the app starts. Duck-UI then
+       reports "This browser can't make peer connections": its Live session
+       page shows "Live sharing isn't available" with no form to create or
+       join a session, and joining from an invite refuses.
+     - The route is `?page=live` (Duck-UI keeps the page in `?page=` and
+       `&section=`, the invite in the fragment as `#live=<code>`). A page
+       request with `page=live` gets a 302 to the same path without `page`
+       and `section`. Duck-UI's service worker answers navigations from
+       its cache, so env.js also drops `page=live` and `live=` from the URL
+       with `history.replaceState`, at start and on `popstate` and
+       `hashchange` (its handlers run before Duck-UI's), and a direct or
+       invite link opens the workspace.
+
+     Checked in headless Chrome: the three entry points are hidden,
+     `/?page=live` and `#live=...` open the workspace, `new
+     RTCPeerConnection()` throws, and the page, opened by a script click on
+     the hidden rail item, shows no form. `TestBundleLiveSession` fails when
+     a Duck-UI bump drops the labels, icon, route, fragment key or WebRTC
+     check this relies on.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can

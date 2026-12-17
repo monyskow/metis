@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
@@ -55,8 +56,16 @@ const OwnPrefix = "/metis/"
 const NoPythonURL = OwnPrefix + "no-python/"
 
 // StylesheetURL is metis's stylesheet on top of Duck-UI's. It hides the
-// ways to add a Python notebook cell.
+// ways to add a Python notebook cell and the Live session entry points.
 const StylesheetURL = OwnPrefix + "ui.css"
+
+// Duck-UI's Live session is the page ?page=live (with an optional
+// &section=), and an invite link carries live=<code> in the URL fragment.
+const (
+	routeParam        = "page"
+	routeSectionParam = "section"
+	liveSessionRoute  = "live"
+)
 
 //go:embed static
 var staticFiles embed.FS
@@ -68,15 +77,48 @@ var ownTypes = map[string]string{
 	".mjs": "text/javascript; charset=utf-8",
 }
 
-// envLoader follows window.env in env.js and adds metis's stylesheet.
-// env.js is the one page script metis writes. It is a classic script at the
-// end of <body>, so it runs before the deferred app module renders, and it
-// is a same-origin file, so the CSP needs no change.
+// envLoader follows window.env in env.js. It adds metis's stylesheet and
+// turns off Duck-UI's Live session. env.js is the one page script metis
+// writes. It is a classic script at the end of <body>, so it runs before the
+// deferred app module reads the URL or renders, and it is a same-origin
+// file, so the CSP needs no change. It also runs when Duck-UI's service
+// worker answers the page from its cache, which the redirect in serveStatic
+// never sees.
+//
+// The CSP cannot stop WebRTC: connect-src does not cover peer connections.
+// Without RTCPeerConnection, Duck-UI reports "This browser can't make peer
+// connections", and its Live session page shows no form to create or join a
+// session. The URL clean-up runs before Duck-UI's own popstate and
+// hashchange handlers, since those are added later, so a Live session link
+// or a history entry for the page opens the workspace instead.
 const envLoader = `(function () {
   var l = document.createElement("link");
   l.rel = "stylesheet";
   l.href = "` + StylesheetURL + `";
   document.head.appendChild(l);
+})();
+(function () {
+  delete window.RTCPeerConnection;
+  delete window.webkitRTCPeerConnection;
+  function dropLiveSession() {
+    var url = new URL(location.href);
+    var changed = false;
+    if (url.searchParams.get("` + routeParam + `") === "` + liveSessionRoute + `") {
+      url.searchParams.delete("` + routeParam + `");
+      url.searchParams.delete("` + routeSectionParam + `");
+      changed = true;
+    }
+    var fragment = new URLSearchParams(url.hash.slice(1));
+    if (fragment.has("` + liveSessionRoute + `")) {
+      fragment.delete("` + liveSessionRoute + `");
+      url.hash = fragment.toString();
+      changed = true;
+    }
+    if (changed) history.replaceState(history.state, "", url);
+  }
+  dropLiveSession();
+  window.addEventListener("popstate", dropLiveSession);
+  window.addEventListener("hashchange", dropLiveSession);
 })();
 `
 
@@ -310,6 +352,10 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "index.html"
 	}
+	if target, ok := liveSessionRedirect(r.URL, name); ok {
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
 	st, err := fs.Stat(h.files, name)
 	switch {
 	case err == nil && st.IsDir():
@@ -335,6 +381,27 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	h.setETag(w, name)
 	h.static.ServeHTTP(w, r)
+}
+
+// liveSessionRedirect returns where to send a page request for Duck-UI's
+// Live session (?page=live): the same URL without the page and section
+// parameters, so a direct link opens the workspace. name is the bundle file
+// the request maps to; only index.html and client-side routes (no file
+// extension) are pages. Asset requests are left alone.
+func liveSessionRedirect(u *url.URL, name string) (string, bool) {
+	if name != "index.html" && path.Ext(name) != "" {
+		return "", false
+	}
+	query := u.Query()
+	if query.Get(routeParam) != liveSessionRoute {
+		return "", false
+	}
+	query.Del(routeParam)
+	query.Del(routeSectionParam)
+	// A cleaned path never starts with "//", which a browser would read as
+	// another host.
+	target := url.URL{Path: path.Clean("/" + u.Path), RawQuery: query.Encode()}
+	return target.RequestURI(), true
 }
 
 // setETag sets a content-hash ETag, which the file server then matches

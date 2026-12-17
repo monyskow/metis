@@ -4,9 +4,16 @@
  *
  * Duck-UI notebook Python cells load Pyodide from cdn.jsdelivr.net. metis
  * serve is offline and its CSP allows same-origin loads only, so a Python
- * cell can never run. These rules hide the ways to create one. They match
- * Duck-UI v2.6.1; TestBundleOverrides in internal/uiserver fails when a
- * Duck-UI bump drops the markup they rely on.
+ * cell can never run. The first rules hide the ways to create one.
+ *
+ * Duck-UI's Live session streams the workspace and query results to another
+ * browser over WebRTC, which metis serve, a local offline tool, does not
+ * offer. The last rules hide its entry points; env.js also removes WebRTC
+ * and the route.
+ *
+ * The rules match Duck-UI v2.6.1; TestBundleOverrides and
+ * TestBundleLiveSession in internal/uiserver fail when a Duck-UI bump drops
+ * the markup they rely on.
  */
 
 /*
@@ -28,4 +35,18 @@
  */
 button[title="Change cell type"][aria-label^="Cell type sql."] {
   pointer-events: none;
+}
+
+/*
+ * Live session entry points. All three carry the lucide radio icon.
+ * - The "Share live" item of the sidebar rail; its label becomes
+ *   "Share live: <state>" during a session.
+ * - The "Share live" card of the home tab: a button with the icon in a span.
+ * - The "Live" block, with its "Start a live session" button, in a
+ *   dashboard's share dialog: a div with the icon in a span and a button.
+ */
+nav[aria-label="Primary"] button[aria-label^="Share live"],
+button:has(> span > .lucide-radio),
+[role="dialog"] div:has(> span > .lucide-radio):has(> button) {
+  display: none !important;
 }
