@@ -2,7 +2,8 @@
 // bundle, a per-session /env.js, and a same-origin /api/ reverse proxy to the
 // engine's httpserver API with a response size cap. Every response carries a
 // strict Content-Security-Policy, so the browser refuses outbound requests.
-// A few files of metis's own under /metis/ (static/) adapt Duck-UI to that.
+// A few files of metis's own under /metis/ (static/) and its own
+// /databases/manifest.json adapt Duck-UI to that.
 package uiserver
 
 import (
@@ -56,16 +57,34 @@ const OwnPrefix = "/metis/"
 const NoPythonURL = OwnPrefix + "no-python/"
 
 // StylesheetURL is metis's stylesheet on top of Duck-UI's. It hides the
-// ways to add a Python notebook cell and the Live session entry points.
+// ways to add a Python notebook cell, the Live session entry points and
+// Settings > AI.
 const StylesheetURL = OwnPrefix + "ui.css"
 
-// Duck-UI's Live session is the page ?page=live (with an optional
-// &section=), and an invite link carries live=<code> in the URL fragment.
+// ManifestPath is where Duck-UI reads its build-time config: databases to
+// attach at start and the "ui" block of its kiosk mode. metis answers it
+// itself to turn off Duck Brain, Duck-UI's AI assistant.
+const ManifestPath = "/databases/manifest.json"
+
+// manifest attaches no database, like the bundle's own manifest.json, and
+// sets the one kiosk flag metis wants. hideBrain hides every Duck Brain
+// entry point but Settings > AI, which ui.css and env.js handle.
+const manifest = `{"databases":[],"ui":{"hideBrain":true}}` + "\n"
+
+// Duck-UI keeps the page in ?page= and its section in &section=. The Live
+// session is ?page=live, and an invite link carries live=<code> in the URL
+// fragment. The Duck Brain provider settings are ?page=settings&section=ai.
 const (
 	routeParam        = "page"
 	routeSectionParam = "section"
 	liveSessionRoute  = "live"
+	settingsRoute     = "settings"
+	aiSettingsSection = "ai"
 )
+
+// aiSettingsPaletteLabel is the command palette row that opens Settings >
+// AI: Duck-UI labels section rows "<page label>: <section label>".
+const aiSettingsPaletteLabel = "Settings: AI"
 
 //go:embed static
 var staticFiles embed.FS
@@ -77,11 +96,11 @@ var ownTypes = map[string]string{
 	".mjs": "text/javascript; charset=utf-8",
 }
 
-// envLoader follows window.env in env.js. It adds metis's stylesheet and
-// turns off Duck-UI's Live session. env.js is the one page script metis
-// writes. It is a classic script at the end of <body>, so it runs before the
-// deferred app module reads the URL or renders, and it is a same-origin
-// file, so the CSP needs no change. It also runs when Duck-UI's service
+// envLoader follows window.env in env.js. It adds metis's stylesheet, turns
+// off Duck-UI's Live session and keeps Settings > AI out of reach. env.js
+// is the one page script metis writes. It is a classic script at the end of
+// <body>, so it runs before the deferred app module reads the URL or
+// renders, and it is a same-origin file, so the CSP needs no change. It also runs when Duck-UI's service
 // worker answers the page from its cache, which the redirect in serveStatic
 // never sees.
 //
@@ -90,7 +109,12 @@ var ownTypes = map[string]string{
 // connections", and its Live session page shows no form to create or join a
 // session. The URL clean-up runs before Duck-UI's own popstate and
 // hashchange handlers, since those are added later, so a Live session link
-// or a history entry for the page opens the workspace instead.
+// or a history entry for the page opens the workspace instead, and one for
+// Settings > AI opens the first Settings section.
+//
+// The command palette lists Settings > AI as a row with only a text label,
+// which CSS cannot match, so an observer hides that row when the palette
+// renders it. A MutationObserver callback runs before the next paint.
 const envLoader = `(function () {
   var l = document.createElement("link");
   l.rel = "stylesheet";
@@ -100,11 +124,16 @@ const envLoader = `(function () {
 (function () {
   delete window.RTCPeerConnection;
   delete window.webkitRTCPeerConnection;
-  function dropLiveSession() {
+  function dropBlockedRoutes() {
     var url = new URL(location.href);
     var changed = false;
-    if (url.searchParams.get("` + routeParam + `") === "` + liveSessionRoute + `") {
+    var page = url.searchParams.get("` + routeParam + `");
+    if (page === "` + liveSessionRoute + `") {
       url.searchParams.delete("` + routeParam + `");
+      url.searchParams.delete("` + routeSectionParam + `");
+      changed = true;
+    }
+    if (page === "` + settingsRoute + `" && url.searchParams.get("` + routeSectionParam + `") === "` + aiSettingsSection + `") {
       url.searchParams.delete("` + routeSectionParam + `");
       changed = true;
     }
@@ -116,9 +145,21 @@ const envLoader = `(function () {
     }
     if (changed) history.replaceState(history.state, "", url);
   }
-  dropLiveSession();
-  window.addEventListener("popstate", dropLiveSession);
-  window.addEventListener("hashchange", dropLiveSession);
+  dropBlockedRoutes();
+  window.addEventListener("popstate", dropBlockedRoutes);
+  window.addEventListener("hashchange", dropBlockedRoutes);
+})();
+(function () {
+  function hideAISettingsRow() {
+    var palette = document.querySelector('[role="dialog"][aria-label="Command menu"]');
+    if (!palette) return;
+    var rows = palette.querySelectorAll("button");
+    for (var i = 0; i < rows.length; i++) {
+      var label = rows[i].querySelector("span > span");
+      if (label && label.textContent === "` + aiSettingsPaletteLabel + `") rows[i].style.display = "none";
+    }
+  }
+  new MutationObserver(hideAISettingsRow).observe(document.documentElement, { childList: true, subtree: true });
 })();
 `
 
@@ -243,6 +284,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p := r.URL.Path
 	switch {
+	case p == ManifestPath:
+		h.serveManifest(w, r)
 	case p == "/env.js":
 		if !sameOrigin(r) {
 			textError(w, http.StatusForbidden, "metis: cross-site request refused")
@@ -313,6 +356,17 @@ func (h *Handler) serveEnv(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "window.env = %s;\n%s", env, envLoader)
 }
 
+// serveManifest answers Duck-UI's manifest.json in place of the bundle's.
+func (h *Handler) serveManifest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, manifest)
+}
+
 // serveOwn serves metis's own files from static/ under OwnPrefix.
 func (h *Handler) serveOwn(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -352,7 +406,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "index.html"
 	}
-	if target, ok := liveSessionRedirect(r.URL, name); ok {
+	if target, ok := blockedRouteRedirect(r.URL, name); ok {
 		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
@@ -383,21 +437,27 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 	h.static.ServeHTTP(w, r)
 }
 
-// liveSessionRedirect returns where to send a page request for Duck-UI's
-// Live session (?page=live): the same URL without the page and section
-// parameters, so a direct link opens the workspace. name is the bundle file
-// the request maps to; only index.html and client-side routes (no file
-// extension) are pages. Asset requests are left alone.
-func liveSessionRedirect(u *url.URL, name string) (string, bool) {
+// blockedRouteRedirect returns where to send a page request for a Duck-UI
+// page metis turns off. The Live session (?page=live) loses the page and
+// section parameters, so a direct link opens the workspace; Settings > AI
+// (?page=settings&section=ai) loses the section, so it opens the first
+// Settings section. name is the bundle file the request maps to; only
+// index.html and client-side routes (no file extension) are pages. Asset
+// requests are left alone.
+func blockedRouteRedirect(u *url.URL, name string) (string, bool) {
 	if name != "index.html" && path.Ext(name) != "" {
 		return "", false
 	}
 	query := u.Query()
-	if query.Get(routeParam) != liveSessionRoute {
+	switch {
+	case query.Get(routeParam) == liveSessionRoute:
+		query.Del(routeParam)
+		query.Del(routeSectionParam)
+	case query.Get(routeParam) == settingsRoute && query.Get(routeSectionParam) == aiSettingsSection:
+		query.Del(routeSectionParam)
+	default:
 		return "", false
 	}
-	query.Del(routeParam)
-	query.Del(routeSectionParam)
 	// A cleaned path never starts with "//", which a browser would read as
 	// another host.
 	target := url.URL{Path: path.Clean("/" + u.Path), RawQuery: query.Encode()}

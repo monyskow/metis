@@ -200,12 +200,12 @@ func TestEnvJSTurnsOffLiveSession(t *testing.T) {
 	for _, want := range []string{
 		"delete window.RTCPeerConnection;",
 		"delete window.webkitRTCPeerConnection;",
-		`url.searchParams.get("page") === "live"`,
+		`if (page === "live") {`,
 		`url.searchParams.delete("section");`,
 		`fragment.has("live")`,
 		"history.replaceState(",
-		`window.addEventListener("popstate", dropLiveSession);`,
-		`window.addEventListener("hashchange", dropLiveSession);`,
+		`window.addEventListener("popstate", dropBlockedRoutes);`,
+		`window.addEventListener("hashchange", dropBlockedRoutes);`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("env.js has no %q:\n%s", want, body)
@@ -213,7 +213,61 @@ func TestEnvJSTurnsOffLiveSession(t *testing.T) {
 	}
 }
 
-func TestLiveSessionRedirect(t *testing.T) {
+func TestEnvJSHidesAISettings(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	_, body := f.do(t, "GET", "/env.js", "")
+	for _, want := range []string{
+		`if (page === "settings" && url.searchParams.get("section") === "ai") {`,
+		`document.querySelector('[role="dialog"][aria-label="Command menu"]')`,
+		`label.textContent === "Settings: AI"`,
+		`rows[i].style.display = "none"`,
+		"new MutationObserver(hideAISettingsRow).observe(document.documentElement, { childList: true, subtree: true });",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("env.js has no %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestManifest(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	resp, body := f.do(t, "GET", ManifestPath, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("content type %q", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("cache control %q", cc)
+	}
+	if resp.Header.Get("Content-Security-Policy") != CSP {
+		t.Error("no CSP")
+	}
+	var m struct {
+		Databases []any          `json:"databases"`
+		UI        map[string]any `json:"ui"`
+	}
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("%v: %s", err, body)
+	}
+	if m.Databases == nil || len(m.Databases) != 0 {
+		t.Errorf("databases = %v, want []", m.Databases)
+	}
+	// Only hideBrain: kiosk or another flag would hide settings,
+	// connections or import as well.
+	if len(m.UI) != 1 || m.UI["hideBrain"] != true {
+		t.Errorf("ui = %v, want only hideBrain: true", m.UI)
+	}
+	if resp, _ := f.do(t, "HEAD", ManifestPath, ""); resp.StatusCode != 200 {
+		t.Errorf("HEAD: %d", resp.StatusCode)
+	}
+	if resp, _ := f.do(t, "POST", ManifestPath, ""); resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("POST: %d", resp.StatusCode)
+	}
+}
+
+func TestBlockedRouteRedirect(t *testing.T) {
 	f := setup(t, Options{}, nil)
 	client := *f.ts.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -231,6 +285,12 @@ func TestLiveSessionRedirect(t *testing.T) {
 		{"GET", "//evil?page=live", http.StatusFound, "/evil"},
 		{"GET", "/?page=dashboards", http.StatusOK, ""},
 		{"GET", "/?section=live", http.StatusOK, ""},
+		// Settings > AI opens the first Settings section instead.
+		{"GET", "/?page=settings&section=ai", http.StatusFound, "/?page=settings"},
+		{"GET", "/?page=settings&section=ai&keep=1", http.StatusFound, "/?keep=1&page=settings"},
+		{"GET", "/?page=settings&section=general", http.StatusOK, ""},
+		{"GET", "/?page=settings", http.StatusOK, ""},
+		{"GET", "/?section=ai", http.StatusOK, ""},
 		{"GET", "/assets/app-123.js?page=live", http.StatusOK, ""}, // a file, not a page
 	} {
 		req, err := http.NewRequest(tc.method, f.ts.URL+tc.path, nil)
@@ -347,6 +407,32 @@ func TestCSP(t *testing.T) {
 	}
 	if strings.Contains(CSP, "'unsafe-eval'") {
 		t.Error("CSP allows eval")
+	}
+}
+
+// TestCSPBlocksAIProviders pins what keeps Duck Brain from reaching an AI
+// provider whatever the UI shows: no directive the page or its workers
+// fetch with names a host, a scheme or a port. 'self' is the exact UI origin,
+// so Ollama on localhost:11434, another port, is another origin and
+// blocked as well.
+func TestCSPBlocksAIProviders(t *testing.T) {
+	directives := map[string][]string{}
+	for _, d := range strings.Split(CSP, ";") {
+		fields := strings.Fields(d)
+		if len(fields) > 0 {
+			directives[fields[0]] = fields[1:]
+		}
+	}
+	if got := strings.Join(directives["connect-src"], " "); got != "'self' data: blob:" {
+		t.Errorf("connect-src %q, want only 'self' data: blob:", got)
+	}
+	for name, sources := range directives {
+		for _, src := range sources {
+			keyword := strings.HasPrefix(src, "'") && strings.HasSuffix(src, "'")
+			if !keyword && src != "data:" && src != "blob:" {
+				t.Errorf("%s allows %q", name, src)
+			}
+		}
 	}
 }
 

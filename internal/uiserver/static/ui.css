@@ -12,12 +12,17 @@
  * and the route.
  *
  * The Settings sidebar ends with "Docs" and "GitHub" links to Duck-UI's own
- * sites, not to metis, and metis serve works offline. The last rule hides
+ * sites, not to metis, and metis serve works offline. The next rule hides
  * them.
  *
- * The rules match Duck-UI v2.6.1; TestBundleOverrides and
- * TestBundleLiveSession in internal/uiserver fail when a Duck-UI bump drops
- * the markup they rely on.
+ * Duck Brain, Duck-UI's AI assistant, sends the schema and query results to
+ * an AI provider, which metis serve, a local offline tool, does not do. The
+ * manifest.json metis serves hides its entry points except Settings > AI;
+ * the last rules hide that page and its sidebar item.
+ *
+ * The rules match Duck-UI v2.6.1; TestBundleOverrides,
+ * TestBundleLiveSession and TestBundleDuckBrain in internal/uiserver fail
+ * when a Duck-UI bump drops the markup they rely on.
  */
 
 /*
@@ -63,5 +68,19 @@ button:has(> span > .lucide-radio),
  */
 div.mt-auto > a[href="https://docs.duckui.com/"],
 div.mt-auto > a[href="https://github.com/caioricciuti/duck-ui"] {
+  display: none !important;
+}
+
+/*
+ * Settings > AI, the Duck Brain provider settings.
+ * - The "AI" item of the Settings sidebar. Section items are plain buttons
+ *   with only a text label, in a list under the active page, so match the
+ *   third one: Duck-UI lists Profile, General, AI, Performance, Project.
+ * - The page itself, for a way in the URL clean-up in env.js does not see
+ *   (the command palette's arrow keys): its body is the block with the
+ *   in-browser models toggle, aria-controls="webllm-models".
+ */
+nav[aria-label="Settings"] div[class~="ml-[17px]"] > button:nth-child(3),
+div:has(> section > button[aria-controls="webllm-models"]) {
   display: none !important;
 }
