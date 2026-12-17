@@ -141,7 +141,7 @@ Open: clean shutdown of serve and run on Windows (#37).
 | httpserver concurrency or multi-statement limits | UI feels slow or breaks on scripts | Measured in M0; UI is for queries, scripts go through `metis run` |
 | Duck-UI config injection outside Docker is awkward | serve is clunky | M0 finds the mechanism; worst case a generated `config.js` or patch kept in the vendored build |
 | Windows auth (SSPI) to SQL Server | Blocks domain-only servers on Windows | Works with a local account (NTLM); test with a domain account (#3); SQL login is the fallback and the only method on Linux |
-| Locked-down servers block unsigned binaries | Tool cannot run at all | Ask before M4 whether signing is needed; it changes the release process |
+| Locked-down servers block unsigned binaries | Tool cannot run at all | Not signed for now (#21, 2026-12-17); an admin can allow metis with an AppLocker path or hash rule; signing would change the release process |
 | DuckDB 2.0 changes the server story | Rework of serve | Integration kept to one package; nothing else depends on httpserver |
 
 ## Decisions needed from the owner
@@ -153,7 +153,9 @@ Open: clean shutdown of serve and run on Windows (#37).
 2. Whether macOS Intel must be supported. Decided 2026-10-17: no,
    osx_amd64 is not shipped (#18).
 3. Whether servers enforce binary signing (AppLocker, Gatekeeper
-   notarization).
+   notarization). Decided 2026-12-17: binaries are not signed for now
+   (#21). Where AppLocker blocks metis, an admin can allow it with a path
+   or hash rule.
 4. Typical data sizes, to pick sensible defaults for `--parallel` and
    Parquet row group size. Answered 2026-12-16: from 10 thousand to
    100 million rows per table. The range is too wide for one tuned value,
