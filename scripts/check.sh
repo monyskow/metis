@@ -10,16 +10,17 @@
 #   Parallels VM tests (scripts/test-windows.sh), because there is one VM and several branches
 #     in progress, only at merge: with CHECK_MERGE=1 when any .go file, go.mod or go.sum changed
 #     (Windows bugs also hide in unmarked files, as in #126, #127 and #131), and with --full.
-#     Without either, when Windows code changed the rest runs and the script exits 3 when it
-#     all passed; when no Windows code changed there is no VM run.
-# go.mod and go.sum count as both. Embedded files and testdata do not count (only .go files do).
-# A .go file counts for a system when it has a system or architecture suffix or a //go:build line
-# and `go list` shows it in that system's build, so !linux counts as Windows code; a deleted file
-# with such a mark counts for both.
+#     Without either, when any of those files changed the rest runs and the script exits 3 when
+#     it all passed, so `check` does not record the commit and `gm` runs the VM tests; with no
+#     such change there is no VM run.
+# go.mod and go.sum count as Go changes and as Unix changes. Embedded files and testdata do not
+# count (only .go files do). A .go file counts as Unix code when it has a system or architecture
+# suffix or a //go:build line and `go list` shows it in the Linux build; a deleted file with such
+# a mark counts too.
 # Environment: METIS_HOME (real-engine tests; the dev build of the main worktree is used when it
 # is unset), METIS_HOME_WINDOWS (see test-windows.sh), CHECK_MERGE=1.
 # Exit codes: 0 all passed, 1 a part failed, 2 bad usage, 3 all passed but the VM tests were
-# skipped (Windows code changed and neither CHECK_MERGE=1 nor --full was given).
+# skipped (a .go file, go.mod or go.sum changed and neither CHECK_MERGE=1 nor --full was given).
 
 set -euo pipefail
 
@@ -83,7 +84,10 @@ has_platform_marker() {
 	if [ -e "$file" ] && grep -q '^//go:build ' "$file"; then
 		return 0
 	fi
-	git show "$merge_base:$file" 2>/dev/null | grep -q '^//go:build '
+	# Read into a variable: with pipefail, grep -q closing the pipe early could fail a pipeline.
+	local base_content
+	base_content=$(git show "$merge_base:$file" 2>/dev/null || true)
+	grep -q '^//go:build ' <<<"$base_content"
 }
 
 # files_built_for_os prints the absolute paths of the Go files (tests included) that the Go
@@ -159,7 +163,6 @@ test_in_linux_container() {
 }
 
 changed_file_list=$(changed_files)
-windows_changed=false
 go_changed=false
 unix_changed=false
 while IFS= read -r file; do
@@ -167,17 +170,14 @@ while IFS= read -r file; do
 	# A dependency change reaches every system, so it counts as both.
 	if [ "$file" = go.mod ] || [ "$file" = go.sum ]; then
 		go_changed=true
-		windows_changed=true
 		unix_changed=true
 		continue
 	fi
 	[[ $file == *.go ]] || continue
 	go_changed=true
-	if [ -z "${windows_files+x}" ]; then
-		windows_files=$(files_built_for_os windows)
+	if [ -z "${linux_files+x}" ]; then
 		linux_files=$(files_built_for_os linux)
 	fi
-	if is_built_for_os "$file" "$windows_files"; then windows_changed=true; fi
 	if is_built_for_os "$file" "$linux_files"; then unix_changed=true; fi
 done <<<"$changed_file_list"
 
@@ -194,9 +194,9 @@ fi
 merge_tests_skipped=false
 if $full || { [ "${CHECK_MERGE:-}" = 1 ] && $go_changed; }; then
 	run_step "tests in the Windows VM" scripts/test-windows.sh
-elif $windows_changed; then
+elif $go_changed; then
 	merge_tests_skipped=true
-	echo "check: Windows code changed; the VM tests run only with CHECK_MERGE=1 or --full"
+	echo "check: Go code changed; the VM tests run only with CHECK_MERGE=1 or --full"
 fi
 
 if [ "${#failed_steps[@]}" -gt 0 ]; then

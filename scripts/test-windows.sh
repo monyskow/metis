@@ -96,7 +96,9 @@ source_stage="$out_dir/src"
 mkdir -p "$source_stage"
 git ls-files -z --cached --others --exclude-standard |
 	while IFS= read -r -d '' tracked_file; do
-		[ -e "$tracked_file" ] && printf '%s\0' "$tracked_file"
+		if [ -e "$tracked_file" ]; then
+			printf '%s\0' "$tracked_file"
+		fi
 	done |
 	rsync -a --from0 --files-from=- ./ "$source_stage/"
 source_on_share=$(to_windows_path "$out_in_home/src")
