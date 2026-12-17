@@ -659,8 +659,8 @@ Scheduler or with redirected stdin it never waits.
      Host header the browser sent, normally `127.0.0.1:<ui-port>`; through an
      SSH tunnel on another local port it is that port, so the tunnel works
      without flags. `Cache-Control: no-store`. After `window.env` it adds
-     `<link rel="stylesheet" href="/metis/ui.css">` to the page and turns
-     off the Live session (both below).
+     `<link rel="stylesheet" href="/metis/ui.css">` to the page, turns
+     off the Live session and keeps Settings > AI out of reach (all below).
    - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`
      and `.mjs` only, `no-cache` with a content-hash ETag), which hide Duck-UI's notebook Python
      cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
@@ -723,6 +723,52 @@ Scheduler or with redirected stdin it never waits.
      the hidden rail item, shows no form. `TestBundleLiveSession` fails when
      a Duck-UI bump drops the labels, icon, route, fragment key or WebRTC
      check this relies on.
+   - Duck Brain off (#148). Duck-UI v2.6.1 has an AI assistant, "Duck
+     Brain": a question in, SQL out, plus "Fix with Duck Brain" on a failed
+     query and Explain, Optimize and chart suggestions on a result. It sends
+     the schema, and for some actions sample rows, to OpenAI, Anthropic, an
+     OpenAI-compatible server (Ollama on `localhost:11434` by default) or an
+     in-browser WebGPU model it downloads (1-2.3 GB). metis serve is a
+     local, offline tool, so all of it is off:
+     - The network: nothing to add. `connect-src 'self'` allows only the
+       exact UI origin (scheme, host and port), so the providers, the model
+       download hosts and Ollama on loopback, which listens on another port
+       and so is another origin, are all refused. Workers get the same CSP
+       on their script response. Checked in headless Chrome: fetches to
+       `api.openai.com`, `api.anthropic.com`, `huggingface.co`,
+       `raw.githubusercontent.com`, `localhost:11434` and a stand-in
+       server on another loopback port fail with a `connect-src` report,
+       and the stand-in gets no request. `TestCSPBlocksAIProviders` fails
+       when any directive gains a host, scheme or port source.
+     - Duck-UI's own switch: its build-time config,
+       `/databases/manifest.json`, has a kiosk block, and its `hideBrain`
+       flag hides the home card, the editor's "Duck Brain" button, "Fix with
+       Duck Brain", the result actions and the panel. metis answers that
+       path itself with `{"databases":[],"ui":{"hideBrain":true}}`
+       (`no-store`); the bundle's copy attaches no database either. Duck-UI
+       reads it once at start, and its service worker neither precaches
+       nor caches it.
+     - `hideBrain` leaves Settings > AI (`?page=settings&section=ai`). A
+       page request for it gets a 302 to `?page=settings` (the first
+       section, Profile), and env.js drops `section=ai` from the URL at
+       start and on `popstate` and `hashchange`, as for the Live session.
+       `ui.css` hides the "AI" item of the Settings sidebar (the third
+       section button: they have only a text label) and the page body (the
+       block with the `aria-controls="webllm-models"` toggle), for in-app
+       ways the URL clean-up does not see. The command palette row
+       "Settings: AI" has only a text label too, so a `MutationObserver` in
+       env.js hides it when the palette renders it.
+
+     Limits: the hidden palette row can still be picked with the arrow
+     keys; it opens Settings with an empty AI page. Settings a browser saved
+     before (an API key in local storage) stay there, unused.
+     Checked in headless Chrome: none of the entry points shows, a direct
+     link and a history entry land on Profile, the sidebar and palette list
+     Profile, General, Performance and Project, the page opened by a script
+     click on the hidden item shows no form, and Settings, Connections,
+     Extensions and Dashboards work as before. `TestBundleDuckBrain` fails
+     when a Duck-UI bump drops the manifest flag or what the rest relies
+     on, or adds a use of the Duck Brain actions in a new place.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can
@@ -836,8 +882,7 @@ Scheduler or with redirected stdin it never waits.
    on an unchanged Duck-UI version would need new chunk names. One `script-src`
    eval report comes from a library probing `Function("")` inside
    try/catch (zod's JIT check); it falls back without eval.
-   `/databases/manifest.json` (sample datasets) is not in the tarball and
-   answers 404.
+   `/databases/manifest.json` is metis's own (Duck Brain off, above).
 
    What the UI loads at start in httpserver mode: all bundle chunks, the
    fonts, `sw.js` and `workbox-*.js` (Duck-UI registers a service worker,

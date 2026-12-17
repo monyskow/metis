@@ -118,6 +118,80 @@ func TestBundleLiveSession(t *testing.T) {
 	}
 }
 
+// TestBundleDuckBrain checks that the embedded Duck-UI still has what the
+// metis manifest.json, static/ui.css and env.js rely on to turn off Duck
+// Brain: the manifest URL and its hideBrain flag, the flag on every entry
+// point, the Settings > AI route, sidebar item, page and palette row. A
+// Duck-UI bump that adds an entry point without the flag, or renames these,
+// would bring Duck Brain back without any other test noticing. The CSP
+// blocks the providers whatever the UI shows (TestCSPBlocksAIProviders).
+func TestBundleDuckBrain(t *testing.T) {
+	files, all := bundleScripts(t)
+	for _, tc := range []struct{ want, why string }{
+		// Kiosk mode: the manifest's ui block, read once at start.
+		{"fetch(`" + ManifestPath + "`)", "Duck-UI reads the manifest metis serves"},
+		{"U=Ot(e.ui)", "the manifest's ui block sets the kiosk flags"},
+		{"hideBrain:n(e?.hideBrain)", "the hideBrain flag"},
+		// Entry points behind the flag.
+		{"...r.hideBrain?[]:[{title:`Duck Brain`", "the home tab card"},
+		{"title:`Ask Duck Brain`", "the editor's Duck Brain button"},
+		{"K(Ce,e=>{p.hideBrain||e(we)})", "the editor's Duck Brain button is behind the flag"},
+		{"`Fix with Duck Brain`}`)),V(e,n)},$$slots:{default:!0}})};K(n,e=>{p.hideBrain||e(r)})", "Fix with Duck Brain is behind the flag"},
+		{"A=L(()=>!tr().hideBrain)", "the result actions (explain, optimize, chart) are behind the flag"},
+		{"e.duckBrain.isPanelOpen)&&!ue().hideBrain", "the Duck Brain panel is behind the flag"},
+		// Settings > AI.
+		{"settings:[{id:`profile`,label:`Profile`},{id:`general`,label:`General`},{id:`" + aiSettingsSection + "`,label:`AI`},",
+			"AI is the third Settings section, the item ui.css hides"},
+		{"{id:`" + settingsRoute + "`,label:`Settings`,", "the Settings sidebar is nav[aria-label=Settings]"},
+		{"<div class=\"relative my-1 ml-[17px] ", "the sidebar's section list"},
+		{"a(p,`aria-label`,Y(s).label)", "the sidebar nav's aria-label is the group label"},
+		{"H(n)===`" + aiSettingsSection + "`?e(o,1)", "section ai renders the AI page"},
+		{"aria-label=\"Command menu\"", "the command palette dialog env.js looks in"},
+		{"label:`${r.label}: ${i.label}`", "palette rows for sections are labelled <page>: <section>"},
+		{"<button><!> <span class=\"min-w-0 flex-1\"><span class=\"block truncate text-sm font-medium\"> </span>", "a palette row's label is the first span > span"},
+	} {
+		if !strings.Contains(all, tc.want) {
+			t.Errorf("bundle has no %q (%s); update internal/uiserver for this Duck-UI version", tc.want, tc.why)
+		}
+	}
+	// The store defines the Duck Brain actions. Every other use must be one
+	// of the places above: the home card, the editor button, Fix with Duck
+	// Brain and the result actions in the index chunk, the panel's own
+	// chunk, and the AI settings page.
+	uses := map[string]map[string]int{
+		"toggleBrainPanel":    {"store": 1, "index": 2, "DuckBrainSheet": 2},
+		"runBrainTask":        {"store": 1, "index": 3},
+		"generateSQL":         {"store": 1, "index": 1, "DuckBrainSheet": 1},
+		"initializeDuckBrain": {"store": 1, "DuckBrainSheet": 1, "SettingsPage": 1},
+	}
+	for name, src := range files {
+		for action, want := range uses {
+			if n := strings.Count(src, action); n != want[chunkName(name)] {
+				t.Errorf("%s uses %s %d times, want %d: a Duck Brain entry point was added or moved; check that hideBrain or ui.css hides it", name, action, n, want[chunkName(name)])
+			}
+		}
+	}
+	// The AI page's body, which ui.css hides, has the in-browser models
+	// toggle, a button in a section.
+	page := regexp.MustCompile(`<div class="flex flex-col gap-4"><!> <section [^>]*><button [^>]*aria-controls="webllm-models"`)
+	found := false
+	for name, src := range files {
+		found = found || (chunkName(name) == "SettingsPage" && page.MatchString(src))
+	}
+	if !found {
+		t.Error("the AI settings page has no section > button[aria-controls=webllm-models]; update ui.css for this Duck-UI version")
+	}
+}
+
+// chunkName returns the name of a bundle chunk up to its first "-", which
+// drops the folder and the content hash (which may itself contain "-"):
+// assets/index-DMijOcBb.js is index. Names with a "-" of their own come out
+// short, which is fine for the chunks the tests look up.
+func chunkName(file string) string {
+	name, _, _ := strings.Cut(path.Base(file), "-")
+	return name
+}
+
 // dashboardLiveIcon returns the icon of the Live block in a dashboard's
 // share dialog: the last accent-coloured icon call before the "Start a
 // live session" button in the same chunk.
