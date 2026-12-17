@@ -659,10 +659,11 @@ Scheduler or with redirected stdin it never waits.
      Host header the browser sent, normally `127.0.0.1:<ui-port>`; through an
      SSH tunnel on another local port it is that port, so the tunnel works
      without flags. `Cache-Control: no-store`. After `window.env` it adds
-     `<link rel="stylesheet" href="/metis/ui.css">` to the page, turns
-     off the Live session and keeps Settings > AI out of reach (all below).
-   - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`
-     and `.mjs` only, `no-cache` with a content-hash ETag), which hide Duck-UI's notebook Python
+     `<link rel="stylesheet" href="/metis/ui.css">` to the page, writes
+     `<script src="/metis/first-run.js">` into it, turns off the Live
+     session and keeps Settings > AI out of reach (all below).
+   - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`,
+     `.js` and `.mjs` only, `no-cache` with a content-hash ETag). Most of them hide Duck-UI's notebook Python
      cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
      offline and under this CSP they always fail. Duck-UI v2.6.1 has no
      setting to turn them off, and metis neither patches the bundle for
@@ -769,6 +770,37 @@ Scheduler or with redirected stdin it never waits.
      Extensions and Dashboards work as before. `TestBundleDuckBrain` fails
      when a Duck-UI bump drops the manifest flag or what the rest relies
      on, or adds a use of the Duck Brain actions in a new place.
+   - Default profile (#149). In a browser with no profile, Duck-UI v2.6.1
+     first asks for one (name, avatar, optional password). It has no
+     setting for a default, so `first-run.js` creates it: in a browser with
+     no profile it adds a profile named `metis` (avatar `logo`, no
+     password) to Duck-UI's IndexedDB database `duck-ui-persistence`.
+     Duck-UI opens the only passwordless profile at start without a screen
+     and creates its encryption key on that first load, so the user lands
+     in the workspace on that profile. It is an ordinary profile: it can be
+     renamed or deleted, and others created, in Settings > Profile.
+     - Order: env.js writes the script tag with `document.write`, so the
+       script runs before the deferred app module (a script added to the
+       DOM may run after Duck-UI has read the profiles). Its database open
+       is then queued before Duck-UI's, and the count and the add share one
+       readwrite transaction, which Duck-UI's read of the profiles waits
+       for. Two tabs opened at once still add one profile.
+     - A new database gets version 2 and all of Duck-UI's stores and key
+       paths: Duck-UI opens the same version, so it would not add them.
+     - A browser with any profile is left alone, so reloads and restarts
+       add nothing, and Duck-UI picks the profile it would pick anyway. A
+       browser with the localStorage state of an older Duck-UI
+       (`duck-ui-storage` without `duck-ui-migrated`) is left alone too:
+       Duck-UI moves that state only into a profile created on its own
+       screen.
+     - Failures go to the console, and Duck-UI shows its own screen.
+     `onProfileCreated` in the script runs right after the profile is
+     stored, before Duck-UI reads it. `TestBundleProfileStore` fails when a
+     Duck-UI bump changes the database, the profile row, the key creation
+     on load, the start path or the migration keys, and
+     `scripts/check-offline-ui.mjs` fails when the profile screen shows in
+     a fresh browser or anything but one `metis` profile exists after the
+     first start and after a reload.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can

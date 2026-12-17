@@ -3,7 +3,7 @@
 //
 // Runs `metis serve -no-open` from a built distribution on an empty folder,
 // drives the UI in headless Chrome over the DevTools protocol (load, create a
-// profile, run a query, see the result, open a notebook), then stops serve
+// profile metis creates, run a query, see the result, open a notebook), then stops serve
 // with SIGTERM and expects a clean exit. Fails on:
 //   - a way to add a Python notebook cell left visible (the "add cell" menu
 //     item, a SQL cell's type badge that still takes clicks), or a Python
@@ -27,11 +27,14 @@
 //     counted, whatever the host. A probe tab first proves that the UI's
 //     context really uses the page proxy (setup error otherwise);
 //   - any CSP violation, except that extension fetch and one eval report
-//     from assets/store-*.js (zod tests `Function("")` inside try/catch and
+//     per page load from assets/store-*.js (zod tests `Function("")` inside try/catch and
 //     falls back without eval);
 //   - a "[DuckDB] Failed to install" console warning: a failed extension
 //     install at start, which for ducklake also shows Duck-UI's "Some
-//     extensions failed to load" toast.
+//     extensions failed to load" toast;
+//   - Duck-UI's profile screen in the fresh browser, or anything but one
+//     profile named metis after the first start and after a reload
+//     (static/first-run.js creates it).
 //
 // Needs Node 22+ (global WebSocket) and Chrome, Chromium or Edge. No npm
 // packages.
@@ -225,6 +228,7 @@ class Recorder {
     this.known = [];
     this.evalIssues = 0;
     this.evalConsole = 0;
+    this.pageLoads = 1; // each load of the UI runs the zod eval probe once
     this.failedInstalls = [];
     this.inflight = new Map(); // session:requestId -> {url, type, at}
     this.failed = [];
@@ -280,7 +284,7 @@ class Recorder {
     } else if (
       d.contentSecurityPolicyViolationType === "kEvalViolation" &&
       EVAL_PROBE_SOURCE.test(src) &&
-      this.evalIssues++ === 0
+      this.evalIssues++ < this.pageLoads
     ) {
       this.known.push(`${what} (zod eval probe)`);
     } else {
@@ -290,14 +294,15 @@ class Recorder {
 
   // logText catches CSP reports that arrive as console messages. A message
   // is known only when every URL in it is a known extension fetch, or when it
-  // is the first eval refusal (the zod probe, also reported as an issue).
+  // is one of the first eval refusals, one per page load (the zod probe,
+  // also reported as an issue).
   logText(text) {
     // Duck-UI warns before its toast; the toast itself never reaches the log.
     if (FAILED_INSTALL.test(text)) this.failedInstalls.push(text.slice(0, 300));
     if (!/Refused to|Content Security Policy/.test(text)) return;
     const urls = text.match(/https?:\/\/[^\s'"]+/g) || [];
     if (urls.length > 0 && urls.every(isKnownExtension)) return;
-    if (EVAL_PROBE_TEXT.test(text) && this.evalConsole++ === 0) return;
+    if (EVAL_PROBE_TEXT.test(text) && this.evalConsole++ < this.pageLoads) return;
     this.violations.push(`console: ${text.slice(0, 300)}`);
   }
 }
@@ -385,29 +390,19 @@ class UI extends Page {
 
   async run(url) {
     await this.cdp.send("Page.navigate", { url }, this.sid);
-    const name = `e.placeholder === "Your name"`;
-    const card = `e.textContent.trim().startsWith("SQL query")`;
-    await this.waitFor("profile form or SQL card", `(${name}) || (${card})`, 60_000);
-    const form = await this.center(name);
-    if (form) {
-      log("creating profile");
-      await this.click(form);
-      await this.type("metis");
-      await this.click(await this.waitFor("Create profile button", `e.textContent.trim() === "Create profile"`, 10_000));
+    await this.boot();
+    await this.checkProfiles();
+    log("reloading");
+    // The old page's workspace must not pass for the new one.
+    await this.eval("window.metisCheckOldPage = true");
+    this.rec.pageLoads++;
+    await this.cdp.send("Page.reload", {}, this.sid);
+    for (const deadline = Date.now() + 30_000; await this.eval("window.metisCheckOldPage === true"); await sleep(100)) {
+      if (Date.now() > deadline) throw new Error("UI: the page does not reload");
     }
-    log("waiting for the UI to boot");
-    // Duck-UI shows its workspace as soon as the in-browser DuckDB is up,
-    // on the WASM connection. Only then does it switch to the metis
-    // connection, and while it connects it swaps the whole workspace for a
-    // spinner and builds it again. A click that lands in that gap is lost
-    // and no SQL tab opens (the windows_amd64 flake, #43); a query typed
-    // before the switch runs in the browser, not in metis. So wait until
-    // metis is the current connection: the switch is over by then.
-    const conn = await this.eval(`window.env?.DUCK_UI_EXTERNAL_CONNECTION_NAME ?? ""`);
-    if (!conn) throw new Error("UI: window.env has no DUCK_UI_EXTERNAL_CONNECTION_NAME, metis serve set no connection");
-    const current = JSON.stringify(`Switch connection, current: ${conn}`);
-    await this.waitFor(`${conn} connection`, `e.getAttribute("aria-label") === ${current}`, 120_000);
-    log(`connected to ${conn}`);
+    await this.boot();
+    await this.checkProfiles();
+    const card = `e.textContent.trim().startsWith("SQL query")`;
     const editor = `e.classList.contains("cm-content")`;
     await this.click(await this.waitFor("SQL query card", card, 30_000));
     await this.waitFor("SQL editor", editor, 60_000);
@@ -444,6 +439,45 @@ class UI extends Page {
       }
     }
     throw new Error(`UI: query result ${MARKER} not shown`);
+  }
+
+  // boot waits until the UI shows the workspace on the metis connection.
+  // The browser has no profile of its own, so Duck-UI's profile screen
+  // means metis's first-run script did not create one.
+  async boot() {
+    const name = `e.placeholder === "Your name"`;
+    const card = `e.textContent.trim().startsWith("SQL query")`;
+    await this.waitFor("profile form or SQL card", `(${name}) || (${card})`, 60_000);
+    if (await this.center(name)) throw new Error("UI: Duck-UI shows its profile screen; metis did not create the metis profile");
+    log("waiting for the UI to boot");
+    // Duck-UI shows its workspace as soon as the in-browser DuckDB is up,
+    // on the WASM connection. Only then does it switch to the metis
+    // connection, and while it connects it swaps the whole workspace for a
+    // spinner and builds it again. A click that lands in that gap is lost
+    // and no SQL tab opens (the windows_amd64 flake, #43); a query typed
+    // before the switch runs in the browser, not in metis. So wait until
+    // metis is the current connection: the switch is over by then.
+    const conn = await this.eval(`window.env?.DUCK_UI_EXTERNAL_CONNECTION_NAME ?? ""`);
+    if (!conn) throw new Error("UI: window.env has no DUCK_UI_EXTERNAL_CONNECTION_NAME, metis serve set no connection");
+    const current = JSON.stringify(`Switch connection, current: ${conn}`);
+    await this.waitFor(`${conn} connection`, `e.getAttribute("aria-label") === ${current}`, 120_000);
+    log(`connected to ${conn}`);
+  }
+
+  // checkProfiles fails unless Duck-UI's storage holds exactly one profile,
+  // named metis.
+  async checkProfiles() {
+    const names = await this.eval(`new Promise((resolve, reject) => {
+      const open = indexedDB.open("duck-ui-persistence");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const all = open.result.transaction("profiles").objectStore("profiles").getAll();
+        all.onerror = () => reject(all.error);
+        all.onsuccess = () => { open.result.close(); resolve(all.result.map((p) => p.name)); };
+      };
+    })`);
+    log(`profiles: ${JSON.stringify(names)}`);
+    if (JSON.stringify(names) !== JSON.stringify(["metis"])) throw new Error(`UI: want one profile named metis, got ${JSON.stringify(names)}`);
   }
 
   // notebook checks that Python cells are hidden (#73): a new notebook's

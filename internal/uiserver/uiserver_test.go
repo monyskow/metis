@@ -194,6 +194,17 @@ func TestEnvJSLoadsStylesheet(t *testing.T) {
 	}
 }
 
+// TestEnvJSLoadsFirstRunScript checks that env.js writes the first-run
+// script into the page while it is parsed. A script added to the DOM could
+// run after Duck-UI has looked for profiles and shown its profile screen.
+func TestEnvJSLoadsFirstRunScript(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	_, body := f.do(t, "GET", "/env.js", "")
+	if !strings.Contains(body, `document.write('<script src="/metis/first-run.js"></script>');`) {
+		t.Errorf("env.js does not write the first-run script into the page:\n%s", body)
+	}
+}
+
 func TestEnvJSTurnsOffLiveSession(t *testing.T) {
 	f := setup(t, Options{}, nil)
 	_, body := f.do(t, "GET", "/env.js", "")
@@ -318,6 +329,7 @@ func TestOwnFiles(t *testing.T) {
 	}{
 		{"/metis/ui.css", "text/css; charset=utf-8", `[role="menuitem"]:has(.lucide-square-terminal)`},
 		{"/metis/no-python/pyodide.mjs", "text/javascript; charset=utf-8", "Python cells do not work in metis serve"},
+		{"/metis/first-run.js", "text/javascript; charset=utf-8", `var PROFILE_NAME = "metis";`},
 	} {
 		resp, body := f.do(t, "GET", tc.path, "")
 		if resp.StatusCode != 200 {
