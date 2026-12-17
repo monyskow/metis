@@ -272,8 +272,8 @@ func (s *Store) Decrypt(skip func(name string) bool) (map[string]string, []Probl
 		v, err := c.open(n, s.entries[n])
 		switch {
 		case err != nil && !errors.Is(err, errDamaged):
-			// Encrypted for another key: or damaged, which the cipher
-			// cannot tell apart.
+			// Encrypted for another key, or damaged in a way the cipher
+			// cannot tell from that (AES-GCM on macOS cannot; DPAPI can).
 			probs = append(probs, Problem{Name: n, Reason: fmt.Sprintf(wrongKeyReason, n)})
 		case err != nil || ValidValue(string(v)) != nil:
 			probs = append(probs, Problem{Name: n, Reason: fmt.Sprintf(damagedReason, n)})

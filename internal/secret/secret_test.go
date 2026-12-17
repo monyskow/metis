@@ -174,7 +174,13 @@ func TestCorruptEntry(t *testing.T) {
 		t.Fatalf("problems = %v", probs)
 	}
 	msg := probs[0].Error()
-	for _, want := range []string{"BAD_PASS", "cannot be decrypted", "another user or on another machine", "metis secret set BAD_PASS"} {
+	// DPAPI tells junk from a blob of another user; AES-GCM cannot, so on
+	// macOS junk reads as a value set with another key.
+	reason := "another user or on another machine"
+	if Scheme == SchemeDPAPI {
+		reason = "damaged"
+	}
+	for _, want := range []string{"BAD_PASS", "cannot be decrypted", reason, "metis secret set BAD_PASS"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("problem %q lacks %q", msg, want)
 		}

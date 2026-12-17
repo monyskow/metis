@@ -3,6 +3,8 @@
 package secret
 
 import (
+	"errors"
+	"fmt"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -28,10 +30,24 @@ func (dpapiCipher) seal(name string, value []byte) ([]byte, error) {
 
 func (dpapiCipher) open(name string, data []byte) ([]byte, error) {
 	var out windows.DataBlob
-	if err := windows.CryptUnprotectData(blob(data), nil, blob(aad(name)), 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &out); err != nil {
+	err := windows.CryptUnprotectData(blob(data), nil, blob(aad(name)), 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &out)
+	if isDamagedBlob(err) {
+		return nil, fmt.Errorf("%w: %w", errDamaged, err)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return take(&out), nil
+}
+
+// isDamagedBlob reports whether CryptUnprotectData failed on the blob itself
+// rather than on a missing key. Measured in a Windows 11 VM: a blob too short
+// for the header gives ERROR_INVALID_PARAMETER; a truncated or altered blob,
+// or one opened under another name, gives ERROR_INVALID_DATA. A blob whose
+// master key this user does not have (another user or machine) gives
+// NTE_BAD_KEY_STATE, or ERROR_PATH_NOT_FOUND for SYSTEM.
+func isDamagedBlob(err error) bool {
+	return errors.Is(err, windows.ERROR_INVALID_DATA) || errors.Is(err, windows.ERROR_INVALID_PARAMETER)
 }
 
 func blob(b []byte) *windows.DataBlob {
