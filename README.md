@@ -714,6 +714,48 @@ rm -rf dist/metis-dev-osx_arm64
 cp -R dist/metis-<version>-osx_arm64 dist/metis-dev-osx_arm64   # the folder build.sh printed
 ```
 
+### Local check before a merge
+
+There is no CI, so `scripts/check.sh` is the gate (`check` runs it, `gm` runs
+it with `CHECK_MERGE=1`). It always runs `go test ./...`, golangci-lint and
+`go vet` for `GOOS=windows` and `GOOS=linux`. It also looks at the Go files
+the branch changed since the merge base with `origin/main` (uncommitted and
+untracked files included):
+
+- A Go file with a system suffix (`*_linux.go`, `*_windows_amd64.go`) or a
+  `//go:build` line that `go list` shows in the Linux build adds `go test ./...` in a Linux
+  container. It uses the native `golang:1.25-bookworm` image, not
+  `--platform linux/amd64`: under Rosetta 6 `internal/server` tests fail
+  only because Rosetta creates `~/.cache/rosetta`. The real-engine tests
+  skip in the container.
+- The tests in the Parallels VM (`scripts/test-windows.sh`) run only at
+  merge, because there is one VM and several branches in progress: with
+  `CHECK_MERGE=1` (set by `gm`) when the branch changes any `.go` file,
+  `go.mod` or `go.sum` (Windows bugs also hide in unmarked files, as in #126,
+  #127 and #131), and with `--full`. Without them, such a change makes the
+  rest run and the script exit with code 3 when it all passed, so `check`
+  does not record the commit and `gm` runs the VM tests. Any other change
+  does not touch the VM.
+- `go.mod` and `go.sum` count as Go changes and as Unix changes. Embedded files and testdata do not
+  count. A deleted or renamed file with such a mark counts as Unix code.
+- `--full` runs everything on all three systems. Use it before a release.
+
+Every part runs even when an earlier one fails, and any failure makes the
+script exit 1. When `METIS_HOME` is unset the script uses the dev build of the
+main worktree (a fresh worktree has no `dist/`); if there is none, it prints
+that the real-engine tests are skipped.
+
+`scripts/test-windows.sh` cross-compiles one test binary per package for
+`windows/amd64` (metis ships no `windows_arm64` build, and the ARM VM runs
+amd64 under emulation), copies the sources to a temporary folder in the VM
+(Windows cannot use the shared `\\Mac\Home` path as the working
+directory) and runs the binaries there. Set `METIS_HOME_WINDOWS` to a
+Windows build folder under `$HOME` to run the real-engine tests too (the folder is copied into the VM as well). They run
+`go build` in the VM, so Go must be installed there and on its PATH (or set
+`WINDOWS_GO_BIN` to the folder of `go.exe`); the script fails early
+otherwise. Test x64
+once on a real machine before a release.
+
 ### Lint
 
 There is no CI, so run golangci-lint before every pull request. A
