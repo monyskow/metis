@@ -7,9 +7,11 @@
 # Besides that, from the files changed since the merge base with origin/main (committed, staged,
 # unstaged and untracked):
 #   Linux or Unix code changed: go test ./... in a Linux container (native arm64 golang image).
-#   Windows code changed: the tests in the Parallels VM (scripts/test-windows.sh), but only with
-#     CHECK_MERGE=1 or --full, because there is one VM and several branches in progress.
-#     Without either, the rest runs and the script exits 3 when it all passed.
+#   Parallels VM tests (scripts/test-windows.sh), because there is one VM and several branches
+#     in progress, only at merge: with CHECK_MERGE=1 when any .go file, go.mod or go.sum changed
+#     (Windows bugs also hide in unmarked files, as in #126, #127 and #131), and with --full.
+#     Without either, when Windows code changed the rest runs and the script exits 3 when it
+#     all passed; when no Windows code changed there is no VM run.
 # go.mod and go.sum count as both. Embedded files and testdata do not count (only .go files do).
 # A .go file counts for a system when it has a system or architecture suffix or a //go:build line
 # and `go list` shows it in that system's build, so !linux counts as Windows code; a deleted file
@@ -158,16 +160,19 @@ test_in_linux_container() {
 
 changed_file_list=$(changed_files)
 windows_changed=false
+go_changed=false
 unix_changed=false
 while IFS= read -r file; do
 	[ -n "$file" ] || continue
 	# A dependency change reaches every system, so it counts as both.
 	if [ "$file" = go.mod ] || [ "$file" = go.sum ]; then
+		go_changed=true
 		windows_changed=true
 		unix_changed=true
 		continue
 	fi
 	[[ $file == *.go ]] || continue
+	go_changed=true
 	if [ -z "${windows_files+x}" ]; then
 		windows_files=$(files_built_for_os windows)
 		linux_files=$(files_built_for_os linux)
@@ -187,13 +192,11 @@ if $full || $unix_changed; then
 fi
 
 merge_tests_skipped=false
-if $full || $windows_changed; then
-	if $full || [ "${CHECK_MERGE:-}" = 1 ]; then
-		run_step "tests in the Windows VM" scripts/test-windows.sh
-	else
-		merge_tests_skipped=true
-		echo "check: Windows code changed; the VM tests run only with CHECK_MERGE=1 or --full"
-	fi
+if $full || { [ "${CHECK_MERGE:-}" = 1 ] && $go_changed; }; then
+	run_step "tests in the Windows VM" scripts/test-windows.sh
+elif $windows_changed; then
+	merge_tests_skipped=true
+	echo "check: Windows code changed; the VM tests run only with CHECK_MERGE=1 or --full"
 fi
 
 if [ "${#failed_steps[@]}" -gt 0 ]; then

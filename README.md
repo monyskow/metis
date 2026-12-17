@@ -728,11 +728,15 @@ untracked files included):
   `--platform linux/amd64`: under Rosetta 6 `internal/server` tests fail
   only because Rosetta creates `~/.cache/rosetta`. The real-engine tests
   skip in the container.
-- Such a file that is in the Windows build (so `!linux` counts too) adds the tests in the Parallels VM
-  (`scripts/test-windows.sh`), but only with `CHECK_MERGE=1` or `--full`,
-  because there is one VM and several branches in progress. Without them the
-  rest runs and the script exits with code 3 when it all passed.
-- `go.mod` and `go.sum` count as both. Embedded files and testdata do not
+- The tests in the Parallels VM (`scripts/test-windows.sh`) run only at
+  merge, because there is one VM and several branches in progress: with
+  `CHECK_MERGE=1` (set by `gm`) when the branch changes any `.go` file,
+  `go.mod` or `go.sum` (Windows bugs also hide in unmarked files, as in #126,
+  #127 and #131), and with `--full`. Without them, a change to a Go file
+  that is in the Windows build and has a system suffix or `//go:build` line
+  (so `!linux` counts too) makes the rest run and the script exit with code 3
+  when it all passed. Any other change does not touch the VM.
+- `go.mod` and `go.sum` count as both Windows and Unix changes. Embedded files and testdata do not
   count. A deleted or renamed file with such a mark counts as both.
 - `--full` runs everything on all three systems. Use it before a release.
 
