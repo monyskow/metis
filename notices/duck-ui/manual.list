@@ -24,8 +24,8 @@
 !file assets/charts-*.css uPlot's stylesheet, minified (the uplot entry)
 
 # Bundler runtime and plugin code in the output (devDependencies of Duck-UI).
-!version vite 8.3.0
-!version rolldown 1.2.9
+!version vite 8.3.4
+!version rolldown 1.2.14
 !version vite-plugin-pwa 1.3.0
 !version workbox-build 7.4.1
 !version tailwindcss 4.3.3
@@ -38,8 +38,8 @@
 # vite's npm tarball has a LICENSE.md with the texts of what its Node.js
 # part bundles; only vite's own client helpers ship, so its repository
 # LICENSE is used.
-vite-8.3.0-LICENSE https://raw.githubusercontent.com/vitejs/vite/v8.3.0/LICENSE vite 8.3.0 (module preload polyfill and helper)|MIT|Duck-UI assets/index-*.js, assets/preload-helper-*.js
-rolldown-1.2.9 https://registry.npmjs.org/rolldown/-/rolldown-1.2.9.tgz!* rolldown 1.2.9 (runtime helpers)|MIT|Duck-UI assets/rolldown-runtime-*.js
+vite-8.3.4-LICENSE https://raw.githubusercontent.com/vitejs/vite/v8.3.4/LICENSE vite 8.3.4 (module preload polyfill and helper)|MIT|Duck-UI assets/index-*.js, assets/preload-helper-*.js
+rolldown-1.2.14 https://registry.npmjs.org/rolldown/-/rolldown-1.2.14.tgz!* rolldown 1.2.14 (runtime helpers)|MIT|Duck-UI assets/rolldown-runtime-*.js
 vite-plugin-pwa-1.3.0 https://registry.npmjs.org/vite-plugin-pwa/-/vite-plugin-pwa-1.3.0.tgz!* vite-plugin-pwa 1.3.0 (registration module)|MIT|Duck-UI assets/virtual_pwa-register-*.js
 tailwindcss-4.3.3 https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.3.3.tgz!* tailwindcss 4.3.3 (generated CSS)|MIT|Duck-UI assets/index-*.css
 workbox-core-7.4.1 https://registry.npmjs.org/workbox-core/-/workbox-core-7.4.1.tgz!* workbox-core 7.4.1|MIT|Duck-UI workbox-*.js, and bundled in assets/workbox-window.prod.es5-*.js
@@ -52,7 +52,7 @@ workbox-build-7.4.1 https://registry.npmjs.org/workbox-build/-/workbox-build-7.4
 
 # Licence choices.
 !licence dompurify MPL-2.0 OR Apache-2.0, used under Apache-2.0
-!drop dompurify-3.4.16-LICENSE-MPL
+!drop dompurify-3.5.0-LICENSE-MPL
 !licence @maplibre/mlt MIT OR Apache-2.0, used under MIT
 
 # maplibre-gl ships prebuilt bundles; its lockfile at the v6.11.2 tag gives
@@ -120,74 +120,85 @@ xgrammar-LICENSE https://raw.githubusercontent.com/mlc-ai/xgrammar/ace2321a29471
 xgrammar-NOTICE https://raw.githubusercontent.com/mlc-ai/xgrammar/ace2321a29471130f3f64fb1882741a5547c6f36/NOTICE @mlc-ai/web-xgrammar 0.1.27 (xgrammar NOTICE)|Apache-2.0|Duck-UI assets/lib-*.js, assets/webllm.worker-*.js
 picojson.h https://raw.githubusercontent.com/mlc-ai/xgrammar/ace2321a29471130f3f64fb1882741a5547c6f36/3rdparty/picojson/picojson.h PicoJSON (xgrammar 3rdparty/picojson)|BSD-2-Clause|Duck-UI assets/lib-*.js, assets/webllm.worker-*.js
 
-# @duckdb/duckdb-wasm 1.33.1-dev64.0: the npm tarball has no licence file.
-# Its gitHead is def100b4be; at that commit the submodules are duckdb
-# d8cdaa33fd (the source id in the wasm), arrow 6a2e19a852 and rapidjson
-# 973dc9c06d, and .github/workflows/main.yml builds with Emscripten 3.1.71.
-# The third_party entries follow the C++ namespaces in duckdb-eh.wasm; the
-# extensions in extension_config_wasm.cmake other than parquet and json are
-# not linked (no ICU data, no TPC-H or TPC-DS data in the wasm). metis
-# removes the mvp build (scripts/build.sh), so only eh is listed.
+# @duckdb/duckdb-wasm 1.33.1-dev118.0: the npm tarball has no licence file.
+# Its gitHead (npm registry) is 788ab96378; at that commit the submodules
+# are duckdb d54cbbe3df (the v2.0.0 tag, the source id in the wasm),
+# duckdb-nanoarrow 8f9b4434ef and rapidjson 973dc9c06d, and
+# .github/workflows/main.yml builds the published (loadable) package with
+# Emscripten 6.0.9. There is one build, duckdb-base; the eh and mvp builds
+# are gone. The wasm links DuckDB with
+# core_functions, autocomplete (the PEG parser) and nanoarrow; the other
+# extensions, parquet among them, load over the network at run time (no
+# Thrift, Snappy, Brotli or ICU code in the wasm). This DuckDB has no
+# libpg_query, and duckdb-wasm brings its own HTTP client instead of
+# cpp-httplib (lib/cmake/duckdb.cmake: ENABLE_BUILTIN_HTTPLIB=OFF). Apache
+# Arrow C++ is gone too. The third_party entries follow the C++ namespaces
+# in the wasm and the libraries DuckDB's CMakeLists.txt links into its core.
 !covered @duckdb/duckdb-wasm the npm tarball has no licence file, entries below
-!version @duckdb/duckdb-wasm 1.33.1-dev64.0
+!version @duckdb/duckdb-wasm 1.33.1-dev118.0
 !version apache-arrow 17.0.0
-!contains assets/duckdb-eh-*.wasm d8cdaa33fd
+!contains assets/duckdb-base-*.wasm d54cbbe3df
 !nested apache-arrow the same apache-arrow 17.0.0 as Duck-UI's own (generated entry)
-duckdb-wasm-LICENSE https://raw.githubusercontent.com/duckdb/duckdb-wasm/def100b4be91a8ba27d441914e496231695ba0a8/LICENSE @duckdb/duckdb-wasm 1.33.1-dev64.0 (duckdb-wasm def100b4be)|MIT|Duck-UI assets/duckdb-eh-*.wasm, assets/duckdb-browser-eh.worker-*.js, assets/engine-*.js
-flatbuffers-24.3.25 https://registry.npmjs.org/flatbuffers/-/flatbuffers-24.3.25.tgz!* flatbuffers 24.3.25 (bundled in the duckdb-wasm worker, duckdb-wasm yarn.lock)|Apache-2.0|Duck-UI assets/duckdb-browser-eh.worker-*.js
-js-sha256-0.11.1 https://registry.npmjs.org/js-sha256/-/js-sha256-0.11.1.tgz!* js-sha256 0.11.1 (bundled in the duckdb-wasm worker)|MIT|Duck-UI assets/duckdb-browser-eh.worker-*.js
-tslib-2.6.2 https://registry.npmjs.org/tslib/-/tslib-2.6.2.tgz!* tslib 2.6.2 (bundled in the duckdb-wasm worker)|0BSD|Duck-UI assets/duckdb-browser-eh.worker-*.js
-ws-8.17.0 https://registry.npmjs.org/ws/-/ws-8.17.0.tgz!* ws browser stub (bundled in the duckdb-wasm worker, version not pinned: its yarn.lock has 7.5.5 and 8.17.0, text from 8.17.0)|MIT|Duck-UI assets/duckdb-browser-eh.worker-*.js
+# The npm package leaves out the sourcemap of duckdb-browser-base.worker.js
+# (package.json "files"), so the packages bundled in the worker are the
+# entries below: the ones its earlier sourcemaps showed (dev64), found again
+# in the worker by their code and its legal comments, at the versions of
+# duckdb-wasm's yarn.lock.
+!nomap @duckdb/duckdb-wasm duckdb-browser-base.worker.js.map is not published; its bundled packages are the entries below
+duckdb-wasm-LICENSE https://raw.githubusercontent.com/duckdb/duckdb-wasm/788ab96378c00ed46c4e84824fa5cf9a5afe8209/LICENSE @duckdb/duckdb-wasm 1.33.1-dev118.0 (duckdb-wasm 788ab96378)|MIT|Duck-UI assets/duckdb-base-*.wasm, assets/duckdb-browser-base.worker-*.js, assets/engine-*.js
+flatbuffers-24.3.25 https://registry.npmjs.org/flatbuffers/-/flatbuffers-24.3.25.tgz!* flatbuffers 24.3.25 (bundled in the duckdb-wasm worker, duckdb-wasm yarn.lock)|Apache-2.0|Duck-UI assets/duckdb-browser-base.worker-*.js
+js-sha256-0.11.1 https://registry.npmjs.org/js-sha256/-/js-sha256-0.11.1.tgz!* js-sha256 0.11.1 (bundled in the duckdb-wasm worker)|MIT|Duck-UI assets/duckdb-browser-base.worker-*.js
+tslib-2.6.2 https://registry.npmjs.org/tslib/-/tslib-2.6.2.tgz!* tslib 2.6.2 (bundled in the duckdb-wasm worker)|0BSD|Duck-UI assets/duckdb-browser-base.worker-*.js
+ws-8.17.0 https://registry.npmjs.org/ws/-/ws-8.17.0.tgz!* ws browser stub (bundled in the duckdb-wasm worker, version not pinned: its yarn.lock has 7.5.5, 8.2.3, 8.17.0 and 8.18.3, text from 8.17.0)|MIT|Duck-UI assets/duckdb-browser-base.worker-*.js
 wasm-feature-detect-1.6.1 https://registry.npmjs.org/wasm-feature-detect/-/wasm-feature-detect-1.6.1.tgz!* wasm-feature-detect 1.6.1 (bundled in duckdb-wasm)|Apache-2.0|Duck-UI assets/engine-*.js
 web-worker-1.2.0 https://registry.npmjs.org/web-worker/-/web-worker-1.2.0.tgz!* web-worker 1.2.0 (bundled in duckdb-wasm)|Apache-2.0|Duck-UI assets/engine-*.js
-duckdb-wasm-duckdb-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/LICENSE DuckDB (duckdb-wasm submodule d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-mbedtls-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/mbedtls/LICENSE Mbed TLS (DuckDB third_party/mbedtls), used under Apache-2.0|Apache-2.0 OR GPL-2.0-or-later|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-alp-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/src/include/duckdb/storage/compression/alp/algorithm/LICENSE ALP compression (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-alprd-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/src/include/duckdb/storage/compression/alprd/algorithm/LICENSE ALP-RD compression (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-adbc.h https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/src/include/duckdb/common/adbc/adbc.h ADBC API (Apache Arrow ADBC, DuckDB src/include/duckdb/common/adbc) (DuckDB d8cdaa33fd)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-nanoarrow.h https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/src/include/duckdb/common/arrow/nanoarrow/nanoarrow.h nanoarrow (Apache Arrow, DuckDB src/include/duckdb/common/arrow/nanoarrow) (DuckDB d8cdaa33fd)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-brotli-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/brotli/LICENSE Brotli (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-concurrentqueue-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/concurrentqueue/LICENSE moodycamel::ConcurrentQueue (DuckDB d8cdaa33fd)|BSD-2-Clause OR BSL-1.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-fast_float-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/fast_float/LICENSE fast_float (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-fastpforlib-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/fastpforlib/LICENSE FastPFor (DuckDB d8cdaa33fd)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-fmt-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/fmt/LICENSE {fmt} (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-fsst-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/fsst/LICENSE FSST (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-httplib-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/httplib/LICENSE cpp-httplib (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-hyperloglog-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/hyperloglog/LICENSE HyperLogLog (LICENSE file) (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-hyperloglog.cpp https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/hyperloglog/hyperloglog.cpp HyperLogLog (hyperloglog.cpp, from Redis) (DuckDB d8cdaa33fd)|BSD-3-Clause|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-sds.cpp https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/hyperloglog/sds.cpp SDS (sds.cpp, from Redis) (DuckDB d8cdaa33fd)|BSD-3-Clause|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-jaro_winkler-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/jaro_winkler/LICENSE jaro_winkler (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-libpg_query-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/libpg_query/LICENSE libpg_query (SQL parser) (DuckDB d8cdaa33fd)|BSD-3-Clause|Duck-UI assets/duckdb-eh-*.wasm
-# The parser sources in libpg_query are PostgreSQL code ("Portions Copyright
-# (c) 1996-2017, PostgreSQL Global Development Group"), PostgreSQL 10.
-postgresql-10-COPYRIGHT https://raw.githubusercontent.com/postgres/postgres/REL_10_0/COPYRIGHT PostgreSQL parser code in libpg_query (DuckDB d8cdaa33fd; text from PostgreSQL REL_10_0)|PostgreSQL|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-lz4-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/lz4/LICENSE LZ4 (DuckDB d8cdaa33fd)|BSD-2-Clause|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-miniz-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/miniz/LICENSE miniz (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-parquet-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/parquet/LICENSE Apache Parquet format (generated code) (DuckDB d8cdaa33fd)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-pcg-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/pcg/LICENSE PCG random (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-pdqsort-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/pdqsort/LICENSE pdqsort (DuckDB d8cdaa33fd)|Zlib|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-re2-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/re2/LICENSE RE2 (DuckDB d8cdaa33fd)|BSD-3-Clause|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-ska_sort-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/ska_sort/LICENSE ska_sort (DuckDB d8cdaa33fd)|BSL-1.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-skiplist-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/skiplist/LICENSE skiplist (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-snappy-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/snappy/LICENSE Snappy (DuckDB d8cdaa33fd)|BSD-3-Clause|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-tdigest-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/tdigest/LICENSE t-digest (DuckDB d8cdaa33fd)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-tdigest-NOTICES https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/tdigest/NOTICES t-digest (NOTICES) (DuckDB d8cdaa33fd)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-thrift-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/thrift/thrift/LICENSE Apache Thrift (DuckDB d8cdaa33fd)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-utf8proc-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/utf8proc/LICENSE utf8proc (DuckDB d8cdaa33fd)|MIT AND Unicode-DFS-2015|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-vergesort-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/vergesort/LICENSE vergesort (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-yyjson-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/yyjson/LICENSE yyjson (DuckDB d8cdaa33fd)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-duckdb-wasm-zstd-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d8cdaa33fda8df955cc76ef58a280f68f4cd43fa/third_party/zstd/LICENSE Zstandard (DuckDB d8cdaa33fd)|BSD-3-Clause|Duck-UI assets/duckdb-eh-*.wasm
-arrow-LICENSE.txt https://raw.githubusercontent.com/apache/arrow/6a2e19a852b367c72d7b12da4d104456491ed8b7/LICENSE.txt Apache Arrow C++ with its vendored code (duckdb-wasm submodule 6a2e19a852)|Apache-2.0 (vendored parts as listed)|Duck-UI assets/duckdb-eh-*.wasm
-arrow-NOTICE.txt https://raw.githubusercontent.com/apache/arrow/6a2e19a852b367c72d7b12da4d104456491ed8b7/NOTICE.txt Apache Arrow C++ (NOTICE)|Apache-2.0|Duck-UI assets/duckdb-eh-*.wasm
+duckdb-wasm-duckdb-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/LICENSE DuckDB (duckdb-wasm submodule d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-mbedtls-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/mbedtls/LICENSE Mbed TLS (DuckDB third_party/mbedtls), used under Apache-2.0|Apache-2.0 OR GPL-2.0-or-later|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-alp-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/include/duckdb/storage/compression/alp/algorithm/LICENSE ALP compression (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-alprd-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/include/duckdb/storage/compression/alprd/algorithm/LICENSE ALP-RD compression (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-adbc.h https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/include/duckdb/common/adbc/adbc.h ADBC API (Apache Arrow ADBC, DuckDB src/include/duckdb/common/adbc) (DuckDB d54cbbe3df)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-nanoarrow.h https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/src/include/duckdb/common/arrow/nanoarrow/nanoarrow.h nanoarrow (Apache Arrow, DuckDB src/include/duckdb/common/arrow/nanoarrow) (DuckDB d54cbbe3df)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-concurrentqueue-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/concurrentqueue/LICENSE moodycamel::ConcurrentQueue (DuckDB d54cbbe3df)|BSD-2-Clause OR BSL-1.0|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-fast_float-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/fast_float/LICENSE fast_float (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-fastpforlib-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/fastpforlib/LICENSE FastPFor (DuckDB d54cbbe3df)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-fmt-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/fmt/LICENSE {fmt} (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-fsst-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/fsst/LICENSE FSST (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-hyperloglog-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/hyperloglog/LICENSE HyperLogLog (LICENSE file) (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-hyperloglog.cpp https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/hyperloglog/hyperloglog.cpp HyperLogLog (hyperloglog.cpp, from Redis) (DuckDB d54cbbe3df)|BSD-3-Clause|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-sds.cpp https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/hyperloglog/sds.cpp SDS (sds.cpp, from Redis) (DuckDB d54cbbe3df)|BSD-3-Clause|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-jaro_winkler-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/jaro_winkler/LICENSE jaro_winkler (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-miniz-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/miniz/LICENSE miniz (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-pcg-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/pcg/LICENSE PCG random (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-pdqsort-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/pdqsort/LICENSE pdqsort (DuckDB d54cbbe3df)|Zlib|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-re2-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/re2/LICENSE RE2 (DuckDB d54cbbe3df)|BSD-3-Clause|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-ska_sort-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/ska_sort/LICENSE ska_sort (DuckDB d54cbbe3df)|BSL-1.0|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-skiplist-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/skiplist/LICENSE skiplist (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-tdigest-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/tdigest/LICENSE t-digest (DuckDB d54cbbe3df)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-tdigest-NOTICES https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/tdigest/NOTICES t-digest (NOTICES) (DuckDB d54cbbe3df)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-utf8proc-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/utf8proc/LICENSE utf8proc (DuckDB d54cbbe3df)|MIT AND Unicode-DFS-2015|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-vergesort-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/vergesort/LICENSE vergesort (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-yyjson-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/yyjson/LICENSE yyjson (DuckDB d54cbbe3df)|MIT|Duck-UI assets/duckdb-base-*.wasm
+duckdb-wasm-zstd-LICENSE https://raw.githubusercontent.com/duckdb/duckdb/d54cbbe3df17e8e5ce68312f483b4155836112aa/third_party/zstd/LICENSE Zstandard (DuckDB d54cbbe3df)|BSD-3-Clause|Duck-UI assets/duckdb-base-*.wasm
+# The nanoarrow extension: duckdb-nanoarrow, and the apache/arrow-nanoarrow
+# commit its CMakeLists.txt fetches, with the flatcc runtime vendored there.
+# duckdb-wasm builds it without IPC compression (NANOARROW_IPC_COMPRESSION=OFF
+# in lib/cmake/duckdb.cmake), so no lz4 or zstd from vcpkg is linked.
+duckdb-nanoarrow-LICENSE https://raw.githubusercontent.com/duckdb/duckdb-nanoarrow/8f9b4434ef037c421a95e07d1b955fa41d832daf/LICENSE duckdb-nanoarrow extension (duckdb-wasm submodule 8f9b4434ef)|MIT|Duck-UI assets/duckdb-base-*.wasm
+arrow-nanoarrow-LICENSE.txt https://raw.githubusercontent.com/apache/arrow-nanoarrow/665794510011c07d4a6932b248608c2c02113796/LICENSE.txt Apache Arrow nanoarrow with IPC (arrow-nanoarrow 6657945100)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
+arrow-nanoarrow-NOTICE.txt https://raw.githubusercontent.com/apache/arrow-nanoarrow/665794510011c07d4a6932b248608c2c02113796/NOTICE.txt Apache Arrow nanoarrow (NOTICE)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
+flatcc-LICENSE https://raw.githubusercontent.com/apache/arrow-nanoarrow/665794510011c07d4a6932b248608c2c02113796/thirdparty/flatcc/LICENSE flatcc runtime (arrow-nanoarrow thirdparty/flatcc)|Apache-2.0|Duck-UI assets/duckdb-base-*.wasm
 # Its JSON License part covers only bin/jsonchecker, which duckdb-wasm does not compile.
-rapidjson-license.txt https://raw.githubusercontent.com/Tencent/rapidjson/973dc9c06dcd3d035ebd039cfb9ea457721ec213/license.txt RapidJSON (duckdb-wasm submodule 973dc9c06d; its JSON License part covers only bin/jsonchecker, which is not compiled in)|MIT|Duck-UI assets/duckdb-eh-*.wasm
-# Emscripten runtime: the version duckdb-wasm's CI uses; the web-llm wasm do not record theirs.
-emscripten-LICENSE https://raw.githubusercontent.com/emscripten-core/emscripten/3.1.71/LICENSE Emscripten 3.1.71 (JavaScript runtime and system libraries)|MIT OR NCSA|Duck-UI assets/duckdb-eh-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 3.1.71), assets/duckdb-browser-eh.worker-*.js
-emscripten-musl-COPYRIGHT https://raw.githubusercontent.com/emscripten-core/emscripten/3.1.71/system/lib/libc/musl/COPYRIGHT musl libc (Emscripten 3.1.71 system/lib/libc/musl)|MIT|Duck-UI assets/duckdb-eh-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 3.1.71)
-emscripten-libcxx-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/3.1.71/system/lib/libcxx/LICENSE.TXT libc++ (Emscripten 3.1.71 system/lib/libcxx)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-eh-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 3.1.71)
-emscripten-libcxxabi-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/3.1.71/system/lib/libcxxabi/LICENSE.TXT libc++abi (Emscripten 3.1.71 system/lib/libcxxabi)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-eh-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 3.1.71)
-emscripten-libunwind-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/3.1.71/system/lib/libunwind/LICENSE.TXT libunwind (Emscripten 3.1.71 system/lib/libunwind)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-eh-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 3.1.71)
-emscripten-compiler-rt-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/3.1.71/system/lib/compiler-rt/LICENSE.TXT compiler-rt (Emscripten 3.1.71 system/lib/compiler-rt)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-eh-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 3.1.71)
+rapidjson-license.txt https://raw.githubusercontent.com/Tencent/rapidjson/973dc9c06dcd3d035ebd039cfb9ea457721ec213/license.txt RapidJSON (duckdb-wasm submodule 973dc9c06d; its JSON License part covers only bin/jsonchecker, which is not compiled in)|MIT|Duck-UI assets/duckdb-base-*.wasm
+# Emscripten runtime: the version duckdb-wasm's CI uses; the web-llm wasm do
+# not record theirs. Its libc++ compiles in headers of LLVM libc
+# (tools/system_libs.py), hence that entry.
+emscripten-LICENSE https://raw.githubusercontent.com/emscripten-core/emscripten/6.0.9/LICENSE Emscripten 6.0.9 (JavaScript runtime and system libraries)|MIT OR NCSA|Duck-UI assets/duckdb-base-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 6.0.9), assets/duckdb-browser-base.worker-*.js
+emscripten-musl-COPYRIGHT https://raw.githubusercontent.com/emscripten-core/emscripten/6.0.9/system/lib/libc/musl/COPYRIGHT musl libc (Emscripten 6.0.9 system/lib/libc/musl)|MIT|Duck-UI assets/duckdb-base-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 6.0.9)
+emscripten-libcxx-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/6.0.9/system/lib/libcxx/LICENSE.TXT libc++ (Emscripten 6.0.9 system/lib/libcxx)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-base-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 6.0.9)
+emscripten-llvm-libc-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/6.0.9/system/lib/llvm-libc/LICENSE.TXT LLVM libc headers in libc++ (Emscripten 6.0.9 system/lib/llvm-libc)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-base-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 6.0.9)
+emscripten-libcxxabi-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/6.0.9/system/lib/libcxxabi/LICENSE.TXT libc++abi (Emscripten 6.0.9 system/lib/libcxxabi)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-base-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 6.0.9)
+emscripten-libunwind-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/6.0.9/system/lib/libunwind/LICENSE.TXT libunwind (Emscripten 6.0.9 system/lib/libunwind)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-base-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 6.0.9)
+emscripten-compiler-rt-LICENSE.TXT https://raw.githubusercontent.com/emscripten-core/emscripten/6.0.9/system/lib/compiler-rt/LICENSE.TXT compiler-rt (Emscripten 6.0.9 system/lib/compiler-rt)|Apache-2.0 WITH LLVM-exception|Duck-UI assets/duckdb-base-*.wasm, and the wasm in assets/lib-*.js and assets/webllm.worker-*.js (their Emscripten version is not recorded, texts from 6.0.9)
 
 # These packages have no licence file in their tarball: brorand, des.js,
 # elliptic, hash.js, hmac-drbg, miller-rabin, minimalistic-crypto-utils and

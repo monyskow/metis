@@ -39,14 +39,6 @@ const srcDir = realpathSync(srcArg);
 const errors = [];
 const fail = (msg) => errors.push(msg);
 
-// Files metis removes from the bundle (scripts/build.sh: the mvp wasm and
-// worker, not the small stubs that point at them).
-const dropped = (out) => {
-  if (!/(^|\/)duckdb-(browser-)?mvp[-.]/.test(out)) return false;
-  const p = join(distDir, out);
-  return out.endsWith(".wasm") || (existsSync(p) && statSync(p).size >= 1024);
-};
-
 const globRe = (g) =>
   new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*") + "$");
 
@@ -139,7 +131,6 @@ const withModules = new Set(
 for (const [out, ids] of Object.entries(inventory)) {
   const outFile = out.replace(/^[a-z]+:/, "");
   outs.add(outFile);
-  if (dropped(outFile)) continue;
   if (ids.length === 0 && !withModules.has(outFile) && !manual.file.some((re) => re.test(outFile))) {
     fail(`${outFile} comes from no module or source file: add a !file line saying what it is`);
   }

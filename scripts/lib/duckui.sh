@@ -202,20 +202,21 @@ duckui_notices_write() { # dir list
 # Duck-UI web bundle
 
 The Duck-UI $DUCKUI_VERSION bundle that metis embeds holds npm packages,
-the DuckDB-Wasm engine (DuckDB and its third-party code, Apache Arrow C++
-and RapidJSON, compiled with Emscripten) and WebLLM with its tokenizer and
-grammar engines (compiled from C++ and Rust). This part lists them and
-their licence texts.
+the DuckDB-Wasm engine (DuckDB and its third-party code, Apache Arrow
+nanoarrow and RapidJSON, compiled with Emscripten) and WebLLM with its
+tokenizer and grammar engines (compiled from C++ and Rust). This part
+lists them and their licence texts.
 
 How the list was made: Duck-UI was built from the source at its
 $DUCKUI_VERSION tag with its lockfile, and the output was byte for byte
 the release tarball metis ships. The packages are the ones in the modules
 of that build. Packages that ship prebuilt bundles (exceljs, maplibre-gl,
 web-llm, duckdb-wasm, workbox-window) were opened through their sourcemaps
-and lockfiles; the compiled code through the C++ namespaces, Rust source
-paths and version strings in the wasm files. The texts come from the npm
-or crates.io tarball of each version, or from the source repository at the
-named commit or tag.
+and lockfiles (the duckdb-wasm worker, whose sourcemap is not published,
+through its code and legal comments); the compiled code through the C++
+namespaces, Rust source paths and version strings in the wasm files. The
+texts come from the npm or crates.io tarball of each version, or from the
+source repository at the named commit or tag.
 
 Licence choices and limits:
 
@@ -239,8 +240,7 @@ Licence choices and limits:
   if linked, is in the public domain.
 - Not shipped, so not listed: what the bundle loads over the network at run
   time (DuckDB extensions for the in-browser engine, WebLLM models and their
-  model libraries, map tiles, and Pyodide, which metis turns off), and the
-  duckdb-wasm mvp build, which metis removes.
+  model libraries, map tiles, and Pyodide, which metis turns off).
 
 The texts are pinned by SHA-256 in checksums/duck-ui-$DUCKUI_VERSION.sha256
 of the metis repository, the list is notices/duck-ui/$DUCKUI_VERSION.list.
