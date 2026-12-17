@@ -61,6 +61,11 @@ const NoPythonURL = OwnPrefix + "no-python/"
 // Settings > AI.
 const StylesheetURL = OwnPrefix + "ui.css"
 
+// FirstRunScriptURL is metis's script that, in a browser with no Duck-UI
+// profile, creates and so selects a profile named metis, so the UI opens
+// without its profile screen.
+const FirstRunScriptURL = OwnPrefix + "first-run.js"
+
 // ManifestPath is where Duck-UI reads its build-time config: databases to
 // attach at start and the "ui" block of its kiosk mode. metis answers it
 // itself to turn off Duck Brain, Duck-UI's AI assistant.
@@ -93,16 +98,23 @@ var staticFiles embed.FS
 // another extension is not served.
 var ownTypes = map[string]string{
 	".css": "text/css; charset=utf-8",
+	".js":  "text/javascript; charset=utf-8",
 	".mjs": "text/javascript; charset=utf-8",
 }
 
-// envLoader follows window.env in env.js. It adds metis's stylesheet, turns
-// off Duck-UI's Live session and keeps Settings > AI out of reach. env.js
+// envLoader follows window.env in env.js. It adds metis's stylesheet and
+// first-run script, turns off Duck-UI's Live session and keeps Settings > AI
+// out of reach. env.js
 // is the one page script metis writes. It is a classic script at the end of
 // <body>, so it runs before the deferred app module reads the URL or
 // renders, and it is a same-origin file, so the CSP needs no change. It also runs when Duck-UI's service
 // worker answers the page from its cache, which the redirect in serveStatic
 // never sees.
+//
+// The first-run script is written with document.write: a script added to
+// the DOM runs whenever it arrives, maybe after Duck-UI has looked for
+// profiles, while a written one blocks the parser, so it runs before the
+// deferred app module. Its storage requests then come first.
 //
 // The CSP cannot stop WebRTC: connect-src does not cover peer connections.
 // Without RTCPeerConnection, Duck-UI reports "This browser can't make peer
@@ -120,6 +132,7 @@ const envLoader = `(function () {
   l.rel = "stylesheet";
   l.href = "` + StylesheetURL + `";
   document.head.appendChild(l);
+  document.write('<script src="` + FirstRunScriptURL + `"></script>');
 })();
 (function () {
   delete window.RTCPeerConnection;

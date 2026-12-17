@@ -1,0 +1,143 @@
+/**
+ * @file metis serve: first-run setup of Duck-UI in a fresh browser.
+ *
+ * Duck-UI asks for a profile before it shows the workspace. In a browser
+ * with no profile this script adds one named "metis" (default avatar, no
+ * password). Duck-UI opens the only passwordless profile at start without
+ * any screen, so the user lands in the workspace. A browser that already has
+ * a profile is left alone.
+ *
+ * env.js loads this file with document.write, so it runs before Duck-UI's
+ * deferred app module. Its IndexedDB open and its readwrite transaction are
+ * then queued before Duck-UI's, and Duck-UI's read of the profiles waits for
+ * the write. The database layout mirrors Duck-UI v2.6.1;
+ * TestBundleProfileStore fails when a Duck-UI bump changes it.
+ */
+(function () {
+  "use strict";
+
+  var DATABASE_NAME = "duck-ui-persistence";
+  var DATABASE_VERSION = 2;
+  // Store name -> key path, as Duck-UI's upgrade handler creates them. A new
+  // database must get all of them: Duck-UI opens the same version and so
+  // does not run its own upgrade.
+  var STORES = {
+    profiles: "id",
+    settings: ["profile_id", "category", "key"],
+    connections: "id",
+    query_history: "id",
+    workspace_state: "profile_id",
+    ai_provider_configs: ["profile_id", "provider"],
+    ai_conversations: "id",
+    saved_queries: "id",
+    dashboards: "id",
+  };
+  var PROFILE_NAME = "metis";
+  var DEFAULT_AVATAR = "logo";
+
+  /**
+   * hasUnmigratedState reports whether the browser holds the localStorage
+   * state of an older Duck-UI. Duck-UI moves it into the first profile it
+   * creates on its own first-run screen, so metis must not create that
+   * profile instead.
+   * @returns {boolean}
+   */
+  function hasUnmigratedState() {
+    return localStorage.getItem("duck-ui-storage") !== null && localStorage.getItem("duck-ui-migrated") !== "true";
+  }
+
+  /**
+   * createStores adds the object stores Duck-UI expects that db lacks.
+   * @param {IDBDatabase} db the database during its upgrade
+   */
+  function createStores(db) {
+    Object.keys(STORES).forEach(function (name) {
+      if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: STORES[name] });
+    });
+  }
+
+  /**
+   * newProfile returns a profile row in the shape Duck-UI's createProfile
+   * writes. Duck-UI creates the profile's encryption key when it first loads
+   * a passwordless profile that has none.
+   * @returns {object}
+   */
+  function newProfile() {
+    var now = new Date().toISOString();
+    return {
+      id: crypto.randomUUID(),
+      name: PROFILE_NAME,
+      avatar_emoji: DEFAULT_AVATAR,
+      has_password: false,
+      password_verify_token: null,
+      created_at: now,
+      last_active: now,
+    };
+  }
+
+  /**
+   * onProfileCreated runs once, right after the metis profile was stored and
+   * before Duck-UI reads it. db stays open until the transactions started
+   * here end.
+   * @param {IDBDatabase} db the open Duck-UI database
+   * @param {object} profile the new profile row
+   */
+  function onProfileCreated(db, profile) {
+    console.info("metis: created the profile " + JSON.stringify(profile.name) + " for this browser");
+  }
+
+  /**
+   * addProfileIfNone adds the metis profile when the profiles store is
+   * empty. The count and the add share one readwrite transaction, so two
+   * tabs opened at once still add one profile.
+   * @param {IDBDatabase} db the open Duck-UI database
+   */
+  function addProfileIfNone(db) {
+    var transaction = db.transaction("profiles", "readwrite");
+    var profiles = transaction.objectStore("profiles");
+    var created = null;
+    var count = profiles.count();
+    count.onsuccess = function () {
+      if (count.result > 0) return;
+      created = newProfile();
+      profiles.add(created);
+    };
+    transaction.oncomplete = function () {
+      if (created) onProfileCreated(db, created);
+      db.close();
+    };
+    transaction.onabort = function () {
+      console.error("metis: could not create the metis profile:", transaction.error);
+      db.close();
+    };
+  }
+
+  /**
+   * start opens Duck-UI's database and adds the profile. On any failure
+   * Duck-UI shows its own profile screen as without metis.
+   */
+  function start() {
+    if (hasUnmigratedState()) return;
+    var request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+    request.onupgradeneeded = function () {
+      createStores(request.result);
+    };
+    request.onerror = function () {
+      console.error("metis: could not open Duck-UI's storage to create the metis profile:", request.error);
+    };
+    request.onsuccess = function () {
+      var db = request.result;
+      // Never hold up a later Duck-UI that upgrades the database.
+      db.onversionchange = function () {
+        db.close();
+      };
+      addProfileIfNone(db);
+    };
+  }
+
+  try {
+    start();
+  } catch (error) {
+    console.error("metis: could not create the metis profile:", error);
+  }
+})();

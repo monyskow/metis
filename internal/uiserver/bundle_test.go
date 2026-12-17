@@ -183,6 +183,79 @@ func TestBundleDuckBrain(t *testing.T) {
 	}
 }
 
+// TestBundleProfileStore checks that the embedded Duck-UI still keeps and
+// opens profiles the way static/first-run.js relies on: the IndexedDB
+// database, its version and stores, the profile row and default avatar, the
+// key Duck-UI creates when it loads a profile without one, the start that
+// opens the only passwordless profile without a screen, and the old state
+// it migrates only from its own profile screen. A Duck-UI bump that changes
+// these would bring the profile screen back, or break the UI in a fresh
+// browser, without any other test noticing.
+func TestBundleProfileStore(t *testing.T) {
+	_, all := bundleScripts(t)
+	stores := []string{"profiles", "settings", "connections", "query_history", "workspace_state",
+		"ai_provider_configs", "ai_conversations", "saved_queries", "dashboards"}
+	for _, tc := range []struct{ want, why string }{
+		// Storage: IndexedDB, not the system DuckDB.
+		{"l=`duck-ui-persistence`,u=2,d=[`" + strings.Join(stores, "`,`") + "`]",
+			"the database name, version and stores"},
+		{"e===`settings`?t.createObjectStore(e,{keyPath:[`profile_id`,`category`,`key`]}):" +
+			"e===`ai_provider_configs`?t.createObjectStore(e,{keyPath:[`profile_id`,`provider`]}):" +
+			"e===`workspace_state`?t.createObjectStore(e,{keyPath:`profile_id`}):" +
+			"t.createObjectStore(e,{keyPath:`id`})", "the stores' key paths"},
+		{"function s(){return!1}", "the system DuckDB flag is off"},
+		{"s as c", "the flag is exported as c"},
+		{"c as we", "the store imports the flag as we"},
+		// The profile row, as createProfile writes it.
+		{"async function pr(e,t=`logo`,n=!1,r=null)", "a new profile's default avatar is logo"},
+		{"await Te(`profiles`,{id:i,name:e,avatar_emoji:t,has_password:n,password_verify_token:r,created_at:a,last_active:a})",
+			"the profile row"},
+		// Loading a passwordless profile creates its key when it has none.
+		{"if(r?.key)return{profile:n,cryptoKey:r.key};let i=await ze();return await Le(e,i)",
+			"a profile without a stored key gets one on load"},
+		// Start: the only passwordless profile opens without the picker.
+		{"e.length===1&&!e[0].has_password?(await Cn.getState().loadProfile(e[0].id),Bn(),{kind:`ready`})",
+			"the only passwordless profile opens at start"},
+		// Old state that only the profile screen migrates.
+		{"localStorage.getItem(`duck-ui-migrated`)===`true`", "the migration flag"},
+		{"localStorage.getItem(`duck-ui-storage`)", "the old state's key"},
+	} {
+		if !strings.Contains(all, tc.want) {
+			t.Errorf("bundle has no %q (%s); update internal/uiserver/static/first-run.js for this Duck-UI version", tc.want, tc.why)
+		}
+	}
+	// The script must create the same stores, or Duck-UI fails in a fresh
+	// browser: it opens the same version and so does not add them itself.
+	script, err := staticFiles.ReadFile("static/first-run.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range append([]string{`var DATABASE_NAME = "duck-ui-persistence";`, "var DATABASE_VERSION = 2;"}, storeLines(stores)...) {
+		if !strings.Contains(string(script), want) {
+			t.Errorf("static/first-run.js has no %q; it must create Duck-UI's database as Duck-UI does", want)
+		}
+	}
+}
+
+// storeLines returns the entries of the STORES table in static/first-run.js
+// for Duck-UI's stores: name and key path.
+func storeLines(stores []string) []string {
+	keyPaths := map[string]string{
+		"settings":            `["profile_id", "category", "key"]`,
+		"workspace_state":     `"profile_id"`,
+		"ai_provider_configs": `["profile_id", "provider"]`,
+	}
+	lines := make([]string, 0, len(stores))
+	for _, name := range stores {
+		keyPath, ok := keyPaths[name]
+		if !ok {
+			keyPath = `"id"`
+		}
+		lines = append(lines, name+": "+keyPath+",")
+	}
+	return lines
+}
+
 // chunkName returns the name of a bundle chunk up to its first "-", which
 // drops the folder and the content hash (which may itself contain "-"):
 // assets/index-DMijOcBb.js is index. Names with a "-" of their own come out
