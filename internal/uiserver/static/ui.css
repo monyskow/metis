@@ -20,9 +20,13 @@
  * manifest.json metis serves hides its entry points except Settings > AI;
  * the last rules hide that page and its sidebar item.
  *
+ * The start page (the home tab) is trimmed to what fits metis serve: the
+ * last rules hide the welcome header and the sections and cards that point
+ * to the internet or to removed features.
+ *
  * The rules match Duck-UI v2.6.1; TestBundleOverrides,
- * TestBundleLiveSession and TestBundleDuckBrain in internal/uiserver fail
- * when a Duck-UI bump drops the markup they rely on.
+ * TestBundleLiveSession, TestBundleDuckBrain and TestBundleStartPage in
+ * internal/uiserver fail when a Duck-UI bump drops the markup they rely on.
  */
 
 /*
@@ -82,5 +86,26 @@ div.mt-auto > a[href="https://github.com/caioricciuti/duck-ui"] {
  */
 nav[aria-label="Settings"] div[class~="ml-[17px]"] > button:nth-child(3),
 div:has(> section > button[aria-controls="webllm-models"]) {
+  display: none !important;
+}
+
+/*
+ * Start page. The page is a div with max-w-5xl and gap-8 holding a header
+ * and four sections (Quick start, Try a dataset, Resources, More from the
+ * author), in that order. Sections have no id and CSS cannot match their
+ * headings, so match them by position.
+ * - The header: logo, "Welcome back" and the tagline go; the version label,
+ *   the only font-mono child, stays.
+ * - Sections 2 to 4 load datasets and examples from the internet or link to
+ *   Duck-UI's own sites.
+ * - In Quick start, "Explore with examples" (flask-conical icon) opens a
+ *   query over a public Parquet file and "Connect local DuckDB" (server
+ *   icon) needs the HTTP server extension. "Share live" is hidden by the
+ *   rule above and "Duck Brain" by the hideBrain flag in manifest.json.
+ */
+div[class~="max-w-5xl"][class~="gap-8"] > header > :not(.font-mono),
+div[class~="max-w-5xl"][class~="gap-8"] > section:nth-of-type(n + 2),
+div[class~="max-w-5xl"][class~="gap-8"] > section:first-of-type button:has(> span > .lucide-flask-conical),
+div[class~="max-w-5xl"][class~="gap-8"] > section:first-of-type button:has(> span > .lucide-server) {
   display: none !important;
 }

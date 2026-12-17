@@ -34,7 +34,14 @@
 //     extensions failed to load" toast;
 //   - Duck-UI's profile screen in the fresh browser, or anything but one
 //     profile named metis after the first start and after a reload
-//     (static/first-run.js creates it).
+//     (static/first-run.js creates it);
+//   - a start page that still shows the welcome header, Share live, Duck
+//     Brain, Explore with examples, Connect local DuckDB or the Try a
+//     dataset, Resources and More from the author sections, or lost Quick
+//     start, its SQL query, Notebook and Dashboards cards or the version;
+//   - a fresh browser that does not open in the light theme although the
+//     operating system prefers dark (the page is made to prefer dark), or a
+//     saved dark choice that a reload turns back to light (#150).
 //
 // Needs Node 22+ (global WebSocket) and Chrome, Chromium or Edge. No npm
 // packages.
@@ -389,9 +396,19 @@ class UI extends Page {
   }
 
   async run(url) {
+    // The operating system prefers dark: a fresh profile must still be light.
+    await this.cdp.send(
+      "Emulation.setEmulatedMedia",
+      { features: [{ name: "prefers-color-scheme", value: "dark" }] },
+      this.sid,
+    );
     await this.cdp.send("Page.navigate", { url }, this.sid);
     await this.boot();
     await this.checkProfiles();
+    await this.checkStartPage();
+    await this.checkTheme("light", "a fresh browser");
+    // A choice saved before a reload must survive it.
+    await this.eval(`localStorage.setItem("vite-ui-theme", "dark")`);
     log("reloading");
     // The old page's workspace must not pass for the new one.
     await this.eval("window.metisCheckOldPage = true");
@@ -404,6 +421,8 @@ class UI extends Page {
     }
     await this.boot();
     await this.checkProfiles();
+    await this.checkTheme("dark", "after a reload with dark saved");
+    await this.eval(`localStorage.removeItem("vite-ui-theme")`);
     const card = `e.textContent.trim().startsWith("SQL query")`;
     const editor = `e.classList.contains("cm-content")`;
     await this.click(await this.waitFor("SQL query card", card, 30_000));
@@ -480,6 +499,34 @@ class UI extends Page {
     })`);
     log(`profiles: ${JSON.stringify(names)}`);
     if (JSON.stringify(names) !== JSON.stringify(["metis"])) throw new Error(`UI: want one profile named metis, got ${JSON.stringify(names)}`);
+  }
+
+  // checkStartPage fails unless the start page (the home tab) is trimmed
+  // as ui.css hides it (#150): innerText leaves out what display: none
+  // hides.
+  async checkStartPage() {
+    const text = await this.eval(`document.body.innerText`);
+    const gone = [
+      "Welcome", "DuckDB in your browser", "Share live", "Duck Brain", "Explore with examples",
+      "Connect local DuckDB", "Try a dataset", "Resources", "More from the author",
+    ];
+    const kept = ["Quick start", "SQL query", "Notebook", "Dashboards"];
+    const shown = gone.filter((t) => text.includes(t));
+    if (shown.length) throw new Error(`UI: the start page still shows ${JSON.stringify(shown)}`);
+    const lost = kept.filter((t) => !text.includes(t));
+    if (lost.length) throw new Error(`UI: the start page lost ${JSON.stringify(lost)}`);
+    if (!/(^|\s)v\d+\.\d+\.\d+/.test(text)) throw new Error("UI: the start page lost the version label");
+    log("start page is trimmed");
+  }
+
+  // checkTheme fails unless the page uses the wanted theme (the dark class
+  // on <html>), and, for dark, unless the choice is still saved.
+  async checkTheme(want, when) {
+    const dark = await this.eval(`document.documentElement.classList.contains("dark")`);
+    const saved = await this.eval(`localStorage.getItem("vite-ui-theme")`);
+    log(`theme ${when}: dark class ${dark}, saved ${JSON.stringify(saved)}`);
+    if (dark !== (want === "dark")) throw new Error(`UI: ${when} the theme is not ${want} (dark class ${dark}, saved ${JSON.stringify(saved)})`);
+    if (want === "dark" && saved !== "dark") throw new Error(`UI: ${when} the saved theme became ${JSON.stringify(saved)}`);
   }
 
   // notebook checks that Python cells are hidden (#73): a new notebook's

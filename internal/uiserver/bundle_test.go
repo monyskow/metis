@@ -237,6 +237,96 @@ func TestBundleProfileStore(t *testing.T) {
 	}
 }
 
+// TestBundleStartPage checks that the embedded Duck-UI still has what the
+// start page rules in static/ui.css and the theme default in
+// static/first-run.js rely on: the home tab's template (a header, then four
+// sections in a known order), its version label, the icons of the cards
+// that are hidden, and the theme store's key, values and copy from the
+// profile's settings. A Duck-UI bump that changes these would bring the
+// trimmed parts back, or make the light default override a user's choice,
+// without any other test noticing.
+func TestBundleStartPage(t *testing.T) {
+	files, all := bundleScripts(t)
+	checkHomeTemplate(t, all)
+	for _, tc := range []struct{ want, why string }{
+		// The version label stays: the one font-mono child of the header.
+		{`<span class="ml-auto shrink-0 font-mono text-[11px] text-fg-4">`, "the version label is the header's font-mono span"},
+		{"`Released ", "the version label's title"},
+		// Theme: a missing value means "system"; a stored one is kept.
+		{"i=`vite-ui-theme`", "the theme's localStorage key"},
+		{"e===`dark`||e===`light`||e===`system`?e:`system`", "a missing theme value means system"},
+		{"localStorage.setItem(i,e)", "the toggle saves the choice in localStorage"},
+		// Loading a profile copies its saved theme into localStorage.
+		{"let d=await Ae(n,`theme`);if(d.mode)try{let e=JSON.parse(d.mode);localStorage.setItem(`vite-ui-theme`,e)}",
+			"a profile's saved theme is copied into localStorage"},
+		// The toggle saves the choice per profile.
+		{"await Ee(t,`theme`,`mode`,JSON.stringify(e))", "the toggle saves the choice in the profile"},
+	} {
+		if !strings.Contains(all, tc.want) {
+			t.Errorf("bundle has no %q (%s); update internal/uiserver/static for this Duck-UI version", tc.want, tc.why)
+		}
+	}
+	// ui.css hides these cards by icon.
+	for title, want := range map[string]string{
+		"Explore with examples": "flask-conical",
+		"Connect local DuckDB":  "server",
+		"SQL query":             "square-terminal",
+		"Notebook":              "notebook-pen",
+		"Dashboards":            "layout-dashboard",
+	} {
+		got, err := iconOf(files, regexp.MustCompile("title:`"+regexp.QuoteMeta(title)+"`,description:`[^`]*`,icon:([\\w$]+)"))
+		if err != nil {
+			t.Errorf("start page card %q: %v; update internal/uiserver/static for this Duck-UI version", title, err)
+		} else if got != want {
+			t.Errorf("start page card %q has icon %q, ui.css expects %q", title, got, want)
+		}
+	}
+	// The default theme script must use the same key.
+	script, err := staticFiles.ReadFile("static/first-run.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(script), `var THEME_KEY = "vite-ui-theme";`) {
+		t.Error(`static/first-run.js has no THEME_KEY "vite-ui-theme"; it must use Duck-UI's theme key`)
+	}
+}
+
+// checkHomeTemplate checks the start page's template: a root div with
+// max-w-5xl and gap-8 that holds a header, then the sections Quick start,
+// Try a dataset, Resources and More from the author, in that order. The
+// ui.css rules match the sections by position, not by heading.
+func checkHomeTemplate(t *testing.T, all string) {
+	t.Helper()
+	const root = `<div class="mx-auto flex max-w-5xl flex-col gap-8 px-6 py-8"><header `
+	start := strings.Index(all, root)
+	if start < 0 {
+		t.Errorf("bundle has no start page root %q; update internal/uiserver/static/ui.css for this Duck-UI version", root)
+		return
+	}
+	template := all[start:]
+	end := strings.Index(template, "`")
+	if end < 0 {
+		t.Error("start page template is not closed")
+		return
+	}
+	template = template[:end]
+	if got := strings.Count(template, "<header "); got != 1 {
+		t.Errorf("start page has %d headers, ui.css expects 1", got)
+	}
+	headings := regexp.MustCompile(`<section><h2 [^>]*>([^<]*)</h2>`).FindAllStringSubmatch(template, -1)
+	var got []string
+	for _, h := range headings {
+		got = append(got, h[1])
+	}
+	want := []string{"Quick start", "Try a dataset", "Resources", "More from the author"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("start page sections = %q, ui.css expects %q by position", got, want)
+	}
+	if got := strings.Count(template, "<section>"); got != len(want) {
+		t.Errorf("start page has %d sections, ui.css expects %d", got, len(want))
+	}
+}
+
 // storeLines returns the entries of the STORES table in static/first-run.js
 // for Duck-UI's stores: name and key path.
 func storeLines(stores []string) []string {

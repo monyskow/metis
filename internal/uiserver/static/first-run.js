@@ -1,6 +1,10 @@
 /**
  * @file metis serve: first-run setup of Duck-UI in a fresh browser.
  *
+ * Theme: Duck-UI follows the operating system's dark mode when the user has
+ * made no choice. metis serve opens in the light theme instead; see
+ * applyDefaultTheme.
+ *
  * Duck-UI asks for a profile before it shows the workspace. In a browser
  * with no profile this script adds one named "metis" (default avatar, no
  * password). Duck-UI opens the only passwordless profile at start without
@@ -34,6 +38,29 @@
   };
   var PROFILE_NAME = "metis";
   var DEFAULT_AVATAR = "logo";
+  var THEME_KEY = "vite-ui-theme";
+  var DEFAULT_THEME = "light";
+
+  /**
+   * applyDefaultTheme makes the light theme the default. Duck-UI keeps the
+   * theme in localStorage under THEME_KEY (and per profile in its database,
+   * from where it copies the value back into localStorage when it loads the
+   * profile), and with no value it follows prefers-color-scheme. Only a
+   * missing value is replaced, so a choice made with the theme toggle, or
+   * one already stored for the profile, stays. Duck-UI's own theme.js ran
+   * before this script and may have added the dark class for the system
+   * preference; its theme store fixes the class later, but removing it here
+   * keeps the page from being dark until then.
+   */
+  function applyDefaultTheme() {
+    try {
+      if (localStorage.getItem(THEME_KEY) !== null) return;
+      localStorage.setItem(THEME_KEY, DEFAULT_THEME);
+      document.documentElement.classList.remove("dark");
+    } catch (error) {
+      console.error("metis: could not set the default theme:", error);
+    }
+  }
 
   /**
    * hasUnmigratedState reports whether the browser holds the localStorage
@@ -135,6 +162,7 @@
     };
   }
 
+  applyDefaultTheme();
   try {
     start();
   } catch (error) {
