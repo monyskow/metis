@@ -26,6 +26,7 @@ The result is `dist/metis-<version>-<platform>/`:
 metis
 bin/duckdb
 extensions/<duckdb version>/<platform>/*.duckdb_extension
+README.md                       (short user guide, from package/README.md)
 ```
 
 metis blocks extension downloads by pointing DuckDB's `http_proxy` at a
