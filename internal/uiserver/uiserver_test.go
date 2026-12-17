@@ -194,6 +194,63 @@ func TestEnvJSLoadsStylesheet(t *testing.T) {
 	}
 }
 
+func TestEnvJSTurnsOffLiveSession(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	_, body := f.do(t, "GET", "/env.js", "")
+	for _, want := range []string{
+		"delete window.RTCPeerConnection;",
+		"delete window.webkitRTCPeerConnection;",
+		`url.searchParams.get("page") === "live"`,
+		`url.searchParams.delete("section");`,
+		`fragment.has("live")`,
+		"history.replaceState(",
+		`window.addEventListener("popstate", dropLiveSession);`,
+		`window.addEventListener("hashchange", dropLiveSession);`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("env.js has no %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestLiveSessionRedirect(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	client := *f.ts.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	for _, tc := range []struct {
+		method, path string
+		code         int
+		location     string
+	}{
+		{"GET", "/?page=live", http.StatusFound, "/"},
+		{"HEAD", "/?page=live", http.StatusFound, "/"},
+		{"GET", "/?page=live&section=x&keep=1", http.StatusFound, "/?keep=1"},
+		{"GET", "/index.html?page=live", http.StatusFound, "/index.html"},
+		{"GET", "/notebook?page=live", http.StatusFound, "/notebook"},
+		// Never a protocol-relative Location, which would leave for host "evil".
+		{"GET", "//evil?page=live", http.StatusFound, "/evil"},
+		{"GET", "/?page=dashboards", http.StatusOK, ""},
+		{"GET", "/?section=live", http.StatusOK, ""},
+		{"GET", "/assets/app-123.js?page=live", http.StatusOK, ""}, // a file, not a page
+	} {
+		req, err := http.NewRequest(tc.method, f.ts.URL+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.code {
+			t.Errorf("%s %s: status %d, want %d", tc.method, tc.path, resp.StatusCode, tc.code)
+		}
+		if got := resp.Header.Get("Location"); got != tc.location {
+			t.Errorf("%s %s: Location %q, want %q", tc.method, tc.path, got, tc.location)
+		}
+	}
+}
+
 func TestOwnFiles(t *testing.T) {
 	f := setup(t, Options{}, nil)
 	for _, tc := range []struct {
