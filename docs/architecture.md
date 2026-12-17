@@ -674,6 +674,10 @@ Scheduler or with redirected stdin it never waits.
        label) and makes the type badge of a SQL cell ignore clicks (a click
        cycles SQL, Python, Markdown). Markdown and Python cells keep the
        badge, so an old Python cell can become Markdown.
+     - `ui.css` also hides the "Docs" and "GitHub" links at the bottom of
+       the Settings sidebar (#147), by their exact `href` inside the footer's
+       `mt-auto` block. They point to Duck-UI's sites, and metis serve works
+       offline. Links to the same URLs on the Project page stay.
      - `no-python/pyodide.mjs` is where the Pyodide base URL points: it
        throws "Python cells do not work in metis serve: ...", which Duck-UI
        shows as "Could not start Python: ..." in the cell. A notebook saved

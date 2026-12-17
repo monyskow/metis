@@ -28,6 +28,11 @@ func TestBundleOverrides(t *testing.T) {
 		{"title=\"Change cell type\"", "the cell type badge's title"},
 		{"`Cell type ${", "the cell type badge's aria-label"},
 		{". Click to change`", "the cell type badge's aria-label"},
+		// Settings sidebar footer: the Docs and GitHub links, matched by href
+		// inside the footer's mt-auto block.
+		{"<div class=\"mt-auto space-y-px", "the Settings sidebar footer block"},
+		{"href=\"https://docs.duckui.com/\"", "the Settings sidebar's Docs link"},
+		{"href=\"https://github.com/caioricciuti/duck-ui\"", "the Settings sidebar's GitHub link"},
 		// Pyodide comes from DUCK_UI_PYODIDE_BASE_URL, as <base>pyodide.mjs.
 		{"DUCK_UI_PYODIDE_BASE_URL", "the Pyodide base URL setting"},
 		{"pyodide.mjs", "the module loaded from that base URL"},
