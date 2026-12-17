@@ -104,11 +104,11 @@ git ls-files -z --cached --others --exclude-standard |
 source_on_share=$(to_windows_path "$out_in_home/src")
 work_dir="\$env:TEMP\\metis-check-$(basename "$out_dir")"
 script="$script; \$work=\"$work_dir\""
-script="$script; try { robocopy '$source_on_share' \$work /E /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$LASTEXITCODE -ge 8) { throw 'copying the sources failed' }"
+script="$script; try { robocopy '$source_on_share' \$work /E /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$global:LASTEXITCODE -ge 8) { throw 'copying the sources failed' }"
 
 # The engine folder is copied too: DuckDB cannot list directories on the share.
 if [ -n "${metis_home_on_share:-}" ]; then
-	script="$script; robocopy '$metis_home_on_share' \"\$work.home\" /E /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$LASTEXITCODE -ge 8) { throw 'copying METIS_HOME_WINDOWS failed' }; \$env:METIS_HOME=\"\$work.home\""
+	script="$script; robocopy '$metis_home_on_share' \"\$work.home\" /E /NFL /NDL /NJH /NJS /NP | Out-Null; if (\$global:LASTEXITCODE -ge 8) { throw 'copying METIS_HOME_WINDOWS failed' }; \$env:METIS_HOME=\"\$work.home\""
 fi
 packages=$(GOOS=windows GOARCH="$goarch" go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}|{{.ImportPath}}{{end}}' ./...)
 while IFS= read -r line; do
@@ -120,7 +120,7 @@ while IFS= read -r line; do
 	exe_in_home="$out_in_home/$(basename "$test_exe")"
 	package_in_work=${package_dir#"$repo_root"}
 	# Each binary runs from its package folder in the copy, like `go test` does.
-	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; \$ErrorActionPreference='Continue'; \$LASTEXITCODE=\$null; if (Test-Path '$(to_windows_path "$exe_in_home")') { & '$(to_windows_path "$exe_in_home")' '-test.timeout=$test_timeout' } else { Write-Host 'test binary missing'; \$LASTEXITCODE=1 }; \$ErrorActionPreference='Stop'; if (\$LASTEXITCODE -ne 0) { \$failed=1 }"
+	script="$script; Write-Host '=== $import_path'; Set-Location \"\$work${package_in_work//\//\\}\"; \$ErrorActionPreference='Continue'; \$global:LASTEXITCODE=\$null; if (Test-Path '$(to_windows_path "$exe_in_home")') { & '$(to_windows_path "$exe_in_home")' '-test.timeout=$test_timeout' } else { Write-Host 'test binary missing'; \$global:LASTEXITCODE=1 }; \$ErrorActionPreference='Stop'; if (\$global:LASTEXITCODE -ne 0) { \$failed=1 }"
 done <<<"$packages"
 script="$script } finally { Set-Location \$env:TEMP; Remove-Item -Recurse -Force \$work, \"\$work.home\" -ErrorAction SilentlyContinue }; exit \$failed"
 

@@ -90,6 +90,16 @@ has_platform_marker() {
 	grep -q '^//go:build ' <<<"$base_content"
 }
 
+# build_constraint_changed succeeds when the //go:build line of a file differs from the merge base,
+# so a file that leaves the Linux build (linux -> windows) still counts for Linux.
+build_constraint_changed() {
+	local file=$1 base_content base_line current_line=""
+	base_content=$(git show "$merge_base:$file" 2>/dev/null || true)
+	base_line=$(grep -m1 '^//go:build ' <<<"$base_content" || true)
+	[ ! -e "$file" ] || current_line=$(grep -m1 '^//go:build ' "$file" || true)
+	[ "$base_line" != "$current_line" ]
+}
+
 # files_built_for_os prints the absolute paths of the Go files (tests included) that the Go
 # tool builds for the given GOOS, so negated constraints such as !linux are handled too.
 files_built_for_os() {
@@ -178,7 +188,9 @@ while IFS= read -r file; do
 	if [ -z "${linux_files+x}" ]; then
 		linux_files=$(files_built_for_os linux)
 	fi
-	if is_built_for_os "$file" "$linux_files"; then unix_changed=true; fi
+	if is_built_for_os "$file" "$linux_files" || build_constraint_changed "$file"; then
+		unix_changed=true
+	fi
 done <<<"$changed_file_list"
 
 resolve_metis_home
