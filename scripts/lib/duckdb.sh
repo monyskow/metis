@@ -18,6 +18,32 @@ sha256() { # file
   fi
 }
 
+# Prints the lines a "#L<first>-L<last>" anchor at the end of <url> names
+# in <file>. Used for licence texts written as a comment block in the
+# middle of a source file, where the leading comment is not the licence.
+# The whole file is pinned by SHA-256, so the line numbers cannot drift
+# unnoticed for one pinned version; the check that every line is a comment
+# catches a range carried over to a version where the block moved.
+duckdb_line_range() { # url file
+  local first last text
+  if [[ ! "$1" =~ \#L([0-9]+)-L([0-9]+)$ ]]; then
+    echo "$1 does not end in #L<first>-L<last>" >&2
+    return 1
+  fi
+  first="${BASH_REMATCH[1]}"
+  last="${BASH_REMATCH[2]}"
+  text="$(sed -n "${first},${last}p" "$2" | tr -d '\r')"
+  if [ -z "$text" ] || [ "$(wc -l <<<"$text")" -ne $((last - first + 1)) ]; then
+    echo "$2 has no lines $first-$last" >&2
+    return 1
+  fi
+  if grep -qvE '^[[:space:]]*(//|/\*|\*)' <<<"$text"; then
+    echo "lines $first-$last of $2 are not all comment lines: the licence block moved, fix the anchor in $1" >&2
+    return 1
+  fi
+  echo "$text"
+}
+
 # The CLI asset was renamed in DuckDB 2: duckdb_cli-<target>.zip up to 1.x,
 # duckdb-cli-<target>.tar.gz from 2.0. The .tar.gz is used on Windows too,
 # as v2.0.0 has no Windows .zip.
