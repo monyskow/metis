@@ -8,8 +8,12 @@
  *
  * Duck-UI's Live session streams the workspace and query results to another
  * browser over WebRTC, which metis serve, a local offline tool, does not
- * offer. The last rules hide its entry points; env.js also removes WebRTC
+ * offer. The next rules hide its entry points; env.js also removes WebRTC
  * and the route.
+ *
+ * The Settings sidebar ends with "Docs" and "GitHub" links to Duck-UI's own
+ * sites, not to metis, and metis serve works offline. The last rule hides
+ * them.
  *
  * The rules match Duck-UI v2.6.1; TestBundleOverrides and
  * TestBundleLiveSession in internal/uiserver fail when a Duck-UI bump drops
@@ -48,5 +52,16 @@ button[title="Change cell type"][aria-label^="Cell type sql."] {
 nav[aria-label="Primary"] button[aria-label^="Share live"],
 button:has(> span > .lucide-radio),
 [role="dialog"] div:has(> span > .lucide-radio):has(> button) {
+  display: none !important;
+}
+
+/*
+ * Settings sidebar footer: the "Docs" and "GitHub" links. They are plain
+ * anchors with no id, so match their exact hrefs inside the footer's
+ * mt-auto block. The Project page has links to the same URLs, which stay;
+ * so does the rest of the footer (the version).
+ */
+div.mt-auto > a[href="https://docs.duckui.com/"],
+div.mt-auto > a[href="https://github.com/caioricciuti/duck-ui"] {
   display: none !important;
 }
