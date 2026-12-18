@@ -32,14 +32,15 @@ func (f *fakeEngine) Running() bool { return !f.down.Load() }
 func (f *fakeEngine) moveTo(ts *httptest.Server) { f.addr.Store(ts.Listener.Addr().String()) }
 
 var bundle = fstest.MapFS{
-	"index.html":        {Data: []byte("<html>index</html>")},
-	"env.js":            {Data: []byte("window.env = {};\n")},
-	"theme.js":          {Data: []byte("theme")},
-	"assets/app-123.js": {Data: []byte("app")},
-	"fonts/x.woff2":     {Data: []byte("font")},
-	"favicon.ico":       {Data: []byte("duck favicon")},
-	"logo-192.png":      {Data: []byte("duck 192")},
-	"logo-padding.png":  {Data: []byte("duck 512")},
+	"index.html":           {Data: []byte("<html><title>Duck-UI</title>index</html>")},
+	"manifest.webmanifest": {Data: []byte(`{"name":"Duck-UI","short_name":"Duck-UI"}`)},
+	"env.js":               {Data: []byte("window.env = {};\n")},
+	"theme.js":             {Data: []byte("theme")},
+	"assets/app-123.js":    {Data: []byte("app")},
+	"fonts/x.woff2":        {Data: []byte("font")},
+	"favicon.ico":          {Data: []byte("duck favicon")},
+	"logo-192.png":         {Data: []byte("duck 192")},
+	"logo-padding.png":     {Data: []byte("duck 512")},
 }
 
 // upstream is a fake httpserver that records what it gets.
@@ -323,6 +324,9 @@ func TestBlockedRouteRedirect(t *testing.T) {
 		{"HEAD", "/?page=live", http.StatusFound, "/"},
 		{"GET", "/?page=live&section=x&keep=1", http.StatusFound, "/?keep=1"},
 		{"GET", "/index.html?page=live", http.StatusFound, "/index.html"},
+		{"GET", "/index.html?page=settings&section=ai", http.StatusFound, "/index.html?page=settings"},
+		// File server behaviour kept: index.html is the same page as /.
+		{"GET", "/index.html", http.StatusMovedPermanently, "./"},
 		{"GET", "/notebook?page=live", http.StatusFound, "/notebook"},
 		// Never a protocol-relative Location, which would leave for host "evil".
 		{"GET", "//evil?page=live", http.StatusFound, "/evil"},
@@ -528,16 +532,16 @@ func TestStatic(t *testing.T) {
 		code       int
 		cache      string
 	}{
-		{"/", "<html>index</html>", 200, "no-cache"},
+		{"/", "<html><title>metis</title>index</html>", 200, "no-cache"},
 		{"/theme.js", "theme", 200, "no-cache"},
 		{"/assets/app-123.js", "app", 200, "public, max-age=31536000, immutable"},
 		{"/fonts/x.woff2", "font", 200, "no-cache"},
-		{"/notebook", "<html>index</html>", 200, "no-cache"}, // SPA route
-		{"/a/b/c", "<html>index</html>", 200, "no-cache"},
+		{"/notebook", "<html><title>metis</title>index</html>", 200, "no-cache"}, // SPA route
+		{"/a/b/c", "<html><title>metis</title>index</html>", 200, "no-cache"},
 		{"/assets/gone-999.js", "", 404, ""}, // never index.html for a file
 		{"/assets/", "", 404, ""},            // no directory listing
 		{"/assets", "", 404, ""},
-		{"/../../etc/passwd", "<html>index</html>", 200, "no-cache"}, // cannot leave the bundle
+		{"/../../etc/passwd", "<html><title>metis</title>index</html>", 200, "no-cache"}, // cannot leave the bundle
 	} {
 		resp, body := f.do(t, "GET", tc.path, "")
 		if resp.StatusCode != tc.code {
@@ -925,7 +929,7 @@ func TestOwnTitleAndManifest(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec, rec.Body.String()
 	}
-	for _, p := range []string{"/", "/notebook", "/index.html"} {
+	for _, p := range []string{"/", "/notebook"} {
 		rec, body := get(p)
 		if rec.Code != 200 || !strings.Contains(body, "<title>metis</title>") || strings.Contains(body, "Duck-UI") || !strings.Contains(body, "<body>app</body>") {
 			t.Errorf("%s: status %d, body %q", p, rec.Code, body)

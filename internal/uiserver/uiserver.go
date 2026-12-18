@@ -321,7 +321,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveOwn(w, r)
 	case h.icons[p].data != nil:
 		h.serveIcon(w, r, h.icons[p])
-	case h.pages[p].data != nil:
+	case p == appManifestPath && h.pages[p].data != nil:
 		h.serveIcon(w, r, h.pages[p])
 	default:
 		h.serveStatic(w, r)
@@ -453,7 +453,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := fs.Stat(h.files, name)
 	// The page itself, also for client-side routes, comes with metis's title.
-	if page, ok := h.pages[indexPath]; ok && (name == "index.html" || (err != nil && path.Ext(name) == "")) {
+	if page, ok := h.pages[indexPath]; ok && (path.Clean("/"+r.URL.Path) == "/" || (err != nil && path.Ext(name) == "")) {
 		serveBytes(w, r, page.contentType, page.data)
 		return
 	}
