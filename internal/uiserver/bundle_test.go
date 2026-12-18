@@ -237,6 +237,71 @@ func TestBundleProfileStore(t *testing.T) {
 	}
 }
 
+// TestBundleSavedQueryStore checks that the embedded Duck-UI still keeps
+// saved queries the way static/first-run.js writes its example query: one
+// row per query in the IndexedDB store saved_queries (key path id, see
+// TestBundleProfileStore), with the fields Duck-UI's create writes, read
+// back with getAll and filtered by profile_id. A Duck-UI bump that changes
+// these would drop the example query or break the saved query list in a
+// fresh browser without any other test noticing.
+func TestBundleSavedQueryStore(t *testing.T) {
+	_, all := bundleScripts(t)
+	const row = "{id:n,profile_id:e,name:t.name,sql_text:t.sqlText,description:t.description??null,tags:i," +
+		"folder:t.folder??`default`,created_at:r,updated_at:r}"
+	for _, tc := range []struct{ want, why string }{
+		// The index chunk's names for the IndexedDB helpers and the system
+		// DuckDB flag (c, exported by the fallback chunk, is pinned off in
+		// TestBundleProfileStore).
+		{"{a as ar,c as or,i as sr,l as cr,n as lr,o as ur,r as dr,t as fr}from\"./fallback-",
+			"the index chunk imports the storage helpers"},
+		{"function h(e,t){let n=await m();return new Promise((r,i)=>{let a=n.transaction(e,`readwrite`).objectStore(e).put(t);",
+			"h puts one row"},
+		{"function _(e){let t=await m();return new Promise((n,r)=>{let i=t.transaction(e,`readonly`).objectStore(e).getAll();",
+			"_ reads all rows"},
+		{"h as i,", "the put helper is exported as i"},
+		{"_ as r,", "the getAll helper is exported as r"},
+		// Create: the row first-run.js copies, stored as it is.
+		{"i=t.tags?JSON.stringify(t.tags):null,a=" + row, "the saved query row"},
+		{"await sr(`saved_queries`,{...a}),a}", "the row is put into saved_queries"},
+		// Read: every row of the profile, any folder unless one is asked for.
+		{"return(await dr(`saved_queries`)).filter(n=>n.profile_id===e&&(!t||n.folder===t))",
+			"saved queries are read by profile_id"},
+	} {
+		if !strings.Contains(all, tc.want) {
+			t.Errorf("bundle has no %q (%s); update internal/uiserver/static/first-run.js for this Duck-UI version", tc.want, tc.why)
+		}
+	}
+	script, err := staticFiles.ReadFile("static/first-run.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The script's row must have the same fields as Duck-UI's.
+	want := regexp.MustCompile(`(\w+):`).FindAllStringSubmatch(row, -1)
+	body := regexp.MustCompile(`(?s)function newSavedQuery\(profileId\) \{.*?return \{(.*?)\};`).FindSubmatch(script)
+	if body == nil {
+		t.Fatal("static/first-run.js has no newSavedQuery returning an object literal")
+	}
+	got := regexp.MustCompile(`(?m)^\s*(\w+):`).FindAllSubmatch(body[1], -1)
+	var wantNames, gotNames []string
+	for _, m := range want {
+		wantNames = append(wantNames, m[1])
+	}
+	for _, m := range got {
+		gotNames = append(gotNames, string(m[1]))
+	}
+	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
+		t.Errorf("newSavedQuery in static/first-run.js writes fields %q, Duck-UI writes %q", gotNames, wantNames)
+	}
+	for _, want := range []string{
+		`var SAVED_QUERY_FOLDER = "default";`,
+		`transaction.objectStore("saved_queries").add(newSavedQuery(created.id));`,
+	} {
+		if !strings.Contains(string(script), want) {
+			t.Errorf("static/first-run.js has no %q", want)
+		}
+	}
+}
+
 // TestBundleStartPage checks that the embedded Duck-UI still has what the
 // start page rules in static/ui.css and the theme default in
 // static/first-run.js rely on: the home tab's template (a header, then four

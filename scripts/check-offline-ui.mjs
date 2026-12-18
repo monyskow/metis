@@ -35,6 +35,9 @@
 //   - Duck-UI's profile screen in the fresh browser, or anything but one
 //     profile named metis after the first start and after a reload
 //     (static/first-run.js creates it);
+//   - anything but one saved query, the SQL Server example, on the metis
+//     profile after the first start, or the example back after the check
+//     deleted it and reloaded (#151);
 //   - a start page that still shows the welcome header, Share live, Duck
 //     Brain, Explore with examples, Connect local DuckDB or the Try a
 //     dataset, Resources and More from the author sections, or lost Quick
@@ -115,6 +118,15 @@ const PROXY_PROBE_HOST = "metis-proxy-probe.invalid";
 const PROXY_PROBE_URL = `http://${PROXY_PROBE_HOST}/`;
 const MARKER = "metis-offline-42";
 const SQL = `SELECT 'metis-offline-' || (6 * 7) AS answer`;
+// The saved query static/first-run.js gives the metis profile (#151).
+const SEEDED_QUERY = {
+  name: "SQL Server connection",
+  sql_text: [
+    "-- TrustServerCertificate=yes accepts a self-signed server certificate.",
+    "LOAD mssql;",
+    "ATTACH 'Server=host;Database=database;User Id=login;Password=password;TrustServerCertificate=yes' AS db (TYPE mssql, READ_ONLY);",
+  ].join("\n"),
+};
 
 // trace is a timeline of the run (our steps, clicks, console messages,
 // exceptions, failed requests) for the diagnostics written when the UI flow
@@ -404,7 +416,10 @@ class UI extends Page {
     );
     await this.cdp.send("Page.navigate", { url }, this.sid);
     await this.boot();
-    await this.checkProfiles();
+    const profileId = await this.checkProfiles();
+    await this.checkSavedQueries(profileId, [SEEDED_QUERY]);
+    // As if the user deleted it: the reload below must not bring it back.
+    await this.deleteSavedQueries();
     await this.checkStartPage();
     await this.checkTheme("light", "a fresh browser");
     // A choice saved before a reload must survive it.
@@ -420,7 +435,7 @@ class UI extends Page {
       if (Date.now() > deadline) throw new Error("UI: the page does not reload");
     }
     await this.boot();
-    await this.checkProfiles();
+    await this.checkSavedQueries(await this.checkProfiles(), []);
     await this.checkTheme("dark", "after a reload with dark saved");
     await this.eval(`localStorage.removeItem("vite-ui-theme")`);
     const card = `e.textContent.trim().startsWith("SQL query")`;
@@ -486,19 +501,54 @@ class UI extends Page {
   }
 
   // checkProfiles fails unless Duck-UI's storage holds exactly one profile,
-  // named metis.
+  // named metis, and returns its id.
   async checkProfiles() {
-    const names = await this.eval(`new Promise((resolve, reject) => {
+    const profiles = await this.storeRows("profiles");
+    const names = profiles.map((p) => p.name);
+    log(`profiles: ${JSON.stringify(names)}`);
+    if (JSON.stringify(names) !== JSON.stringify(["metis"])) throw new Error(`UI: want one profile named metis, got ${JSON.stringify(names)}`);
+    return profiles[0].id;
+  }
+
+  // checkSavedQueries fails unless Duck-UI's storage holds exactly the
+  // saved queries want (name and text), all on the profile profileId.
+  async checkSavedQueries(profileId, want) {
+    const rows = await this.storeRows("saved_queries");
+    const got = rows.map((q) => ({ name: q.name, sql_text: q.sql_text }));
+    log(`saved queries: ${JSON.stringify(got.map((q) => q.name))}`);
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`UI: want saved queries ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
+    const foreign = rows.filter((q) => q.profile_id !== profileId);
+    if (foreign.length) throw new Error(`UI: ${foreign.length} saved queries are not on the metis profile`);
+  }
+
+  // deleteSavedQueries empties Duck-UI's saved_queries store.
+  async deleteSavedQueries() {
+    await this.eval(`new Promise((resolve, reject) => {
       const open = indexedDB.open("duck-ui-persistence");
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
-        const all = open.result.transaction("profiles").objectStore("profiles").getAll();
-        all.onerror = () => reject(all.error);
-        all.onsuccess = () => { open.result.close(); resolve(all.result.map((p) => p.name)); };
+        const tx = open.result.transaction("saved_queries", "readwrite");
+        tx.objectStore("saved_queries").clear();
+        tx.onabort = () => { open.result.close(); reject(tx.error); };
+        tx.oncomplete = () => { open.result.close(); resolve(); };
       };
     })`);
-    log(`profiles: ${JSON.stringify(names)}`);
-    if (JSON.stringify(names) !== JSON.stringify(["metis"])) throw new Error(`UI: want one profile named metis, got ${JSON.stringify(names)}`);
+    log("deleted the saved queries");
+  }
+
+  // storeRows returns every row of the store name in Duck-UI's storage.
+  async storeRows(name) {
+    const rows = await this.eval(`new Promise((resolve, reject) => {
+      const open = indexedDB.open("duck-ui-persistence");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const all = open.result.transaction(${JSON.stringify(name)}).objectStore(${JSON.stringify(name)}).getAll();
+        all.onerror = () => reject(all.error);
+        all.onsuccess = () => { open.result.close(); resolve(all.result); };
+      };
+    })`);
+    if (!Array.isArray(rows)) throw new Error(`UI: could not read the ${name} store`);
+    return rows;
   }
 
   // checkStartPage fails unless the start page (the home tab) is trimmed

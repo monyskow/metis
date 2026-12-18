@@ -205,6 +205,35 @@ func TestEnvJSLoadsFirstRunScript(t *testing.T) {
 	}
 }
 
+// TestFirstRunSavedQuery checks that the served first-run script seeds
+// the SQL Server example query with the agreed name and text (#151): the
+// TrustServerCertificate comment, LOAD and a read-only ATTACH.
+func TestFirstRunSavedQuery(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	_, body := f.do(t, "GET", "/metis/first-run.js", "")
+	lines := []string{
+		"-- TrustServerCertificate=yes accepts a self-signed server certificate.",
+		"LOAD mssql;",
+		"ATTACH 'Server=host;Database=database;User Id=login;Password=password;TrustServerCertificate=yes' AS db (TYPE mssql, READ_ONLY);",
+	}
+	// The script holds the text as one JavaScript string concatenation, a
+	// line per literal. Spacing is compared loosely, as a formatter may
+	// wrap it.
+	literals := make([]string, len(lines))
+	for i, line := range lines {
+		literals[i] = `"` + line + `\n"`
+	}
+	literals[len(lines)-1] = `"` + lines[len(lines)-1] + `"`
+	for _, want := range []string{
+		`var SAVED_QUERY_NAME = "SQL Server connection";`,
+		"var SAVED_QUERY_SQL = " + strings.Join(literals, " + ") + ";",
+	} {
+		if !strings.Contains(strings.Join(strings.Fields(body), " "), want) {
+			t.Errorf("first-run.js has no %q", want)
+		}
+	}
+}
+
 func TestEnvJSTurnsOffLiveSession(t *testing.T) {
 	f := setup(t, Options{}, nil)
 	_, body := f.do(t, "GET", "/env.js", "")
