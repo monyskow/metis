@@ -1,3 +1,5 @@
+<img src="docs/logo/metis-logo.svg" alt="metis" height="48">
+
 # metis
 
 A portable, offline SQL workbench and ETL runner built on the DuckDB CLI.
