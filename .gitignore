@@ -8,3 +8,5 @@
 *.wal
 .claude/settings.local.json
 .claude/*.lock
+# Icon object of metis.exe, written and removed by scripts/build.sh
+/cmd/metis/*.syso

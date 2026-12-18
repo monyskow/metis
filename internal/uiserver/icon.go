@@ -84,6 +84,25 @@ var appIcons = sync.OnceValues(func() (map[string]iconFile, error) {
 	return icons, nil
 })
 
+// RenderMark draws the metis mark from the embedded static/metis-mark.svg
+// as a size x size image, as the favicon has it: the mark's colour on
+// white, its viewBox centred at 80% of the side. scripts/build.sh uses it
+// for the icon of metis.exe (internal/winres).
+func RenderMark(size int) (*image.NRGBA, error) {
+	if size < 1 {
+		return nil, fmt.Errorf("icon size %d, want at least 1", size)
+	}
+	source, err := staticFiles.ReadFile("static/metis-mark.svg")
+	if err != nil {
+		return nil, fmt.Errorf("read the metis mark: %w", err)
+	}
+	m, err := parseMark(source)
+	if err != nil {
+		return nil, fmt.Errorf("parse static/metis-mark.svg: %w", err)
+	}
+	return m.render(size), nil
+}
+
 // disc is a filled circle, in viewBox units.
 type disc struct{ cx, cy, radius float64 }
 

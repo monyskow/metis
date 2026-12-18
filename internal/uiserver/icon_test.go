@@ -208,3 +208,18 @@ func TestUIStylesheetUsesLogo(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderMarkExported checks the exported renderer that tools/winres uses for
+// the icon of metis.exe: the favicon's drawing, and an error for no size.
+func TestRenderMarkExported(t *testing.T) {
+	got, err := RenderMark(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := readMark(t).render(32); !bytes.Equal(got.Pix, want.Pix) {
+		t.Error("RenderMark(32) differs from the favicon's 32 px image")
+	}
+	if _, err := RenderMark(0); err == nil {
+		t.Error("RenderMark(0) succeeded")
+	}
+}
