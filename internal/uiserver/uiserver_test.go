@@ -37,6 +37,9 @@ var bundle = fstest.MapFS{
 	"theme.js":          {Data: []byte("theme")},
 	"assets/app-123.js": {Data: []byte("app")},
 	"fonts/x.woff2":     {Data: []byte("font")},
+	"favicon.ico":       {Data: []byte("duck favicon")},
+	"logo-192.png":      {Data: []byte("duck 192")},
+	"logo-padding.png":  {Data: []byte("duck 512")},
 }
 
 // upstream is a fake httpserver that records what it gets.
@@ -359,6 +362,8 @@ func TestOwnFiles(t *testing.T) {
 		{"/metis/ui.css", "text/css; charset=utf-8", `[role="menuitem"]:has(.lucide-square-terminal)`},
 		{"/metis/no-python/pyodide.mjs", "text/javascript; charset=utf-8", "Python cells do not work in metis serve"},
 		{"/metis/first-run.js", "text/javascript; charset=utf-8", `var PROFILE_NAME = "metis";`},
+		{MarkURL, "image/svg+xml", `aria-label="metis"`},
+		{LogoURL, "image/svg+xml", `viewBox="0 0 119 32"`},
 	} {
 		resp, body := f.do(t, "GET", tc.path, "")
 		if resp.StatusCode != 200 {
@@ -398,6 +403,45 @@ func TestOwnFiles(t *testing.T) {
 	for _, p := range []string{"/metis/", "/metis/no-python/", "/metis/missing.css", "/metis/../uiserver.go", "/metis/no-python", "/metis/x.go"} {
 		if resp, _ := f.do(t, "GET", p, ""); resp.StatusCode != 404 {
 			t.Errorf("%s: status %d, want 404", p, resp.StatusCode)
+		}
+	}
+}
+
+// TestIcons checks that Duck-UI's favicon and app icons are answered with
+// metis's, while the bundle keeps its own files.
+func TestIcons(t *testing.T) {
+	f := setup(t, Options{}, nil)
+	icons, err := appIcons()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{faviconPath, appIconPath, iconPath} {
+		resp, body := f.do(t, "GET", p, "")
+		if resp.StatusCode != 200 {
+			t.Errorf("%s: status %d", p, resp.StatusCode)
+			continue
+		}
+		if body != string(icons[p].data) {
+			t.Errorf("%s: body is not metis's icon (%d bytes, starts %q)", p, len(body), body[:min(len(body), 12)])
+		}
+		if ct := resp.Header.Get("Content-Type"); ct != icons[p].contentType {
+			t.Errorf("%s: Content-Type %q, want %q", p, ct, icons[p].contentType)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("%s: Cache-Control %q", p, cc)
+		}
+		if resp.Header.Get("Content-Security-Policy") != CSP {
+			t.Errorf("%s: no CSP", p)
+		}
+		etag := resp.Header.Get("ETag")
+		if resp, _ := f.do(t, "GET", p, "", withHeader("If-None-Match", etag)); etag == "" || resp.StatusCode != http.StatusNotModified {
+			t.Errorf("%s with If-None-Match %q: %d, want 304", p, etag, resp.StatusCode)
+		}
+		if resp, _ := f.do(t, "POST", p, ""); resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("POST %s: %d", p, resp.StatusCode)
+		}
+		if data, err := bundle.ReadFile(strings.TrimPrefix(p, "/")); err != nil || !strings.HasPrefix(string(data), "duck") {
+			t.Errorf("%s: the bundle's own file changed: %q, %v", p, data, err)
 		}
 	}
 }

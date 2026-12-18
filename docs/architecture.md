@@ -663,7 +663,7 @@ Scheduler or with redirected stdin it never waits.
      `<script src="/metis/first-run.js">` into it, turns off the Live
      session and keeps Settings > AI out of reach (all below).
    - `/metis/<file>`: metis's own files (`internal/uiserver/static`, `.css`,
-     `.js` and `.mjs` only, `no-cache` with a content-hash ETag). Most of them hide Duck-UI's notebook Python
+     `.js`, `.mjs` and `.svg` only, `no-cache` with a content-hash ETag). Most of them hide Duck-UI's notebook Python
      cells. Those load Pyodide from `cdn.jsdelivr.net` at run time, so
      offline and under this CSP they always fail. Duck-UI v2.6.1 has no
      setting to turn them off, and metis neither patches the bundle for
@@ -835,6 +835,37 @@ Scheduler or with redirected stdin it never waits.
      template, the hidden cards' icons or the theme store, and
      `scripts/check-offline-ui.mjs` checks the trimmed page and the theme
      in a browser that prefers dark.
+   - metis logo (#153). Duck-UI v2.6.1 has no setting for a logo, and the
+     bundle's files stay as they are; metis answers in their place:
+     - Icons: `/favicon.ico` (16, 32 and 48 px), `/logo-192.png` and
+       `/logo-padding.png` (512 px; index.html links it as the favicon and
+       the manifest lists it as the `any` and `maskable` icon, the 192 px
+       one as `any`). They show the mark alone, in its light colour on
+       white, the viewBox at 80% of the side so the drawing stays in the
+       maskable safe zone. `icon.go` renders them once per process from
+       the embedded `static/metis-mark.svg`: it reads the shapes the mark
+       is made of (filled circles, one round-capped circular arc) and fails
+       on any other, so the rasters cannot drift from the SVG and the build
+       needs no image tool. `no-cache` with a content-hash ETag, as for
+       `/metis/`.
+     - In the page: Duck-UI draws its logo with one component, an
+       `<img alt="Duck-UI">` with an inline PNG source and a height class
+       for the size. `ui.css` keeps the box, moves the picture out of it
+       and paints `/metis/metis-mark.svg` (h-4 on the rail's profile
+       button, h-6 in the avatar picker) or `/metis/metis-logo.svg` (h-10
+       on the loading and error screens, h-14 in the start page header and
+       the profile picker) as a CSS mask over a background colour. The
+       colour follows Duck-UI's own theme, the `dark` class on `<html>`,
+       not the operating system's. The start page header shows the logo
+       again; its welcome text stays hidden.
+     - `static/metis-logo.svg` and `static/metis-mark.svg` are copies of
+       `docs/logo`, which `TestStaticLogoMatchesDocs` keeps equal.
+     `TestBundleLogo` fails when a Duck-UI bump renames or moves the icon
+     files, the index.html link, the manifest icons, the img component, its
+     size classes, the header's logo or the dark class. Limits: a browser
+     whose Duck-UI service worker precached the bundle's icons on the same
+     origin (a fixed `-port`) keeps them until the worker updates; the
+     manifest's app name and the page title still say Duck-UI.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can

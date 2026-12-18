@@ -21,12 +21,15 @@
  * the last rules hide that page and its sidebar item.
  *
  * The start page (the home tab) is trimmed to what fits metis serve: the
- * last rules hide the welcome header and the sections and cards that point
- * to the internet or to removed features.
+ * next rules hide the welcome header's text and the sections and cards that
+ * point to the internet or to removed features.
+ *
+ * The last rules show the metis logo where Duck-UI shows its own.
  *
  * The rules match Duck-UI v2.6.1; TestBundleOverrides,
- * TestBundleLiveSession, TestBundleDuckBrain and TestBundleStartPage in
- * internal/uiserver fail when a Duck-UI bump drops the markup they rely on.
+ * TestBundleLiveSession, TestBundleDuckBrain, TestBundleStartPage and
+ * TestBundleLogo in internal/uiserver fail when a Duck-UI bump drops the
+ * markup they rely on.
  */
 
 /*
@@ -94,8 +97,9 @@ div:has(> section > button[aria-controls="webllm-models"]) {
  * and four sections (Quick start, Try a dataset, Resources, More from the
  * author), in that order. Sections have no id and CSS cannot match their
  * headings, so match them by position.
- * - The header: logo, "Welcome back" and the tagline go; the version label,
- *   the only font-mono child, stays.
+ * - The header: "Welcome back" and the tagline go; the logo, which the last
+ *   rules turn into the metis logo, and the version label, the only
+ *   font-mono child, stay.
  * - Sections 2 to 4 load datasets and examples from the internet or link to
  *   Duck-UI's own sites.
  * - In Quick start, "Explore with examples" (flask-conical icon) opens a
@@ -103,9 +107,41 @@ div:has(> section > button[aria-controls="webllm-models"]) {
  *   icon) needs the HTTP server extension. "Share live" is hidden by the
  *   rule above and "Duck Brain" by the hideBrain flag in manifest.json.
  */
-div[class~="max-w-5xl"][class~="gap-8"] > header > :not(.font-mono),
+div[class~="max-w-5xl"][class~="gap-8"] > header > :not(.font-mono, img[alt="Duck-UI"]),
 div[class~="max-w-5xl"][class~="gap-8"] > section:nth-of-type(n + 2),
 div[class~="max-w-5xl"][class~="gap-8"] > section:first-of-type button:has(> span > .lucide-flask-conical),
 div[class~="max-w-5xl"][class~="gap-8"] > section:first-of-type button:has(> span > .lucide-server) {
   display: none !important;
+}
+
+/*
+ * metis logo. Duck-UI draws its logo with one component: an
+ * <img alt="Duck-UI"> whose source is an inline PNG (a light or a dark one)
+ * and whose height class gives the size: h-4 on the rail's profile button,
+ * h-6 in the avatar picker, h-10 on the loading and error screens, h-14 in
+ * the start page header and the profile picker. CSS cannot swap an img's
+ * source in every browser, so the img keeps its box, its own picture moves
+ * out of the box, and the box paints the metis logo as a mask over a
+ * background colour. The colour follows Duck-UI's theme (the dark class on
+ * <html>), which may differ from the operating system's, and is the logo's
+ * own: #1f2328 on light, #e6edf3 on dark. The small sizes show the mark
+ * alone, the large ones the mark and the word metis.
+ */
+img[alt="Duck-UI"] {
+  aspect-ratio: 1;
+  object-position: -10000px 0;
+  background-color: #1f2328;
+  -webkit-mask: url("/metis/metis-mark.svg") center / contain no-repeat;
+  mask: url("/metis/metis-mark.svg") center / contain no-repeat;
+}
+
+img[alt="Duck-UI"].h-10,
+img[alt="Duck-UI"].h-14 {
+  aspect-ratio: 119 / 32;
+  -webkit-mask-image: url("/metis/metis-logo.svg");
+  mask-image: url("/metis/metis-logo.svg");
+}
+
+.dark img[alt="Duck-UI"] {
+  background-color: #e6edf3;
 }
