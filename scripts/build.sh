@@ -335,8 +335,20 @@ LDFLAGS="-s -w -X main.version=$VERSION"
 LDFLAGS="$LDFLAGS -X github.com/monyskow/metis/internal/ui.Version=$DUCKUI_VERSION"
 # metis doctor compares the shipped trust file with this.
 LDFLAGS="$LDFLAGS -X main.trustSHA256=$QUERY_FARM_TRUST_SHA256"
+# metis.exe shows the metis mark: tools/winres renders it from the embedded
+# SVG into a COFF object with the icon resources, which the linker takes
+# from cmd/metis for this GOARCH only. The object is removed again, so a
+# plain go build gets no stale icon.
+if [ "$OS" = windows ]; then
+  ICON_OBJECT="cmd/metis/rsrc_windows_$ARCH.syso"
+  trap 'rm -f "$ICON_OBJECT"' EXIT
+  go run ./tools/winres syso "$ARCH" "$ICON_OBJECT"
+fi
 CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$ARCH" \
   go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/metis$EXE" ./cmd/metis
+if [ "$OS" = windows ]; then
+  go run ./tools/winres check "$OUT/metis$EXE"
+fi
 
 echo "built $OUT"
 if [ "$SHIP_SOURCES" = 1 ]; then echo "built $SOURCES_ARCHIVE"; fi

@@ -37,7 +37,7 @@ file server, workspace conventions and logging. All data work is DuckDB.
 
 ```
 metis-<version>-<os>-<arch>/
-  metis(.exe)
+  metis(.exe)          # metis.exe has the metis mark as its icon, see below
   bin/duckdb(.exe)
   extensions/v2.0.x/<platform>/
     mssql.duckdb_extension
@@ -57,6 +57,19 @@ metis-<version>-<os>-<arch>/
 ```
 
 The tool folder is read-only at runtime. Nothing is written into it.
+
+`metis.exe` shows the metis mark in Explorer and the taskbar (#154). For a
+Windows build `scripts/build.sh` runs `tools/winres syso`, which renders the
+mark with `uiserver.RenderMark` (the favicon's look: the mark on white, at
+16, 24, 32, 48, 64 and 256 px) from the embedded `static/metis-mark.svg`,
+and `internal/winres` writes it as a COFF object with RT_ICON and
+RT_GROUP_ICON resources (32-bit bitmaps below 256 px, PNG at 256 px) to
+`cmd/metis/rsrc_windows_<arch>.syso`. The Go linker links that file for
+that GOARCH only; build.sh removes it after the build, so it is never
+committed and cannot drift from the SVG. `tools/winres check` then reads
+the icon back from the PE resource directory and fails the build when it
+is missing. No image or resource tool is needed. Linux and macOS builds do
+not run either step. A plain `go build` for Windows has no icon.
 
 ## Workspace layout
 
