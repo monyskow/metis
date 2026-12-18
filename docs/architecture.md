@@ -877,8 +877,15 @@ Scheduler or with redirected stdin it never waits.
      files, the index.html link, the manifest icons, the img component, its
      size classes, the header's logo or the dark class. Limits: a browser
      whose Duck-UI service worker precached the bundle's icons on the same
-     origin (a fixed `-port`) keeps them until the worker updates; the
-     manifest's app name and the page title still say Duck-UI.
+     origin (a fixed `-port`) keeps them until the worker updates.
+   - metis name (#167). The page `<title>` and the manifest's `name` and
+     `short_name` say `metis`. `title.go` rewrites the bundle's
+     `index.html` (the text of its one `<title>`) and
+     `manifest.webmanifest` (the two members, the rest kept) once when the
+     handler is made; the handler serves those in place of the bundle's
+     files, for `/`, client-side routes and `/manifest.webmanifest`, with
+     `no-cache` and a content-hash ETag. A bundle where a rewrite fails
+     is served as it is, and `TestBundleTitle` fails for it.
    - `/api/<path>` reverse-proxied to `<engine>/<path>`. The UI talks to one
      origin and never learns the engine port or token (see the security
      model). The engine address is read per request, because a restart can

@@ -214,6 +214,7 @@ type Options struct {
 type Handler struct {
 	files   fs.FS
 	icons   map[string]iconFile // bundle path -> metis's icon in its place
+	pages   map[string]iconFile // bundle path -> metis's index.html and manifest
 	static  http.Handler
 	eng     Engine
 	name    string
@@ -262,6 +263,7 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 	h := &Handler{
 		files:   ui,
 		icons:   icons,
+		pages:   ownPages(func(name string) ([]byte, error) { return fs.ReadFile(ui, name) }),
 		static:  http.FileServerFS(ui),
 		eng:     eng,
 		name:    opt.ConnectionName,
@@ -319,6 +321,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveOwn(w, r)
 	case h.icons[p].data != nil:
 		h.serveIcon(w, r, h.icons[p])
+	case h.pages[p].data != nil:
+		h.serveIcon(w, r, h.pages[p])
 	default:
 		h.serveStatic(w, r)
 	}
@@ -448,6 +452,11 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st, err := fs.Stat(h.files, name)
+	// The page itself, also for client-side routes, comes with metis's title.
+	if page, ok := h.pages[indexPath]; ok && (name == "index.html" || (err != nil && path.Ext(name) == "")) {
+		serveBytes(w, r, page.contentType, page.data)
+		return
+	}
 	switch {
 	case err == nil && st.IsDir():
 		// No directory listings.

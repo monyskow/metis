@@ -408,6 +408,45 @@ func TestBundleLogo(t *testing.T) {
 	}
 }
 
+// TestBundleTitle checks that the embedded Duck-UI still has the one
+// <title> in index.html and the manifest name and short_name that metis
+// replaces with its own name, and that metis's versions say metis. A
+// Duck-UI bump that moves or renames them would bring the Duck-UI name back
+// to the browser tab and to an installed app.
+func TestBundleTitle(t *testing.T) {
+	bundle := ui.FS()
+	index, err := fs.ReadFile(bundle, "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retitleIndex(index); err != nil {
+		t.Errorf("%v; update internal/uiserver/title.go for this Duck-UI version", err)
+	}
+	manifest, err := fs.ReadFile(bundle, "manifest.webmanifest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renameManifest(manifest); err != nil {
+		t.Errorf("manifest.webmanifest: %v; update internal/uiserver/title.go for this Duck-UI version", err)
+	}
+	pages := ownPages(func(name string) ([]byte, error) { return fs.ReadFile(bundle, name) })
+	for _, p := range []string{indexPath, appManifestPath} {
+		if pages[p].data == nil {
+			t.Errorf("metis has no version of %s", p)
+		}
+	}
+	if !strings.Contains(string(pages[indexPath].data), "<title>"+appName+"</title>") {
+		t.Errorf("metis's index.html has no <title>%s</title>", appName)
+	}
+	var renamed struct {
+		Name      string `json:"name"`
+		ShortName string `json:"short_name"`
+	}
+	if err := json.Unmarshal(pages[appManifestPath].data, &renamed); err != nil || renamed.Name != appName || renamed.ShortName != appName {
+		t.Errorf("metis's manifest has name %q and short_name %q (%v), want %q", renamed.Name, renamed.ShortName, err, appName)
+	}
+}
+
 // checkManifestIcons checks that every icon manifest.webmanifest lists is
 // one metis answers, and that the 192 px one is there.
 func checkManifestIcons(t *testing.T, bundle fs.FS, icons map[string]iconFile) {
