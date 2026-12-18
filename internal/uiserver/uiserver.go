@@ -3,7 +3,8 @@
 // engine's httpserver API with a response size cap. Every response carries a
 // strict Content-Security-Policy, so the browser refuses outbound requests.
 // A few files of metis's own under /metis/ (static/) and its own
-// /databases/manifest.json adapt Duck-UI to that.
+// /databases/manifest.json adapt Duck-UI to that, and metis's icons stand
+// in for Duck-UI's favicon and app icons.
 package uiserver
 
 import (
@@ -100,6 +101,7 @@ var ownTypes = map[string]string{
 	".css": "text/css; charset=utf-8",
 	".js":  "text/javascript; charset=utf-8",
 	".mjs": "text/javascript; charset=utf-8",
+	".svg": "image/svg+xml",
 }
 
 // envLoader follows window.env in env.js. It adds metis's stylesheet and
@@ -211,6 +213,7 @@ type Options struct {
 // Handler serves the UI. It is an http.Handler.
 type Handler struct {
 	files   fs.FS
+	icons   map[string]iconFile // bundle path -> metis's icon in its place
 	static  http.Handler
 	eng     Engine
 	name    string
@@ -231,6 +234,10 @@ type Handler struct {
 func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 	if st, err := fs.Stat(ui, "index.html"); err != nil || st.IsDir() {
 		return nil, errors.New("the Duck-UI bundle is not embedded in this binary; build it with scripts/build.sh")
+	}
+	icons, err := appIcons()
+	if err != nil {
+		return nil, fmt.Errorf("metis icons: %w", err)
 	}
 	if opt.ConnectionName == "" {
 		opt.ConnectionName = DefaultConnectionName
@@ -254,6 +261,7 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 	}
 	h := &Handler{
 		files:   ui,
+		icons:   icons,
 		static:  http.FileServerFS(ui),
 		eng:     eng,
 		name:    opt.ConnectionName,
@@ -309,6 +317,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveAPI(w, r)
 	case strings.HasPrefix(p, OwnPrefix):
 		h.serveOwn(w, r)
+	case h.icons[p].data != nil:
+		h.serveIcon(w, r, h.icons[p])
 	default:
 		h.serveStatic(w, r)
 	}
@@ -397,13 +407,27 @@ func (h *Handler) serveOwn(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// A content-hash ETag, as for bundle files, so a reload gets a 304.
-	// ServeContent answers If-None-Match and HEAD.
+	serveBytes(w, r, ctype, data)
+}
+
+// serveIcon answers a request for one of Duck-UI's icons with metis's.
+func (h *Handler) serveIcon(w http.ResponseWriter, r *http.Request, icon iconFile) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
+		return
+	}
+	serveBytes(w, r, icon.contentType, icon.data)
+}
+
+// serveBytes writes one of metis's own files. It gets a content-hash ETag,
+// as bundle files do, so a reload gets a 304; ServeContent answers
+// If-None-Match and HEAD.
+func serveBytes(w http.ResponseWriter, r *http.Request, ctype string, data []byte) {
 	sum := sha256.Sum256(data)
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:16])+`"`)
-	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 
 // serveStatic serves files of the bundle. Paths without a file extension

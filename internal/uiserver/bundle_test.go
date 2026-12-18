@@ -1,6 +1,7 @@
 package uiserver
 
 import (
+	"encoding/json"
 	"io/fs"
 	"path"
 	"regexp"
@@ -353,6 +354,83 @@ func TestBundleStartPage(t *testing.T) {
 	}
 	if !strings.Contains(string(script), `var THEME_KEY = "vite-ui-theme";`) {
 		t.Error(`static/first-run.js has no THEME_KEY "vite-ui-theme"; it must use Duck-UI's theme key`)
+	}
+}
+
+// TestBundleLogo checks that the embedded Duck-UI still shows its logo
+// where metis puts its own: the icon files metis answers in their place
+// (linked from index.html, listed in manifest.webmanifest), the one img
+// component ui.css paints over and its size classes, the start page header
+// that holds it, and the dark class the colour follows. A Duck-UI bump that
+// renames or moves these would bring Duck-UI's logo back without any other
+// test noticing.
+func TestBundleLogo(t *testing.T) {
+	_, all := bundleScripts(t)
+	bundle := ui.FS()
+	icons, err := appIcons()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for iconURL := range icons {
+		if _, err := fs.Stat(bundle, strings.TrimPrefix(iconURL, "/")); err != nil {
+			t.Errorf("bundle has no %s, which metis answers with its icon: %v; update internal/uiserver/icon.go for this Duck-UI version", iconURL, err)
+		}
+	}
+	index, err := fs.ReadFile(bundle, "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `<link rel="icon" type="image/png" href="` + iconPath + `" />`; !strings.Contains(string(index), want) {
+		t.Errorf("index.html has no %q; update internal/uiserver/icon.go for this Duck-UI version", want)
+	}
+	checkManifestIcons(t, bundle, icons)
+	theme, err := fs.ReadFile(bundle, "theme.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "document.documentElement.classList.add('dark')"; !strings.Contains(string(theme), want) {
+		t.Errorf("theme.js has no %q: ui.css colours the logo by the dark class on <html>", want)
+	}
+	for _, tc := range []struct{ want, why string }{
+		{"=J(`<img alt=\"Duck-UI\"/>`)", "the logo is an img with alt Duck-UI, the element ui.css paints over"},
+		{"sm:{img:`h-4`", "the rail's profile button gets h-4 (mark)"},
+		{"md:{img:`h-6`", "the avatar picker gets h-6 (mark)"},
+		{"lg:{img:`h-10`", "the loading and error screens get h-10 (full logo)"},
+		{"xl:{img:`h-14`", "the start page header and profile picker get h-14 (full logo)"},
+		{"`${s[n()].img??``} w-auto ${o()??``}`", "the size class is on the img"},
+		{`<header class="flex items-center gap-4"><!> <div class="min-w-0">`, "the logo is the start page header's first child"},
+		{"D=F(C);ta(D,{avatarEmoji:`logo`,size:`xl`})", "the start page header's logo is the xl logo"},
+		{"document.documentElement.classList.toggle(`dark`,", "the theme store sets the dark class on <html>"},
+	} {
+		if !strings.Contains(all, tc.want) {
+			t.Errorf("bundle has no %q (%s); update internal/uiserver/static/ui.css for this Duck-UI version", tc.want, tc.why)
+		}
+	}
+}
+
+// checkManifestIcons checks that every icon manifest.webmanifest lists is
+// one metis answers, and that the 192 px one is there.
+func checkManifestIcons(t *testing.T, bundle fs.FS, icons map[string]iconFile) {
+	t.Helper()
+	data, err := fs.ReadFile(bundle, "manifest.webmanifest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Icons []struct{ Src, Sizes string }
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatalf("manifest.webmanifest: %v", err)
+	}
+	has192 := false
+	for _, icon := range manifest.Icons {
+		if _, ok := icons["/"+icon.Src]; !ok {
+			t.Errorf("manifest.webmanifest lists icon %q, which metis does not answer; update internal/uiserver/icon.go", icon.Src)
+		}
+		has192 = has192 || ("/"+icon.Src == appIconPath && icon.Sizes == "192x192")
+	}
+	if !has192 {
+		t.Errorf("manifest.webmanifest lists no %s at 192x192", appIconPath)
 	}
 }
 
