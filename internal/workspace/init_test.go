@@ -35,6 +35,23 @@ func TestInit(t *testing.T) {
 		}
 	}
 
+	// A local or test SQL Server usually has a self-signed certificate,
+	// which the secret example must accept (#151).
+	sources, err := os.ReadFile(filepath.Join(dir, "sources.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"-- TRUST_SERVER_CERTIFICATE true accepts a self-signed server certificate:\n",
+		"-- CREATE SECRET erp_secret (TYPE mssql, HOST 'host', PORT 1433,\n" +
+			"--     DATABASE 'erp', USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS'),\n" +
+			"--     TRUST_SERVER_CERTIFICATE true);\n",
+	} {
+		if !strings.Contains(string(sources), want) {
+			t.Errorf("sources.sql has no %q:\n%s", want, sources)
+		}
+	}
+
 	// The generated layout is a valid workspace with a runnable example.
 	ws, err := Open(dir)
 	if err != nil {

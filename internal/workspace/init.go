@@ -19,10 +19,12 @@ var initFiles = map[string]string{
 -- Extensions are bundled with metis; LOAD never downloads anything.
 -- Keep this file out of version control when it holds passwords.
 
--- SQL Server, password from the environment (see README, Credentials):
+-- SQL Server, password from the environment (see README, Credentials).
+-- TRUST_SERVER_CERTIFICATE true accepts a self-signed server certificate:
 -- LOAD mssql;
 -- CREATE SECRET erp_secret (TYPE mssql, HOST 'host', PORT 1433,
---     DATABASE 'erp', USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS'));
+--     DATABASE 'erp', USER getenv('ERP_USER'), PASSWORD getenv('ERP_PASS'),
+--     TRUST_SERVER_CERTIFICATE true);
 -- ATTACH '' AS erp (TYPE mssql, SECRET erp_secret, READ_ONLY);
 
 -- SQL Server on Windows, as the Windows account that runs metis

@@ -8,14 +8,16 @@
  * Duck-UI asks for a profile before it shows the workspace. In a browser
  * with no profile this script adds one named "metis" (default avatar, no
  * password). Duck-UI opens the only passwordless profile at start without
- * any screen, so the user lands in the workspace. A browser that already has
- * a profile is left alone.
+ * any screen, so the user lands in the workspace. The new profile also gets
+ * one saved query, an example of a SQL Server connection. A browser that
+ * already has a profile is left alone.
  *
  * env.js loads this file with document.write, so it runs before Duck-UI's
  * deferred app module. Its IndexedDB open and its readwrite transaction are
  * then queued before Duck-UI's, and Duck-UI's read of the profiles waits for
  * the write. The database layout mirrors Duck-UI v2.6.1;
- * TestBundleProfileStore fails when a Duck-UI bump changes it.
+ * TestBundleProfileStore and TestBundleSavedQueryStore fail when a Duck-UI
+ * bump changes it.
  */
 (function () {
   "use strict";
@@ -38,6 +40,15 @@
   };
   var PROFILE_NAME = "metis";
   var DEFAULT_AVATAR = "logo";
+  var SAVED_QUERY_NAME = "SQL Server connection";
+  // A local or test SQL Server usually has a self-signed certificate, and
+  // without TrustServerCertificate the ATTACH fails to verify it.
+  var SAVED_QUERY_SQL =
+    "-- TrustServerCertificate=yes accepts a self-signed server certificate.\n" +
+    "LOAD mssql;\n" +
+    "ATTACH 'Server=host;Database=database;User Id=login;Password=password;TrustServerCertificate=yes' AS db (TYPE mssql, READ_ONLY);";
+  // Duck-UI's folder for a query saved without one.
+  var SAVED_QUERY_FOLDER = "default";
   var THEME_KEY = "vite-ui-theme";
   var DEFAULT_THEME = "light";
 
@@ -103,6 +114,27 @@
   }
 
   /**
+   * newSavedQuery returns the example query row for the profile profileId,
+   * in the shape Duck-UI's saved query create writes.
+   * @param {string} profileId the id of the profile the query belongs to
+   * @returns {object}
+   */
+  function newSavedQuery(profileId) {
+    var now = new Date().toISOString();
+    return {
+      id: crypto.randomUUID(),
+      profile_id: profileId,
+      name: SAVED_QUERY_NAME,
+      sql_text: SAVED_QUERY_SQL,
+      description: null,
+      tags: null,
+      folder: SAVED_QUERY_FOLDER,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  /**
    * onProfileCreated runs once, right after the metis profile was stored and
    * before Duck-UI reads it. db stays open until the transactions started
    * here end.
@@ -114,13 +146,16 @@
   }
 
   /**
-   * addProfileIfNone adds the metis profile when the profiles store is
-   * empty. The count and the add share one readwrite transaction, so two
-   * tabs opened at once still add one profile.
+   * addProfileIfNone adds the metis profile and its example saved query
+   * when the profiles store is empty. The count and the adds share one
+   * readwrite transaction, so two tabs opened at once still add one
+   * profile, and the profile and the query are stored together or not at
+   * all. The query is added only here, so a user who deletes or edits it
+   * never gets it back.
    * @param {IDBDatabase} db the open Duck-UI database
    */
   function addProfileIfNone(db) {
-    var transaction = db.transaction("profiles", "readwrite");
+    var transaction = db.transaction(["profiles", "saved_queries"], "readwrite");
     var profiles = transaction.objectStore("profiles");
     var created = null;
     var count = profiles.count();
@@ -128,6 +163,7 @@
       if (count.result > 0) return;
       created = newProfile();
       profiles.add(created);
+      transaction.objectStore("saved_queries").add(newSavedQuery(created.id));
     };
     transaction.oncomplete = function () {
       if (created) onProfileCreated(db, created);

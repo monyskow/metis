@@ -794,13 +794,27 @@ Scheduler or with redirected stdin it never waits.
        Duck-UI moves that state only into a profile created on its own
        screen.
      - Failures go to the console, and Duck-UI shows its own screen.
+     - Example query (#151). In the same transaction, right after the
+       profile, the script adds one row to Duck-UI's `saved_queries` store
+       for it: `SQL Server connection`, a `LOAD mssql` and a read-only
+       `ATTACH` with `TrustServerCertificate=yes` and a comment that this
+       accepts a self-signed server certificate (a local or test SQL
+       Server usually has one, and without it the `ATTACH` fails to
+       verify it). Duck-UI has no setting to seed saved queries, so the
+       row copies the shape its own save writes (folder `default`). The
+       query is added only with the profile, so a browser that has
+       profiles gets none, and a user who edits or deletes it does not get
+       it back after a reload or a restart.
      `onProfileCreated` in the script runs right after the profile is
      stored, before Duck-UI reads it. `TestBundleProfileStore` fails when a
      Duck-UI bump changes the database, the profile row, the key creation
      on load, the start path or the migration keys, and
-     `scripts/check-offline-ui.mjs` fails when the profile screen shows in
-     a fresh browser or anything but one `metis` profile exists after the
-     first start and after a reload.
+     `TestBundleSavedQueryStore` when it changes the saved query row or
+     how saved queries are read. `scripts/check-offline-ui.mjs` fails when
+     the profile screen shows in a fresh browser, anything but one `metis`
+     profile exists after the first start and after a reload, the first
+     start leaves anything but the example query on that profile, or the
+     example comes back after the check deletes it and reloads.
    - Start page and theme (#150). Duck-UI's home tab lists a welcome
      header, "Quick start" cards, a "Try a dataset" section with data
      loaded from the internet, and "Resources" and "More from the author"
