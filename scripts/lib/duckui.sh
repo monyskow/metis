@@ -215,15 +215,20 @@ tokenizer and grammar engines (compiled from C++ and Rust). This part
 lists them and their licence texts.
 
 How the list was made: Duck-UI was built from the source at its
-$DUCKUI_VERSION tag with its lockfile, and the output was byte for byte
-the release tarball metis ships. The packages are the ones in the modules
-of that build. Packages that ship prebuilt bundles (exceljs, maplibre-gl,
-web-llm, duckdb-wasm, workbox-window) were opened through their sourcemaps
-and lockfiles (the duckdb-wasm worker, whose sourcemap is not published,
-through its code and legal comments); the compiled code through the C++
-namespaces, Rust source paths and version strings in the wasm files. The
-texts come from the npm or crates.io tarball of each version, or from the
-source repository at the named commit or tag.
+$DUCKUI_VERSION tag with its lockfile, and the output was byte for byte the
+release tarball metis ships. metis then changes two files of that bundle:
+it removes the excel extension install from assets/engine-*.js and the
+ducklake extension from the install list in assets/store-*.js, because the
+metis CSP blocks both downloads. At run time metis also serves its own page
+title, web app manifest and icons in place of the bundle's files. The
+packages are the ones in the modules of that build. Packages that ship
+prebuilt bundles (exceljs, maplibre-gl, web-llm, duckdb-wasm,
+workbox-window) were opened through their sourcemaps and lockfiles (the
+duckdb-wasm worker, whose sourcemap is not published, through its code and
+legal comments); the compiled code through the C++ namespaces, Rust source
+paths and version strings in the wasm files. The texts come from the npm or
+crates.io tarball of each version, or from the source repository at the
+named commit or tag.
 
 Licence choices and limits:
 
