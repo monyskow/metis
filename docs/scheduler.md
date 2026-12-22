@@ -36,6 +36,7 @@ A nightly extract still needs only `metis run` and the OS.
 | How is a failure reported? | By running a configured command. No built-in mail or Teams. |
 | What happens to runs missed while the scheduler was down? | Nothing is caught up. Every task waits for its next planned time. |
 | How many workspaces per scheduler? | Many, on one screen. |
+| Is a failed task tried again? | Configurable per task: the number of retries and the longest delay. |
 
 ## Files
 
@@ -83,6 +84,7 @@ scripts = ["scripts/90_correction.sql"]
 daily_at = "04:00"
 timeout = "30m"
 exclusive = "work.duckdb"
+retry = { count = 3, delay = "5m", max_delay = "15m" }
 ```
 
 - `metis run` orders the scripts of a task by their number, not by their place
@@ -112,6 +114,18 @@ exclusive = "work.duckdb"
 - After a restart nothing is caught up. The screen shows that a planned run was
   missed, and a person can start it with "run now".
 
+### Retries
+
+Without `retry` a failed task waits for its next planned time. With it:
+
+- `count` is the number of extra attempts after the first failure.
+- `delay` is the wait before the first retry. It doubles before each next one,
+  but never above `max_delay`. The example waits 5, 10 and 15 minutes.
+- A failure and a timeout are retried. A stop by a person ends the retries.
+- A waiting retry does not hold `exclusive` or a place in `max_running`.
+- When the next planned time comes first, the planned run replaces the retries.
+- A restart of the scheduler drops waiting retries: nothing is caught up.
+
 ### Rules for the SQL of a task
 
 These follow from "nothing is caught up":
@@ -131,8 +145,8 @@ run does a full load.
 
 - Every run is one `metis run` process. Its exit code, last log line and JSON
   report are a stable interface (see [Stable interface](architecture.md#stable-interface)).
-- The states are: waiting, queued, running, ok, failed, timed out, stopped,
-  missed, disabled.
+- The states are: waiting, queued, running, waiting for a retry, ok, failed,
+  timed out, stopped, missed, disabled.
 - Stop and timeout first ask `metis run` to end (SIGTERM, on Windows
   CTRL+BREAK), so that it still writes its report, and kill it when it does not
   end within a few seconds.
@@ -159,6 +173,8 @@ can be added later.
 
 - `on_failure` runs once when a task starts failing and once when it works again,
   not on every failed run. A timeout is a failure; a stop by a person is not.
+  A task with `retry` counts as failing only after its last attempt failed. When
+  a planned run replaces the retries, the replaced run counts as failed.
 - The command gets the workspace, task, state, time, error and log path in
   environment variables. Values of secrets are never passed.
 - A failed command is written to the scheduler log and shown on the screen.
@@ -195,7 +211,6 @@ middle of a publish, several workspaces at once.
 - Access from the network, logins, roles.
 - Starting a task when another one ends. Scripts that belong together are one
   task, and `metis run` keeps their order.
-- Automatic retries. The next planned run is the retry.
 - Catching up missed runs.
 
 ## Open points
@@ -211,8 +226,8 @@ middle of a publish, several workspaces at once.
 ## Order of work
 
 1. Read and check `tasks.toml` and `scheduler.toml`.
-2. Run one workspace on time through `metis run`, with timeout and `exclusive`,
-   without a screen. Includes the test that kills a publish in the middle.
+2. Run one workspace on time through `metis run`, with timeout, retries and
+   `exclusive`, without a screen. Includes the test that kills a publish in the middle.
 3. State, history and deletion of old logs.
 4. Many workspaces, `max_running` and the lock.
 5. Screen.
