@@ -1,20 +1,20 @@
-# Metis scheduler: concept
+# Metis automation: concept
 
 Status: concept. Nothing described here is built. `docs/architecture.md`
 describes only what exists and gets a section when the first part lands.
 
 ## What it is
 
-An optional, separate program, `metis-scheduler`, that starts tasks at their
+An optional, separate program, `metis-automation`, that starts tasks at their
 planned time, shows their state in a browser and reports failures. It is
 modelled on the Qlik management console (QMC).
 
-A task is a list of SQL scripts of a workspace. The scheduler runs them with
+A task is a list of SQL scripts of a workspace. metis-automation runs them with
 `metis run` and knows nothing about the data: extracts, watermarks and
 publishing are plain DuckDB SQL. `metis serve` stays the place to write and try
 that SQL.
 
-`metis run` and `metis serve` work without the scheduler and do not change for
+`metis run` and `metis serve` work without metis-automation and do not change for
 it. If one of them needs a change, that is a separate issue and pull request.
 
 ## Why not the scheduler of the OS
@@ -34,25 +34,25 @@ A nightly extract still needs only `metis run` and the OS.
 | What can the screen do? | View, run now, stop, disable and enable. No editing of tasks. |
 | Who can reach the screen? | Only a person on that server, without a login. |
 | How is a failure reported? | By running a configured command. No built-in mail or Teams. |
-| What happens to runs missed while the scheduler was down? | Nothing is caught up. Every task waits for its next planned time. |
-| How many workspaces per scheduler? | Many, on one screen. |
+| What happens to runs missed while metis-automation was down? | Nothing is caught up. Every task waits for its next planned time. |
+| How many workspaces per instance? | Many, on one screen. |
 | Is a failed task tried again? | Configurable per task: the number of retries and the longest delay. |
 
 ## Files
 
 ```
-<scheduler folder>/
-  scheduler.toml          workspaces, limits, port, failure command
+<automation folder>/
+  automation.toml          workspaces, limits, port, failure command
 <workspace>/
   tasks.toml              task definitions, in git
-  .scheduler/             state: disabled tasks, run history, lock; not in git
+  .automation/             state: disabled tasks, run history, lock; not in git
   logs/                   logs and reports of metis run, as today
 ```
 
 The state of a workspace stays in that workspace, so copying the folder still
-copies everything. The scheduler folder holds configuration only.
+copies everything. The automation folder holds configuration only.
 
-### `scheduler.toml`
+### `automation.toml`
 
 ```toml
 version = 1
@@ -94,8 +94,8 @@ retry = { count = 3, delay = "5m", max_delay = "15m" }
 - Reading and checking the file is a package of its own, so a later GUI uses
   the same rules.
 - An unknown key is an error, so a typing mistake does not pass silently.
-- A changed file is read again without a restart. When it is not valid, the
-  scheduler keeps the last valid version and shows the error on the screen.
+- A changed file is read again without a restart. When it is not valid, metis-automation
+  keeps the last valid version and shows the error on the screen.
   When there is no valid version yet, only that workspace stays stopped.
 
 ## When a task runs
@@ -124,14 +124,14 @@ Without `retry` a failed task waits for its next planned time. With it:
 - A failure and a timeout are retried. A stop by a person ends the retries.
 - A waiting retry does not hold `exclusive` or a place in `max_running`.
 - When the next planned time comes first, the planned run replaces the retries.
-- A restart of the scheduler drops waiting retries: nothing is caught up.
+- A restart of metis-automation drops waiting retries: nothing is caught up.
 
 ### Rules for the SQL of a task
 
 These follow from "nothing is caught up":
 
 1. A task processes everything since its last successful run, not a fixed last
-   period. Otherwise a stop of the scheduler leaves a hole in the data.
+   period. Otherwise a stop of metis-automation leaves a hole in the data.
 2. A task that corrects history must reach back further than its own interval.
    A nightly correction with a window of one day misses a day after one skipped
    night.
@@ -150,11 +150,11 @@ run does a full load.
 - Stop and timeout first ask `metis run` to end (SIGTERM, on Windows
   CTRL+BREAK), so that it still writes its report, and kill it when it does not
   end within a few seconds.
-- When the scheduler itself dies, its running tasks must die too. Otherwise a
+- When metis-automation itself dies, its running tasks must die too. Otherwise a
   restart could start a second copy of the same task.
-- One scheduler per workspace: it holds a lock in `.scheduler/`. A second one
+- One instance per workspace: it holds a lock in `.automation/`. A second one
   shows the workspace as taken and does not run its tasks.
-- Disabling a task is stored in `.scheduler/`, survives a restart and is clearly
+- Disabling a task is stored in `.automation/`, survives a restart and is clearly
   visible on the screen, because `tasks.toml` does not show it.
 
 ## Screen
@@ -177,14 +177,14 @@ can be added later.
   a planned run replaces the retries, the replaced run counts as failed.
 - The command gets the workspace, task, state, time, error and log path in
   environment variables. Values of secrets are never passed.
-- A failed command is written to the scheduler log and shown on the screen.
-- An example script ships with the scheduler.
-- The scheduler cannot report its own death. Something outside has to watch it.
+- A failed command is written to its own log and shown on the screen.
+- An example script ships with metis-automation.
+- metis-automation cannot report its own death. Something outside has to watch it.
 
 ## Logs
 
 A run of three scripts wrote about 43 KB in 2 files in the spike. At 15 seconds
-that is about 250 MB and 11,500 files a day. The scheduler deletes the logs and
+that is about 250 MB and 11,500 files a day. metis-automation deletes the logs and
 reports of its own runs: successful ones after 1 day, others after 30 days, both
 configurable. It never deletes files of a `metis run` started by a person.
 
@@ -215,7 +215,7 @@ middle of a publish, several workspaces at once.
 
 ## Open points
 
-1. How the scheduler runs as a service on Windows, and whether CTRL+BREAK
+1. How metis-automation runs as a service on Windows, and whether CTRL+BREAK
    reaches `metis run` there: a service has no console of its own.
 2. The account it runs under: on Windows a stored secret opens only for the user
    who set it, so `metis secret set` must run under the same account.
@@ -225,7 +225,7 @@ middle of a publish, several workspaces at once.
 
 ## Order of work
 
-1. Read and check `tasks.toml` and `scheduler.toml`.
+1. Read and check `tasks.toml` and `automation.toml`.
 2. Run one workspace on time through `metis run`, with timeout, retries and
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
 3. State, history and deletion of old logs.
