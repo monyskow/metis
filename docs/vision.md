@@ -35,6 +35,9 @@ connection at a time, single-threaded script) is not.
   exploring and ad hoc queries, on an in-memory database unless `-db`
   names a file. `metis run` executes scripts headless with a log, for cron
   or the task scheduler.
+- An optional separate program, planned and not built yet: `metis-automation`,
+  which starts `metis run` at planned times, see [automation.md](automation.md).
+  metis works fully without it.
 - Plain DuckDB SQL. `ATTACH` is the connection, `COPY ... TO` is the store,
   `FROM 'file.parquet'` is the load. Nothing to learn beyond DuckDB docs.
 
@@ -60,6 +63,8 @@ on a server reached over SSH. Not a team portal.
   stores state outside the workspace. The one exception is temporary:
   `metis serve` spills to a folder of its own under the system temp
   folder and removes it on exit. Upgrading the tool is replacing a zip.
+  The planned `metis-automation` keeps the state of each workspace in that
+  workspace; only its list of workspaces and its settings live outside.
 - **Plain DuckDB SQL, no DSL.** The only text transformation metis may ever
   apply to a script is `${VAR}` substitution from the environment, and only
   if it proves necessary. The one exception is in the UI, not in scripts:
@@ -82,7 +87,10 @@ on a server reached over SSH. Not a team portal.
 ## Non-goals
 
 - Multi-user access, logins, permissions.
-- A scheduler. The OS has one.
+- A scheduler inside `metis run` or `metis serve`. The OS has one, and the
+  optional [metis-automation](automation.md) is a separate program for what the OS
+  does not do: intervals under a minute, tasks that share a DuckDB file and
+  one view of all tasks.
 - A query language, loops or conditionals in scripts.
 - A metadata catalog or lineage database beyond a run log.
 - Visualization and dashboards beyond what the chosen UI ships.
