@@ -32,6 +32,7 @@ file server, workspace conventions and logging. All data work is DuckDB.
 | `httpserver` extension | HTTP API for the UI | Query.Farm repository build (the community repository has only a stub for 2.x), MIT, repo Query-farm/httpserver; links OpenSSL statically |
 | `mssql` extension | SQL Server over native TDS | Community extension, v0.3.x, hugr-lab |
 | workspace | User's scripts and data | Plain folder, see below |
+| `metis-automation` | Optional second program, Go; so far it only checks its two files | Not in the release zip yet, see [metis-automation](#metis-automation) |
 
 ## Distribution layout
 
@@ -1349,6 +1350,75 @@ Recommendation:
   workspace while the catalog loads. No metis code change: answering
   Duck-UI's catalog queries in the `/api/` proxy, or patching the bundle,
   would tie metis to Duck-UI's exact SQL text.
+
+## metis-automation
+
+The optional second program (`cmd/metis-automation`) that will start tasks
+through `metis run` at planned times. The concept, with the parts that are
+not built, is [automation.md](automation.md). Built so far: reading and
+checking its two files (#176). `scripts/build.sh` does not build it, so it is
+not in the release zip.
+
+```
+metis-automation check [-dir <automation folder>]      # default: the current folder
+```
+
+`check` reads `automation.toml` in the folder and the `tasks.toml` of every
+workspace it lists. It prints one line per valid file and one `error:` line
+per problem, all on stdout:
+
+```
+automation.toml: ok, 2 workspace(s)
+workspace "shop": ok, 3 task(s)
+error: workspace "erp": /srv/etl/erp/tasks.toml: task "load": every is 1s, the shortest interval is 5s
+```
+
+| Code | When |
+|---|---|
+| 0 | every file is valid |
+| 1 | at least one error, also when a file or a workspace folder is missing |
+| 2 | unknown command, flag or argument |
+
+Package `internal/automation` holds the rules, `ReadConfig` for
+`automation.toml` and `ReadTasks` for `tasks.toml`:
+
+- The files are parsed with `github.com/BurntSushi/toml` into generic
+  tables, and the package checks keys and types itself. Decoding into
+  structs would stop at the first value of a wrong type. So all errors of a
+  file come together, each with the file and the task or workspace. Only a
+  TOML syntax error comes alone, because the parser stops there.
+- `ReadConfig` returns the workspaces it could read together with the
+  errors, so `check` still checks them. `ReadTasks` returns no tasks for a
+  file with an error.
+- Scripts go through `workspace.Scripts`, as in `metis run`: a script must
+  exist, be inside the workspace and have a numeric prefix.
+
+`automation.toml`:
+
+| Key | Required | Rule |
+|---|---|---|
+| `version` | yes | `1` |
+| `port` | no, 8080 | 1 to 65535 |
+| `max_running` | no, 2 | at least 1 |
+| `[on_failure]` `command` | yes, in the table | list of texts, the program first; the table itself is optional |
+| `[[workspace]]` `name` | yes | different for every workspace |
+| `[[workspace]]` `path` | yes | a relative path starts at the automation folder |
+| `[[workspace]]` `env` | no | the `-env` of `metis run`; `check` does not look for `sources.<env>.sql` |
+
+`tasks.toml`, per `[tasks.<name>]`:
+
+| Key | Required | Rule |
+|---|---|---|
+| `version` (top level) | yes | `1` |
+| `scripts` | yes | at least one, relative to the workspace |
+| `every` | this or `daily_at`, not both | a duration of at least 5 seconds |
+| `daily_at` | this or `every`, not both | `"HH:MM"`, 00:00 to 23:59 |
+| `timeout` | yes | a duration |
+| `exclusive` | no | a name |
+| `retry` | no | `count` (at least 1), `delay` and `max_delay`, all three required |
+
+A duration is a text in Go's format above zero: `"15s"`, `"30m"`, `"1h30m"`.
+A file without tasks or workspaces is valid, so the last one can be removed.
 
 ## Offline extension loading
 

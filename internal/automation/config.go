@@ -1,0 +1,106 @@
+// Package automation reads and checks the two files of metis-automation:
+// automation.toml, with the settings and the list of workspaces, and
+// tasks.toml, with the tasks of one workspace. The rules live only here, so
+// that everything that reads or writes the files agrees on them.
+package automation
+
+import (
+	"fmt"
+	"math"
+	"path/filepath"
+)
+
+const (
+	// ConfigFile is the name of the settings file in the automation folder.
+	ConfigFile = "automation.toml"
+
+	defaultPort       = 8080
+	defaultMaxRunning = 2
+)
+
+// Config is the content of automation.toml.
+type Config struct {
+	// Port is the loopback port of the screen.
+	Port int
+	// MaxRunning limits the tasks running at once in all workspaces together.
+	MaxRunning int
+	// OnFailure is the command that reports a failing task, the program first.
+	// It is empty when none is configured.
+	OnFailure  []string
+	Workspaces []Workspace
+}
+
+// Workspace is one [[workspace]] entry of automation.toml.
+type Workspace struct {
+	Name string
+	// Path is absolute. In the file it may be relative to the automation
+	// folder.
+	Path string
+	// Env picks sources.<env>.sql, as metis run -env does. It may be empty.
+	Env string
+}
+
+// ReadConfig reads automation.toml in the folder dir. The error joins every
+// problem of the file. When the file has problems but can be parsed, the
+// Config is returned with the error and holds the workspaces that have both a
+// name and a path, so that a caller can still check those. Such a Config must
+// not be used to run tasks.
+func ReadConfig(dir string) (*Config, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	top, err := readFile(filepath.Join(dir, ConfigFile))
+	if err != nil {
+		return nil, err
+	}
+	top.checkKeys([]string{"version"}, []string{"port", "max_running", "on_failure", "workspace"})
+
+	config := &Config{Port: defaultPort, MaxRunning: defaultMaxRunning}
+	if port, ok := top.integerBetween("port", 1, math.MaxUint16); ok {
+		config.Port = port
+	}
+	if maxRunning, ok := top.integerBetween("max_running", 1, math.MaxInt32); ok {
+		config.MaxRunning = maxRunning
+	}
+	if onFailure, ok := top.table("on_failure", "[on_failure]"); ok {
+		onFailure.checkKeys([]string{"command"}, nil)
+		config.OnFailure, _ = onFailure.texts("command")
+	}
+	config.Workspaces = readWorkspaces(top, dir)
+	return config, top.problems.err()
+}
+
+// readWorkspaces returns the [[workspace]] entries that have a name and a path.
+func readWorkspaces(top *table, dir string) []Workspace {
+	// An inline list, workspace = [{...}], has another Go type and is refused:
+	// one way to write an entry is enough.
+	entries, _ := value[[]map[string]any](top, "workspace", "written as [[workspace]]")
+	var workspaces []Workspace
+	firstWithName := map[string]int{}
+	for i, values := range entries {
+		number := i + 1
+		entry := &table{where: fmt.Sprintf("workspace %d", number), values: values, problems: top.problems}
+		name, hasName := entry.text("name")
+		if hasName {
+			entry.where = fmt.Sprintf("workspace %q", name)
+			if first, taken := firstWithName[name]; taken {
+				entry.report("workspaces %d and %d have the same name", first, number)
+			} else {
+				firstWithName[name] = number
+			}
+		}
+		entry.checkKeys([]string{"name", "path"}, []string{"env"})
+		path, hasPath := entry.text("path")
+		env, _ := entry.text("env")
+		if !hasName || !hasPath {
+			continue
+		}
+		path = filepath.FromSlash(path)
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		workspaces = append(workspaces, Workspace{Name: name, Path: path, Env: env})
+	}
+	return workspaces
+}
