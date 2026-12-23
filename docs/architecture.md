@@ -1403,7 +1403,7 @@ Package `internal/automation` holds the rules, `ReadConfig` for
 | `[on_failure]` `command` | yes, in the table | list of texts, the program first; the table itself is optional |
 | `[[workspace]]` `name` | yes | different for every workspace |
 | `[[workspace]]` `path` | yes | a relative path starts at the automation folder |
-| `[[workspace]]` `env` | no | the `-env` of `metis run`; `check` does not look for `sources.<env>.sql` |
+| `[[workspace]]` `env` | no | the `-env` of `metis run`, with the same characters refused; `check` does not look for `sources.<env>.sql` |
 
 `tasks.toml`, per `[tasks.<name>]`:
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -93,6 +94,11 @@ func readWorkspaces(top *table, dir string) []Workspace {
 		entry.checkKeys([]string{"name", "path"}, []string{"env"})
 		path, hasPath := entry.text("path")
 		env, _ := entry.text("env")
+		// The same characters as in workspace.SourcesFile: metis run refuses
+		// such a name, so no task of the workspace could succeed.
+		if strings.ContainsAny(env, `/\.'`) {
+			entry.report("env %q is not valid, use only <env> of sources.<env>.sql", env)
+		}
 		if !hasName || !hasPath {
 			continue
 		}

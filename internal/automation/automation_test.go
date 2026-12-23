@@ -159,6 +159,8 @@ func TestReadConfigErrors(t *testing.T) {
 			[]string{`workspace "shop": missing key "path"`, `workspace 2: missing key "name"`}},
 		{"same name twice", "version = 1\n" + shop + "[[workspace]]\nname = \"shop\"\npath = \"other\"\n",
 			[]string{`workspace "shop": workspaces 1 and 2 have the same name`}},
+		{"env as a file name", "version = 1\n" + shop + "env = \"sources.prod.sql\"\n",
+			[]string{`workspace "shop": env "sources.prod.sql" is not valid, use only <env> of sources.<env>.sql`}},
 		{"port out of range", "version = 1\nport = 70000\n" + shop,
 			[]string{`port is 70000, it must be from 1 to 65535`}},
 		{"no command", "version = 1\n[on_failure]\n" + shop, []string{`[on_failure]: missing key "command"`}},
