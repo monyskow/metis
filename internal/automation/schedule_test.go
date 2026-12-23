@@ -55,7 +55,10 @@ func TestNextRunEvery(t *testing.T) {
 		{"just before the next planned time", "2026-01-10T12:00:14.999+01:00", "2026-01-10T12:00:15+01:00", 0},
 		{"at the next planned time", "2026-01-10T12:00:15+01:00", "2026-01-10T12:00:30+01:00", 1},
 		{"after three planned times", "2026-01-10T12:00:50+01:00", "2026-01-10T12:01:00+01:00", 3},
-		{"clock set back", "2026-01-10T11:00:00+01:00", "2026-01-10T12:00:15+01:00", 0},
+		{"clock set back a little", "2026-01-10T11:59:55+01:00", "2026-01-10T12:00:15+01:00", 0},
+		{"clock set back by one interval", "2026-01-10T11:59:45+01:00", "2026-01-10T12:00:15+01:00", 0},
+		{"clock set back by more than one interval", "2026-01-10T11:59:44+01:00", "2026-01-10T11:59:59+01:00", 0},
+		{"clock set back by a day", "2026-01-09T12:00:05+01:00", "2026-01-09T12:00:20+01:00", 0},
 	}
 	zone := loadZone(t, "Europe/Warsaw")
 	task := Task{Every: 15 * time.Second}
@@ -98,6 +101,30 @@ func TestNextRunDaily(t *testing.T) {
 		{
 			"ran past two planned times", "Europe/Warsaw", dailyTask(4, 0),
 			"2026-01-10T04:00:00+01:00", "2026-01-12T04:00:00+01:00", "2026-01-13T04:00:00+01:00", 2,
+		},
+		{
+			"clock set back by minutes does not run twice", "Europe/Warsaw", dailyTask(4, 0),
+			"2026-01-10T04:00:00+01:00", "2026-01-10T03:50:00+01:00", "2026-01-11T04:00:00+01:00", 0,
+		},
+		{
+			"clock set back by minutes over midnight does not run twice", "Europe/Warsaw", dailyTask(0, 5),
+			"2026-01-10T00:05:00+01:00", "2026-01-09T23:55:00+01:00", "2026-01-11T00:05:00+01:00", 0,
+		},
+		{
+			"clock set back by half a day", "Europe/Warsaw", dailyTask(4, 0),
+			"2026-01-10T04:00:00+01:00", "2026-01-09T16:00:00+01:00", "2026-01-11T04:00:00+01:00", 0,
+		},
+		{
+			"clock set back by more than half a day", "Europe/Warsaw", dailyTask(4, 0),
+			"2026-01-10T04:00:00+01:00", "2026-01-09T15:59:59+01:00", "2026-01-10T04:00:00+01:00", 0,
+		},
+		{
+			"clock set back by a day while the task ran", "Europe/Warsaw", dailyTask(4, 0),
+			"2026-01-11T04:00:00+01:00", "2026-01-10T04:00:05+01:00", "2026-01-11T04:00:00+01:00", 0,
+		},
+		{
+			"clock set back by a month", "Europe/Warsaw", dailyTask(4, 0),
+			"2026-02-10T04:00:00+01:00", "2026-01-10T05:00:00+01:00", "2026-01-11T04:00:00+01:00", 0,
 		},
 		{
 			"same local time after the clock goes forward", "Europe/Warsaw", dailyTask(4, 0),

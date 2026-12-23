@@ -2,6 +2,11 @@ package automation
 
 import "time"
 
+// dailyClockCorrection is how far the clock may be set back before a task with
+// DailyAt is planned again. Up to half a day, skipping the repeated time leaves
+// a gap between two runs that is closer to one day than running at it again.
+const dailyClockCorrection = 12 * time.Hour
+
 // FirstRun returns the first planned time of the task after metis-automation
 // started. Nothing is caught up: a task with DailyAt whose time has passed
 // today waits for tomorrow, and a task with Every waits one interval. zone is
@@ -18,7 +23,20 @@ func (t Task) FirstRun(start time.Time, zone *time.Location) time.Time {
 // that a late start does not move the later ones. skipped is the number of
 // planned times after planned that are not after now: the task was still
 // running at them. zone is the time zone of DailyAt and of the result.
+//
+// now is before planned when the clock of the server was set back. After a
+// small correction the next run still counts from planned, so that no planned
+// time runs twice. After a larger one, more than Every or for DailyAt more than
+// dailyClockCorrection, that could stop the task for as long as the clock was
+// wrong, so the task is planned again as by FirstRun.
 func (t Task) NextRun(planned, now time.Time, zone *time.Location) (next time.Time, skipped int) {
+	correction := t.Every
+	if t.DailyAt != nil {
+		correction = dailyClockCorrection
+	}
+	if planned.Sub(now) > correction {
+		return t.FirstRun(now, zone), 0
+	}
 	if t.DailyAt != nil {
 		next = nextDaily(*t.DailyAt, planned, zone)
 		for !next.After(now) {
@@ -27,7 +45,7 @@ func (t Task) NextRun(planned, now time.Time, zone *time.Location) (next time.Ti
 		}
 		return next, skipped
 	}
-	// now is before planned when the clock of the server was set back.
+	// Negative when the clock was set back by exactly one interval.
 	passed := max(0, now.Sub(planned)/t.Every)
 	return planned.Add((passed + 1) * t.Every).In(zone), int(passed)
 }
