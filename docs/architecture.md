@@ -1720,7 +1720,10 @@ for osx_amd64 and windows_arm64 (checked 2026-11-23).
 Threat: a web page open in the same browser posts to the local API and
 runs SQL with filesystem access.
 
-- Bind loopback only.
+- Bind loopback only. This does not keep out other users of the same
+  machine: `env.js` hands the UI key to any local client (a request without
+  `Sec-Fetch-Site` passes), which can then run SQL as the user running
+  metis. The README warns about shared machines.
 - Random per-session engine token; the engine requires it. It stays in
   metis: the `/api/` proxy drops any `X-API-Key`, `Authorization`,
   `Cookie`, `Origin` and `Referer` from the browser and sets `X-API-Key` to
@@ -1932,7 +1935,7 @@ From SQL Server, both client and server emulated:
 | Test | linux_amd64 | windows_amd64 (shared load) |
 |---|---|---|
 | `COPY (FROM erp.dbo.<table> LIMIT n)`, 11 columns | 10k: 0.57 s; 1M: 1.25 s, ~0.8M rows/s; 10M: 7.73 s, ~1.3M rows/s, peak RSS 183 MB, 46.9 MB file (10.5 s inside `metis run`) | |
-| Join with local Parquet | 1.1M rows (3 columns pushed down) with a 10M-row Parquet file, 23,905 rows out: 0.70 s cold, 0.28 s warm. As a `metis run` workspace (`sources.sql` and two stages): 15.0 s, peak RSS 361 MB | 11.3M rows (filter pushed down) with a 91k-row Parquet file, 1.88M rows out: 3.77 s |
+| Join with local Parquet | A history table (3 columns pushed down) with a 10M-row Parquet file: 0.70 s cold, 0.28 s warm. As a `metis run` workspace (`sources.sql` and two stages): 15.0 s, peak RSS 361 MB | A large table (filter pushed down) with a small Parquet file: 3.77 s |
 
 ### Type list
 

@@ -1,6 +1,8 @@
 /dist/
 /build/
 /spike/
+# Query results of local tools; may hold data from real databases
+/data/
 # Duck-UI bundle, extracted by scripts/build.sh
 /internal/ui/dist/*
 !/internal/ui/dist/.gitkeep
