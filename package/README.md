@@ -26,6 +26,8 @@ write there are lost when you replace the tool with a new version.
 Useful flags: `-port 8080` (fixed UI port), `-no-open` (do not open the
 browser), `-db file.duckdb` (use a database file instead of memory).
 On a server the UI listens on 127.0.0.1 only; reach it through an SSH tunnel.
+Other users logged on to the same machine can open the UI too and run SQL as
+you, so do not start it on a machine you share with people you do not trust.
 
 ## Run scripts without the UI
 
