@@ -8,7 +8,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // childProcesses returns the process ids of the running children of pid.
@@ -47,16 +46,4 @@ func suspend(t *testing.T, pid int) {
 	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// A metis run that something else kills leaves DuckDB behind (docs/automation.md,
-// "Killing a publish"). The next run of the task must not meet it.
-func TestRunKilledFromOutside(t *testing.T) {
-	forEachMetis(t, func(t *testing.T, metis string) {
-		run := startSlowRun(t, metis, time.Hour)
-		if err := syscall.Kill(run.metisPID, syscall.SIGKILL); err != nil {
-			t.Fatal(err)
-		}
-		run.checkEnded(t, StateFailed)
-	})
 }

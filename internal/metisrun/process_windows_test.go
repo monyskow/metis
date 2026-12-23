@@ -83,6 +83,22 @@ func startAutomation(t *testing.T, metis, workspace string, timeout time.Duratio
 	return automation, out, metisPID, slowEngine(t, metisPID, out)
 }
 
+// waitUntilGone fails unless the processes end within two seconds. Windows does
+// not end the processes of a closed job at once.
+func waitUntilGone(t *testing.T, pids ...int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for _, pid := range pids {
+		for isRunning(t, pid) {
+			if time.Now().After(deadline) {
+				t.Errorf("process %d is still running", pid)
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
 // CTRL+BREAK needs a console, and a service has none.
 func TestStopWithoutConsole(t *testing.T) {
 	forEachMetis(t, func(t *testing.T, metis string) {
@@ -94,7 +110,7 @@ func TestStopWithoutConsole(t *testing.T) {
 		if want := "result timed out, exit code 130, error <nil>"; !strings.Contains(out.String(), want) {
 			t.Errorf("no %q in the output:\n%s", want, out)
 		}
-		checkGone(t, metisPID, duckdbPID)
+		waitUntilGone(t, metisPID, duckdbPID)
 		checkCancelledReport(t, workspace)
 	})
 }
@@ -108,6 +124,6 @@ func TestKilledAutomationEndsRun(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = automation.Wait()
-		checkGone(t, metisPID, duckdbPID)
+		waitUntilGone(t, metisPID, duckdbPID)
 	})
 }

@@ -3,7 +3,6 @@
 package metisrun
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -26,26 +25,35 @@ func isolate(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+// processTree is metis run and every process it started.
+type processTree struct {
+	metis *os.Process
+}
+
+func trackProcesses(metis *os.Process) (*processTree, error) {
+	return &processTree{metis: metis}, nil
+}
+
 // askToEnd sends SIGTERM to metis run only. metis run ends DuckDB itself and
 // reports the script as cancelled; a DuckDB that got the signal too could end
-// first and look like a failed script.
-func askToEnd(cmd *exec.Cmd) error {
-	err := cmd.Process.Signal(syscall.SIGTERM)
-	if errors.Is(err, os.ErrProcessDone) {
-		return nil
-	}
-	return err
+// first and look like a failed script. The error is os.ErrProcessDone when
+// metis run has already ended.
+func (t *processTree) askToEnd() error {
+	return t.metis.Signal(syscall.SIGTERM)
 }
 
 // killLeftovers kills what is left of the process group of a metis run that
 // has exited, and waits until it is gone: DuckDB holds the lock on its file
 // until then, and the next run would fail on it. Something is left when metis
 // run was killed or crashed, or when a script started a program in the
-// background; on Windows the job object of metis run ends those too.
-func killLeftovers(pid int) {
+// background.
+func (t *processTree) killLeftovers() error {
 	deadline := time.Now().Add(leftoverWait)
-	// The error means that no process is left to signal.
-	for syscall.Kill(-pid, syscall.SIGKILL) == nil && time.Now().Before(deadline) {
+	// The error means that no process is left to signal. Running out of time
+	// is not reported: only zombies survive SIGKILL that long, and they hold
+	// nothing.
+	for syscall.Kill(-t.metis.Pid, syscall.SIGKILL) == nil && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
+	return nil
 }

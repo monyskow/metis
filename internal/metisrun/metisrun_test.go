@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -56,10 +57,18 @@ func standInMetis(args []string) int {
 	workspace, script := args[1], args[len(args)-1]
 	fmt.Println("start " + script)
 	switch script {
-	case okScript:
+	case okScript, failScript:
+		time.Sleep(200 * time.Millisecond)
+		// The log is written after the output, as in metis run.
+		fmt.Println("end " + script)
+		log := filepath.Join(workspace, "logs", "run-1.log")
+		if err := os.WriteFile(log, []byte("stage 10 ended"), 0o644); err != nil {
+			return 1
+		}
+		if script == failScript {
+			return 1
+		}
 		return 0
-	case failScript:
-		return 1
 	case envScript:
 		if args[2] == "-env" && args[3] == "prod" {
 			return 0
@@ -67,13 +76,6 @@ func standInMetis(args []string) int {
 		return 2
 	}
 
-	// metis run has its own job object on Windows; this is the same thing.
-	if runtime.GOOS == "windows" {
-		if err := setUp(); err != nil {
-			fmt.Println(err)
-			return 1
-		}
-	}
 	duckdb := exec.Command(os.Args[0], "stand-in-duckdb")
 	if err := duckdb.Start(); err != nil {
 		fmt.Println(err)
@@ -116,8 +118,9 @@ func newWorkspace(t *testing.T) string {
 		okScript:   "SELECT 1;\n",
 		failScript: "SELECT error('broken on purpose');\n",
 		envScript:  "SELECT * FROM only_in_prod;\n",
-		// Long enough that only metis can end it: 10^12 rows.
-		slowScript:         "SELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b;\n",
+		// It holds the lock on a DuckDB file, and is long enough that only
+		// metis can end it: 10^12 rows.
+		slowScript:         "ATTACH 'work.duckdb' AS work;\nSELECT sum(a.range * b.range) FROM range(1000000) a, range(1000000) b;\n",
 		"sources.sql":      "",
 		"sources.prod.sql": "CREATE VIEW only_in_prod AS SELECT 1;\n",
 	}
@@ -221,32 +224,20 @@ func startSlowRun(t *testing.T, metis string, timeout time.Duration) *slowRun {
 }
 
 // checkEnded waits for the run and checks its result, and that neither metis
-// run nor DuckDB is left.
+// run nor DuckDB is left at the moment Run returns: the next run may start then.
 func (r *slowRun) checkEnded(t *testing.T, want State) {
 	t.Helper()
 	<-r.done
+	for _, pid := range []int{r.metisPID, r.duckdbPID} {
+		if isRunning(t, pid) {
+			t.Errorf("process %d is still running", pid)
+		}
+	}
 	if r.err != nil {
 		t.Errorf("Run: %v", r.err)
 	}
 	if r.result.State != want {
 		t.Errorf("state %q, want %q; output:\n%s", r.result.State, want, r.out)
-	}
-	checkGone(t, r.metisPID, r.duckdbPID)
-}
-
-// checkGone fails unless the processes are gone. Windows ends the processes of
-// a job shortly after the job is closed, so they get a moment.
-func checkGone(t *testing.T, pids ...int) {
-	t.Helper()
-	for _, pid := range pids {
-		begin := time.Now()
-		for isRunning(t, pid) {
-			if time.Since(begin) > 2*time.Second {
-				t.Errorf("process %d is still running", pid)
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
 	}
 }
 
@@ -426,4 +417,98 @@ func TestFindIn(t *testing.T) {
 			t.Errorf("found %q, %v; want %q", got, err, want)
 		}
 	}
+}
+
+// A metis run that something else kills leaves DuckDB behind (docs/automation.md,
+// "Killing a publish"). The next run of the task must not meet it. Several
+// tries, because on Windows DuckDB ends by itself within milliseconds.
+func TestRunKilledFromOutside(t *testing.T) {
+	forEachMetis(t, func(t *testing.T, metis string) {
+		for range 5 {
+			run := startSlowRun(t, metis, time.Hour)
+			process, err := os.FindProcess(run.metisPID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			run.checkEnded(t, StateFailed)
+		}
+	})
+}
+
+func TestRunCancelledBeforeStart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result, err := Run(ctx, Options{
+		Metis: os.Args[0], Workspace: newWorkspace(t), Scripts: []string{okScript},
+		started: func(int) { t.Error("metis run was started") },
+	})
+	if err != nil || result.State != StateStopped {
+		t.Errorf("%+v, %v; want state %q", result, err, StateStopped)
+	}
+}
+
+// writerFunc is a function used as an io.Writer.
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// The stop comes when metis run has already failed, but its output is still
+// being read. It did not cause the failure and must not hide it.
+func TestStopAfterFailure(t *testing.T) {
+	forEachMetis(t, func(t *testing.T, metis string) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started := make(chan int, 1)
+		stopOnce := sync.OnceFunc(func() {
+			pid := <-started
+			for deadline := time.Now().Add(time.Minute); isRunning(t, pid) && time.Now().Before(deadline); {
+				time.Sleep(20 * time.Millisecond)
+			}
+			// Time for Run to notice the exit, and then the stop.
+			time.Sleep(200 * time.Millisecond)
+			cancel()
+			time.Sleep(200 * time.Millisecond)
+		})
+		result, err := Run(ctx, Options{
+			Metis: metis, Workspace: newWorkspace(t), Scripts: []string{failScript},
+			Output:  writerFunc(func(p []byte) (int, error) { stopOnce(); return len(p), nil }),
+			started: func(pid int) { started <- pid },
+		})
+		if err != nil || result.State != StateFailed || result.ExitCode != 1 {
+			t.Errorf("%+v, %v; want state %q, exit code 1", result, err, StateFailed)
+		}
+	})
+}
+
+// A full disk under Output must not end the run or cut its own log, and must
+// not go unnoticed, whatever the exit code.
+func TestOutputError(t *testing.T) {
+	forEachMetis(t, func(t *testing.T, metis string) {
+		for script, want := range map[string]State{okScript: StateOK, failScript: StateFailed} {
+			workspace := newWorkspace(t)
+			errDiskFull := errors.New("disk full")
+			result, err := Run(context.Background(), Options{
+				Metis: metis, Workspace: workspace, Scripts: []string{script},
+				Output: writerFunc(func([]byte) (int, error) { return 0, errDiskFull }),
+			})
+			if !errors.Is(err, errDiskFull) || result.State != want {
+				t.Errorf("%s: %+v, %v; want state %q and the write error", script, result, err, want)
+			}
+			logs, _ := filepath.Glob(filepath.Join(workspace, "logs", "run-*.log"))
+			if len(logs) != 1 {
+				t.Errorf("%s: logs %v, want one", script, logs)
+				continue
+			}
+			log, err := os.ReadFile(logs[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(log), "stage 10 ") {
+				t.Errorf("%s: the log is cut:\n%s", script, log)
+			}
+		}
+	})
 }

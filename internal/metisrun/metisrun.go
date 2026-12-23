@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,8 +46,9 @@ type Options struct {
 	Env       string        // picks sources.<env>.sql; "" for sources.sql
 	Timeout   time.Duration // 0 = no limit
 
-	// Output gets stdout and stderr of metis run, or nil. A write error
-	// ends metis run at the next line it prints.
+	// Output gets stdout and stderr of metis run, or nil. After a write
+	// error it gets nothing more; the run goes on, and Run returns the error
+	// with the result.
 	Output io.Writer
 
 	// started gets the process id of metis run. Tests use it to look at
@@ -58,7 +60,7 @@ type Options struct {
 type Result struct {
 	State State
 	// ExitCode is the exit code of metis run. It has a meaning only when
-	// metis run ended by itself, not when it was killed.
+	// metis run ended by itself, not when it was killed or never started.
 	ExitCode int
 	Start    time.Time
 	End      time.Time
@@ -100,12 +102,13 @@ func findIn(dir string) (string, error) {
 // Run starts metis run and returns when it has ended. Cancelling ctx stops the
 // run. A stop and a timeout first ask metis run to end, so that it still
 // writes its report, and kill it with its DuckDB processes after stopGrace.
-// Other runs of this process go on. A run that finished its work before the
-// request reached it is StateOK.
+// Other runs of this process go on. A run that ended before it was asked to is
+// StateOK or StateFailed. When ctx is already cancelled, nothing is started
+// and the state is StateStopped.
 //
-// With an error and an empty State metis run did not start. With an error and
-// a State the run has ended, but not as it should: the request to end failed,
-// or its output could not be passed on.
+// With an error and an empty State there was no run. With an error and a State
+// the run has ended, but something went wrong around it: the request to end
+// failed, its output could not be passed on, or a process of it may be left.
 //
 // On Windows the first call changes this process for good: it joins a job
 // object that ends every process it starts from then on when it exits, however
@@ -118,24 +121,35 @@ func Run(ctx context.Context, opt Options) (Result, error) {
 	if err := setUpOnce(); err != nil {
 		return Result{}, fmt.Errorf("prepare for metis run: %w", err)
 	}
-	cmd := command(opt)
 	result := Result{Start: time.Now()}
+	if ctx.Err() != nil {
+		result.State, result.ExitCode, result.End = StateStopped, -1, result.Start
+		return result, nil
+	}
+	out := &outputWriter{target: opt.Output}
+	cmd := command(opt, out)
 	if err := cmd.Start(); err != nil {
 		return Result{}, fmt.Errorf("start metis run: %w", err)
+	}
+	tree, err := trackProcesses(cmd.Process)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return Result{}, fmt.Errorf("track the processes of metis run: %w", err)
 	}
 	if opt.started != nil {
 		opt.started(cmd.Process.Pid)
 	}
 
-	var runErr error
-	result.State, runErr = supervise(ctx, cmd, opt.Timeout)
-	killLeftovers(cmd.Process.Pid)
+	state, runErr := supervise(ctx, cmd, tree, opt.Timeout)
+	leftoverErr := tree.killLeftovers()
+	result.State = state
 	result.End = time.Now()
 	result.ExitCode = cmd.ProcessState.ExitCode()
-	return result, runErr
+	return result, errors.Join(runErr, out.writeError(), leftoverErr)
 }
 
-func command(opt Options) *exec.Cmd {
+func command(opt Options, out *outputWriter) *exec.Cmd {
 	args := []string{"run", "-w", opt.Workspace}
 	if opt.Env != "" {
 		args = append(args, "-env", opt.Env)
@@ -144,23 +158,48 @@ func command(opt Options) *exec.Cmd {
 	args = append(args, opt.Scripts...)
 
 	cmd := exec.Command(opt.Metis, args...)
-	output := opt.Output
-	if output == nil {
-		output = io.Discard
-	}
-	// The wrapper hides an *os.File from exec, which would hand the file
-	// itself to metis run. With a pipe instead, metis run cannot print
-	// another line once this process is dead, and ends there.
-	cmd.Stdout = struct{ io.Writer }{output}
-	cmd.Stderr = cmd.Stdout
+	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = outputDelay
 	isolate(cmd)
 	return cmd
 }
 
+// outputWriter passes the output of metis run on to target, which may be nil.
+// It never fails, so a full disk does not end the run: metis run keeps a log of
+// its own.
+//
+// It also hides an *os.File from exec, which would hand the file itself to
+// metis run. With a pipe instead, metis run cannot print another line once this
+// process is dead, and ends there.
+type outputWriter struct {
+	target io.Writer
+	failed atomic.Pointer[error] // the first write error
+}
+
+func (w *outputWriter) Write(p []byte) (int, error) {
+	if w.target == nil || w.failed.Load() != nil {
+		return len(p), nil
+	}
+	n, err := w.target.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.failed.Store(&err)
+	}
+	return len(p), nil
+}
+
+func (w *outputWriter) writeError() error {
+	if err := w.failed.Load(); err != nil {
+		return fmt.Errorf("pass on the output of metis run: %w", *err)
+	}
+	return nil
+}
+
 // supervise waits until metis run has ended, by itself or because of ctx or
 // the timeout, and returns how it ended.
-func supervise(ctx context.Context, cmd *exec.Cmd, timeout time.Duration) (State, error) {
+func supervise(ctx context.Context, cmd *exec.Cmd, tree *processTree, timeout time.Duration) (State, error) {
 	exited := make(chan error, 1)
 	go func() { exited <- waitFor(cmd) }()
 
@@ -176,11 +215,9 @@ func supervise(ctx context.Context, cmd *exec.Cmd, timeout time.Duration) (State
 	select {
 	case err = <-exited:
 	case <-timedOut:
-		stateIfNotOK = StateTimedOut
-		err = end(cmd, exited)
+		stateIfNotOK, err = end(cmd, tree, exited, StateTimedOut)
 	case <-ctx.Done():
-		stateIfNotOK = StateStopped
-		err = end(cmd, exited)
+		stateIfNotOK, err = end(cmd, tree, exited, StateStopped)
 	}
 	if cmd.ProcessState.Success() {
 		return StateOK, err
@@ -196,17 +233,22 @@ func waitFor(cmd *exec.Cmd) error {
 	if err == nil || errors.As(err, &exitErr) {
 		return nil
 	}
-	return fmt.Errorf("output of metis run: %w", err)
+	return fmt.Errorf("wait for metis run: %w", err)
 }
 
 // end asks metis run to end and kills it when it is still there after
-// stopGrace, or at once when it cannot be asked.
-func end(cmd *exec.Cmd, exited <-chan error) error {
-	askErr := askToEnd(cmd)
+// stopGrace, or at once when it cannot be asked. It returns the state of a run
+// that did not finish its work: requested, or StateFailed when metis run had
+// ended before it was asked.
+func end(cmd *exec.Cmd, tree *processTree, exited <-chan error, requested State) (State, error) {
+	askErr := tree.askToEnd()
+	if errors.Is(askErr, os.ErrProcessDone) {
+		return StateFailed, <-exited
+	}
 	if askErr == nil {
 		select {
 		case err := <-exited:
-			return err
+			return requested, err
 		case <-time.After(stopGrace):
 		}
 	} else {
@@ -220,5 +262,5 @@ func end(cmd *exec.Cmd, exited <-chan error) error {
 	if killErr != nil {
 		killErr = fmt.Errorf("kill metis run: %w", killErr)
 	}
-	return errors.Join(askErr, killErr, <-exited)
+	return requested, errors.Join(askErr, killErr, <-exited)
 }
