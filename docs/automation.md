@@ -1,7 +1,8 @@
 # Metis automation: concept
 
-Status: concept. Nothing described here is built. `docs/architecture.md`
-describes only what exists and gets a section when the first part lands.
+Status: concept. Only step 1 of the [order of work](#order-of-work) is built:
+reading and checking `tasks.toml` and `automation.toml`. `docs/architecture.md`
+describes only what exists.
 
 ## What it is
 

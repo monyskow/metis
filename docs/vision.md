@@ -35,8 +35,8 @@ connection at a time, single-threaded script) is not.
   exploring and ad hoc queries, on an in-memory database unless `-db`
   names a file. `metis run` executes scripts headless with a log, for cron
   or the task scheduler.
-- An optional separate program, planned and not built yet: `metis-automation`,
-  which starts `metis run` at planned times, see [automation.md](automation.md).
+- An optional separate program, `metis-automation`, which will start `metis run` at
+  planned times. So far it only checks its files, see [automation.md](automation.md).
   metis works fully without it.
 - Plain DuckDB SQL. `ATTACH` is the connection, `COPY ... TO` is the store,
   `FROM 'file.parquet'` is the load. Nothing to learn beyond DuckDB docs.
