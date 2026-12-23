@@ -137,6 +137,9 @@ These follow from "nothing is caught up":
    night.
 3. Running a task twice gives the same result, for example with `MERGE` by key.
 4. A window over open blocks starts at the oldest block still open.
+5. Changes on the server that belong together are in one `BEGIN` ... `COMMIT`,
+   and the local record of what was sent is written after that `COMMIT`. A run
+   killed between the two sends the same rows again, which rule 3 makes harmless.
 
 A DuckDB file with watermarks remains a disposable cache: without it the next
 run does a full load.
@@ -152,6 +155,9 @@ run does a full load.
   end within a few seconds.
 - When metis-automation itself dies, its running tasks must die too. Otherwise a
   restart could start a second copy of the same task.
+- On macOS and Linux a kill (SIGKILL) must reach `metis run` and its DuckDB
+  processes. SIGKILL of `metis run` alone leaves DuckDB running, see
+  [Killing a publish](#killing-a-publish).
 - One instance per workspace: it holds a lock in `.automation/`. A second one
   shows the workspace as taken and does not run its tasks.
 - Disabling a task is stored in `.automation/`, survives a restart and is clearly
@@ -202,8 +208,38 @@ Spike of 2026-12-22 on macOS, with a plain loop around `metis run` v0.1.0:
 - SQL Server 2014 and 2016 were not tested. The extension sends `STRING_AGG`,
   which they do not have. The authors of the extension support 2019 and later.
 
-Not measured: Windows, a remote or busy SQL Server, killing a process in the
-middle of a publish, several workspaces at once.
+### Killing a publish
+
+Test of 2026-12-23 (issue #173) on macOS arm64 with `metis run` v0.1.0, `mssql`
+v0.3.0 and SQL Server 2019 (15.0.4520.7) and 2022 (16.0.4335.5) in containers.
+The script had the shape of the publish in the spike: `DELETE` and `MERGE` of
+about 100,000 rows in one server transaction, then a second transaction in the
+DuckDB file. The kill came when 5, 50 or 90 % of the rows were already changed on
+the server, three times per case and server.
+
+| Killed in the middle of `MERGE` | DuckDB process | Server table | Next run |
+|---|---|---|---|
+| SIGTERM to `metis run` (exit 130) | gone at once | no change | ok, complete result |
+| SIGKILL to the DuckDB process (`metis run` exits 1) | gone at once | no change | ok, complete result |
+| SIGKILL to `metis run` | ran on for 0.07 to 0.6 s, until the `MERGE` ended | no change | ok, complete result |
+
+- The server rolled back and closed the session within 1.2 s of the kill.
+- 90 more kills on SQL Server 2022, at random moments of the second half of a run,
+  also left all changes or none. Two of them fell between the two commits: the
+  server had the new rows, the DuckDB file did not know it. The next run repaired both.
+- After SIGKILL of `metis run`, DuckDB finishes the statement it is in. It dies
+  from SIGPIPE when it prints the next line, because metis no longer reads its
+  output. metis echoes every statement, so the next statement does not start.
+- So a long statement keeps running without metis: one was still running after 3
+  minutes, when the test ended it. It keeps the lock on the DuckDB file, and a run
+  started in that time fails with `Could not set lock on file`. A task that does
+  not write to a DuckDB file has no such protection from a second copy.
+- A `MERGE` without `BEGIN` commits by itself. After SIGKILL of `metis run` its
+  changes were all on the server, although the run was dead (3 of 3 on 2019).
+  After SIGTERM none were (3 of 3).
+
+Not measured: Windows, a remote or busy SQL Server, Linux, several workspaces at
+once.
 
 ## Not in version 1
 
