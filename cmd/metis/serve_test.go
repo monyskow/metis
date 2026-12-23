@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -210,9 +211,9 @@ func TestWarnToolFolder(t *testing.T) {
 }
 
 func TestBanner(t *testing.T) {
-	got := banner("/ws", "", "", nil, nil, "/tmp/metis-serve-1", memoryBanner(40e9), "http://127.0.0.1:1/")
+	got := banner("/ws", "", "", nil, nil, "/tmp/metis-serve-1", memoryBanner(40e9), "http://127.0.0.1:1/?token=ab12")
 	want := "workspace  /ws\nsources    none\ndatabase   in memory\ntemp       /tmp/metis-serve-1\n" +
-		"memory     restart above 40.0 GB, DuckDB memory_limit 30.0 GB\nui         http://127.0.0.1:1/\n"
+		"memory     restart above 40.0 GB, DuckDB memory_limit 30.0 GB\nui         http://127.0.0.1:1/?token=ab12\n"
 	if got != want {
 		t.Errorf("banner:\n%s\nwant:\n%s", got, want)
 	}
@@ -279,11 +280,32 @@ func TestServeNoEngineFreesPort(t *testing.T) {
 
 var keyRE = regexp.MustCompile(`"DUCK_UI_EXTERNAL_API_KEY":\s*"([^"]+)"`)
 
+// openLink opens the link serve printed and returns a client that has the
+// cookie, as the browser does, and the address of the UI without the token.
+func openLink(t *testing.T, link string) (client *http.Client, url string) {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client = &http.Client{Jar: jar, Timeout: 30 * time.Second}
+	resp, err := client.Get(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	url = resp.Request.URL.String()
+	if resp.StatusCode != http.StatusOK || strings.Contains(url, "token") {
+		t.Fatalf("the link gave %d at %s", resp.StatusCode, url)
+	}
+	return client, url
+}
+
 // uiKey returns the UI key the browser gets from env.js of the UI at url.
 // The key is new on every start and stored nowhere.
-func uiKey(t *testing.T, url string) string {
+func uiKey(t *testing.T, client *http.Client, url string) string {
 	t.Helper()
-	resp, err := http.Get(url + "env.js")
+	resp, err := client.Get(url + "env.js")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +319,7 @@ func uiKey(t *testing.T, url string) string {
 }
 
 func TestBrowserCommand(t *testing.T) {
-	const url = "http://127.0.0.1:1234/"
+	const url = "http://127.0.0.1:1234/?token=ab12"
 	tests := map[string][]string{
 		"darwin":  {"open", url},
 		"linux":   {"xdg-open", url},

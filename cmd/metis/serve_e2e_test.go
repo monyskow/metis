@@ -23,7 +23,7 @@ import (
 	"github.com/monyskow/metis/internal/ui"
 )
 
-var urlRE = regexp.MustCompile(`http://127\.0\.0\.1:(\d+)/`)
+var urlRE = regexp.MustCompile(`http://127\.0\.0\.1:(\d+)/\?token=[0-9a-f]{64}`)
 
 // e2eBinary builds metis for the end-to-end tests and returns it and the
 // tool folder. It skips without METIS_HOME pointing at a folder from
@@ -51,7 +51,9 @@ func e2eBinary(t *testing.T) (bin, home string) {
 // e2eServe is metis serve running as a subprocess.
 type e2eServe struct {
 	cmd    *exec.Cmd
-	url    string
+	link   string       // as printed, with the token
+	url    string       // without the token
+	client *http.Client // has the cookie from the link
 	banner string
 	stderr *strings.Builder
 	done   chan error
@@ -90,7 +92,8 @@ func startE2E(t *testing.T, bin, home, dir, tmp string, args ...string) *e2eServ
 	}()
 	select {
 	case s.banner = <-found:
-		s.url = urlRE.FindString(s.banner)
+		s.link = urlRE.FindString(s.banner)
+		s.client, s.url = openLink(t, s.link)
 	case err := <-s.done:
 		t.Fatalf("metis serve exited: %v\n%s", err, s.stderr)
 	case <-time.After(time.Minute):
@@ -101,7 +104,7 @@ func startE2E(t *testing.T, bin, home, dir, tmp string, args ...string) *e2eServ
 
 func (s *e2eServe) get(t *testing.T, path string) (int, string) {
 	t.Helper()
-	resp, err := http.Get(s.url + path)
+	resp, err := s.client.Get(s.url + path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,9 +118,9 @@ func (s *e2eServe) get(t *testing.T, path string) (int, string) {
 func (s *e2eServe) query(t *testing.T, sql string) string {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPost, s.url+"api/", strings.NewReader(sql))
-	req.Header.Set(server.APIKeyHeader, uiKey(t, s.url))
+	req.Header.Set(server.APIKeyHeader, uiKey(t, s.client, s.url))
 	req.Header.Set("format", "JSONCompact")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +193,27 @@ func TestServeEndToEnd(t *testing.T) {
 	if b := s.query(t, "SELECT 6 * 7 AS answer"); !strings.Contains(b, "42") {
 		t.Errorf("query: %s", b)
 	}
+	// Another local program, without the link.
+	key := uiKey(t, s.client, s.url)
+	for _, path := range []string{"", "env.js", "api/", "?token=wrong"} {
+		req, _ := http.NewRequest(http.MethodGet, s.url+path, nil)
+		req.Header.Set(server.APIKeyHeader, key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || strings.Contains(string(b), key) {
+			t.Errorf("GET /%s without the token: %d %.200s", path, resp.StatusCode, b)
+		}
+	}
+	// The link still works, for another browser.
+	openLink(t, s.link)
 	s.stop(t)
+	if token := s.link[strings.Index(s.link, "=")+1:]; strings.Contains(s.stderr.String(), token) {
+		t.Errorf("stderr shows the token:\n%s", s.stderr)
+	}
 }
 
 // "metis" alone in an empty folder serves it: no sources.sql, an in-memory

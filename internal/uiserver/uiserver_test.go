@@ -125,6 +125,7 @@ func (f *fixture) do(t *testing.T, method, path, body string, opts ...reqOpt) (*
 	for _, o := range opts {
 		o(req)
 	}
+	addToken(f.h, req)
 	resp, err := f.ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +314,7 @@ func TestManifest(t *testing.T) {
 
 func TestBlockedRouteRedirect(t *testing.T) {
 	f := setup(t, Options{}, nil)
-	client := *f.ts.Client()
+	client := http.Client{Transport: tokenTransport{f.h}}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for _, tc := range []struct {
 		method, path string
@@ -752,6 +753,7 @@ func TestProxyCancel(t *testing.T) {
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "POST", f.ts.URL+"/api/", strings.NewReader("SELECT 1"))
 	req.Header.Set(server.APIKeyHeader, "k")
+	addToken(f.h, req)
 	if resp, err := f.ts.Client().Do(req); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("request did not fail")
@@ -866,6 +868,7 @@ func TestCapMidStream(t *testing.T) {
 	})
 	req, _ := http.NewRequest("POST", f.ts.URL+"/api/?n=5000", nil)
 	req.Header.Set(server.APIKeyHeader, "k")
+	addToken(f.h, req)
 	resp, err := f.ts.Client().Do(req)
 	if err == nil {
 		b, rerr := io.ReadAll(resp.Body)
@@ -925,6 +928,7 @@ func TestOwnTitleAndManifest(t *testing.T) {
 	get := func(path string) (*httptest.ResponseRecorder, string) {
 		req := httptest.NewRequest("GET", path, nil)
 		req.Host = "127.0.0.1:8080"
+		addToken(h, req)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec, rec.Body.String()

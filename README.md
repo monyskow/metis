@@ -537,6 +537,18 @@ when the workspace has one, serves
 [Duck-UI](https://github.com/caioricciuti/duck-ui) on `127.0.0.1` and opens
 the browser. Everything is offline: the UI is inside the `metis` binary.
 
+The UI opens only with the link serve prints, which ends in a random token:
+
+```
+ui         http://127.0.0.1:8080/?token=3f9c...
+```
+
+The link works any number of times until serve stops, and the next start
+prints a new one. The browser then keeps a cookie, so a reload, a second tab
+and a restart of DuckDB with `r` work without the token in the address bar.
+The address alone, for example an old bookmark, shows a text that asks for
+the link.
+
 | Flag | Meaning |
 |---|---|
 | `-w <dir>` | Workspace folder; default the current folder. It must exist. |
@@ -580,8 +592,8 @@ the browser. Everything is offline: the UI is inside the `metis` binary.
   terminal to restart DuckDB: the running query ends, `sources.sql`, the
   `-sql` and the `-sql-after` files run again, an in-memory database starts empty, temp
   tables and `SET` settings are lost.
-- The UI key is new on every start: after restarting metis (not only the
-  engine), reload the browser tab.
+- After restarting metis (not only the engine), open the new link: tabs from
+  before no longer work, and once the link was opened they need a reload.
 - metis watches how much memory DuckDB uses, a few times a second. A
   query can make it grow by several GB per second (the HTTP server builds
   the whole result in memory, outside `memory_limit`), which on macOS
@@ -691,17 +703,31 @@ ssh -L 8080:127.0.0.1:8080 server    # then, on the server:
 metis serve -w my-workspace -no-open -port 8080
 ```
 
-Open <http://127.0.0.1:8080> on your machine. The local port may differ
-from the server's (`-L 9000:127.0.0.1:8080` and http://127.0.0.1:9000):
-the UI takes its address from the browser's request.
+Open the link metis prints on the server in the browser on your machine. The
+local port may differ from the server's: with `-L 9000:127.0.0.1:8080`,
+change `8080` in the link to `9000`. The UI takes its address from the
+browser's request.
 
-**Do not run `metis serve` on a machine you share with people you do not
-trust.** `127.0.0.1` keeps the network out, not other users logged on to
-the same machine. Any of them can open the UI while it runs, and then run
-SQL as you: read your files and query the databases you attached. The UI
-key does not stop them, because metis hands it to every local program that
-asks. The same holds for the machine an SSH tunnel starts from. Stop
-metis when you are done; `metis run` opens no port.
+### On a machine you share
+
+Other users logged on to the same machine can reach the port, but without
+the link they get neither the UI nor DuckDB behind it. The same holds for
+the machine an SSH tunnel starts from. **Keep the link to yourself: whoever
+has it can run SQL as you**, so read your files and query the databases you
+attached. What the link does not cover:
+
+- When metis opens the browser, it passes the link as a command argument.
+  Other users can see it in the process list for a moment, and on Linux for
+  as long as the browser runs if metis started it. With `-no-open` this does
+  not happen: open the printed link yourself.
+- Browsers send cookies to every port of a host. If you open a page that
+  another user serves on `127.0.0.1` of the same machine, that user gets the
+  cookie and can use your UI until serve stops.
+- If you write serve's output to a file, the link is in it.
+- Administrators, and other programs that run as you, can read your files
+  anyway.
+
+Stop metis when you are done; `metis run` opens no port.
 
 ## Development
 

@@ -5,6 +5,9 @@
 // A few files of metis's own under /metis/ (static/) and its own
 // /databases/manifest.json adapt Duck-UI to that, and metis's icons stand
 // in for Duck-UI's favicon and app icons.
+//
+// Only a browser that opened Handler.Link, which carries a random token, is
+// served: the link sets a cookie, and requests without it get 403.
 package uiserver
 
 import (
@@ -109,9 +112,9 @@ var ownTypes = map[string]string{
 // out of reach. env.js
 // is the one page script metis writes. It is a classic script at the end of
 // <body>, so it runs before the deferred app module reads the URL or
-// renders, and it is a same-origin file, so the CSP needs no change. It also runs when Duck-UI's service
-// worker answers the page from its cache, which the redirect in serveStatic
-// never sees.
+// renders, and it is a same-origin file, so the CSP needs no change. It also
+// covers changes of the URL inside the page, which the redirect in
+// serveStatic never sees.
 //
 // The first-run script is written with document.write: a script added to
 // the DOM runs whenever it arrives, maybe after Duck-UI has looked for
@@ -219,6 +222,7 @@ type Handler struct {
 	eng     Engine
 	name    string
 	key     string
+	token   string // the link's token, also the cookie's value
 	max     int64
 	maxRows int64
 	proxy   *httputil.ReverseProxy
@@ -257,6 +261,10 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 		}
 		opt.Key = k
 	}
+	token, err := server.NewToken()
+	if err != nil {
+		return nil, fmt.Errorf("link token: %w", err)
+	}
 	if opt.Log == nil {
 		opt.Log = io.Discard
 	}
@@ -268,6 +276,7 @@ func New(ui fs.FS, eng Engine, opt Options) (*Handler, error) {
 		eng:     eng,
 		name:    opt.ConnectionName,
 		key:     opt.Key,
+		token:   token,
 		max:     opt.MaxResponseBytes,
 		maxRows: opt.MaxRows,
 		logger:  log.New(opt.Log, "metis ui: ", log.LstdFlags),
@@ -306,6 +315,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Path
+	if isLink(r) {
+		h.serveLink(w, r)
+		return
+	}
+	// Before the routes, so that a route added later is covered too.
+	if !h.isPublic(p) && !h.hasToken(r) {
+		textError(w, http.StatusForbidden, openTheLink)
+		return
+	}
 	switch {
 	case p == ManifestPath:
 		h.serveManifest(w, r)
@@ -318,7 +336,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/api" || strings.HasPrefix(p, APIPrefix):
 		h.serveAPI(w, r)
 	case strings.HasPrefix(p, OwnPrefix):
-		h.serveOwn(w, r)
+		h.serveOwn(w, r, strings.TrimPrefix(path.Clean(p), OwnPrefix))
+	case p == workerPath:
+		h.serveOwn(w, r, strings.TrimPrefix(workerPath, "/"))
 	case h.icons[p].data != nil:
 		h.serveIcon(w, r, h.icons[p])
 	case p == appManifestPath && h.pages[p].data != nil:
@@ -341,7 +361,7 @@ func loopbackHost(hostport string) bool {
 
 // sameOrigin rejects requests that a browser marks as coming from another
 // site. Clients that send no Sec-Fetch-Site header (curl, old browsers) pass;
-// the UI key still guards /api/.
+// the cookie and, on /api/, the UI key still guard those.
 func sameOrigin(r *http.Request) bool {
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "", "same-origin", "none":
@@ -357,16 +377,12 @@ func (h *Handler) serveEnv(w http.ResponseWriter, r *http.Request) {
 		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
 		return
 	}
-	port := "80"
-	if _, p, err := net.SplitHostPort(r.Host); err == nil && p != "" {
-		port = p
-	}
 	env, err := json.Marshal(map[string]any{
 		"DUCK_UI_EXTERNAL_CONNECTION_NAME": h.name,
 		// The host the browser used, so an SSH tunnel on another local port
 		// works. Duck-UI needs the scheme, or it prefixes https://.
 		"DUCK_UI_EXTERNAL_HOST":       "http://" + r.Host + strings.TrimSuffix(APIPrefix, "/"),
-		"DUCK_UI_EXTERNAL_PORT":       port,
+		"DUCK_UI_EXTERNAL_PORT":       browserPort(r),
 		"DUCK_UI_EXTERNAL_API_KEY":    h.key,
 		"DUCK_UI_DUCKDB_WASM_USE_CDN": false,
 		"DUCK_UI_STUN_URLS":           "",
@@ -394,15 +410,14 @@ func (h *Handler) serveManifest(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, manifest)
 }
 
-// serveOwn serves metis's own files from static/ under OwnPrefix.
-func (h *Handler) serveOwn(w http.ResponseWriter, r *http.Request) {
+// serveOwn serves metis's own file static/<name>.
+func (h *Handler) serveOwn(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		textError(w, http.StatusMethodNotAllowed, "metis: method not allowed")
 		return
 	}
-	name, ok := strings.CutPrefix(path.Clean(r.URL.Path), OwnPrefix)
 	ctype := ownTypes[path.Ext(name)]
-	if !ok || ctype == "" {
+	if ctype == "" {
 		http.NotFound(w, r)
 		return
 	}

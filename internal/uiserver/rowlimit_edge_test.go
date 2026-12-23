@@ -31,6 +31,7 @@ func realProxy(t *testing.T, s *server.Server, opt Options) func(sql string) (in
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/", strings.NewReader(sql))
 		req.Header.Set(server.APIKeyHeader, h.Key())
 		req.Header.Set("format", "JSONCompact")
+		addToken(h, req)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Error(err)

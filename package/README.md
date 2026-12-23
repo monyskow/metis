@@ -14,6 +14,10 @@ Go to the folder with your data (the workspace) and start metis. It opens
 the SQL UI in your browser, on an in-memory database. Relative paths in SQL,
 such as `FROM 'data/x.parquet'`, start in that folder. CTRL+C stops it.
 
+The UI opens only with the link metis prints, for example
+`http://127.0.0.1:8080/?token=3f9c...`. The link works until metis stops; the
+next start prints a new one. A bookmark to the address alone does not open it.
+
 | Windows | Linux / macOS |
 |---|---|
 | `cd C:\my-data` | `cd ~/my-data` |
@@ -25,9 +29,13 @@ write there are lost when you replace the tool with a new version.
 
 Useful flags: `-port 8080` (fixed UI port), `-no-open` (do not open the
 browser), `-db file.duckdb` (use a database file instead of memory).
-On a server the UI listens on 127.0.0.1 only; reach it through an SSH tunnel.
-Other users logged on to the same machine can open the UI too and run SQL as
-you, so do not start it on a machine you share with people you do not trust.
+On a server the UI listens on 127.0.0.1 only; reach it through an SSH tunnel
+and open the printed link on your machine.
+
+Whoever has the link can run SQL as you, so keep it to yourself. On a machine
+you share, start metis with `-no-open` and open the link yourself: otherwise
+other users may see it in the process list. While metis runs, do not open
+pages other users serve on `127.0.0.1` there: they would get your access.
 
 ## Run scripts without the UI
 

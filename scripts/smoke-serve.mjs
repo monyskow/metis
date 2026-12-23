@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The serve part of scripts/smoke.sh: run `metis serve -no-open` from a
 // distribution on a workspace where examples/shop has run, with the serve
-// flags given after the workspace (for example -db FILE), load the UI page,
+// flags given after the workspace (for example -db FILE), check that the UI
+// answers 403 without the token of the printed link, load the UI page,
 // run a query through the HTTP API the UI uses, check that SQL through it
 // cannot undo the extension lock-down (#58), check that serve started no
 // program other than the bundled duckdb, then stop serve. serve's output is
@@ -20,7 +21,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { SetupError } from "./lib/proc.mjs";
-import { findDist, startServe, stopServe, uiKey } from "./lib/serve.mjs";
+import { findDist, openLink, startServe, stopServe, uiKey } from "./lib/serve.mjs";
 
 class CheckError extends Error {}
 const check = (ok, msg) => {
@@ -134,15 +135,21 @@ async function main(distArg, ws, extra) {
     const url = await serve.waitURL(60_000);
     console.log(`serve is at ${url}`);
 
-    const page = await request(url);
+    for (const path of ["", "env.js", "api/", "?token=wrong"]) {
+      const r = await request(`${url}${path}`);
+      check(r.status === 403 && r.body.includes("printed in the terminal"), `GET /${path} without the token gave ${r.status}: ${r.body}`);
+    }
+    const cookie = await openLink(serve.link);
+
+    const page = await request(url, { headers: { cookie } });
     check(page.status === 200 && /<html/i.test(page.body), `GET / gave ${page.status}, not the UI page`);
 
     // On the source sources.sql attaches, so the engine and the workspace
     // are both in the answer.
-    const key = await uiKey(url);
+    const key = await uiKey(url, cookie);
     const q = await request(`${url}api/`, {
       method: "POST",
-      headers: { "X-API-Key": key, format: "JSONCompact" },
+      headers: { cookie, "X-API-Key": key, format: "JSONCompact" },
       body: "SELECT count(*) AS n FROM shop.orders",
     });
     console.log(`query: ${q.body}`);
@@ -158,7 +165,7 @@ async function main(distArg, ws, extra) {
     await checkLockedDown(dist, ws, (sql) =>
       request(`${url}api/`, {
         method: "POST",
-        headers: { "X-API-Key": key, format: "JSONCompact" },
+        headers: { cookie, "X-API-Key": key, format: "JSONCompact" },
         body: sql,
       }),
     );

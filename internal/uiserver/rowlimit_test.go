@@ -234,6 +234,7 @@ func TestRowLimitCancel(t *testing.T) {
 	req, _ := http.NewRequestWithContext(ctx, "POST", f.ts.URL+"/api/", strings.NewReader("SELECT 1"))
 	req.Header.Set(server.APIKeyHeader, "k")
 	req.Header.Set("format", "JSONCompact")
+	addToken(f.h, req)
 	if resp, err := f.ts.Client().Do(req); err == nil {
 		_ = resp.Body.Close()
 		t.Fatal("request did not fail")
