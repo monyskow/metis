@@ -69,6 +69,7 @@ func TestRealProxy(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/", strings.NewReader(sql))
 		req.Header.Set(server.APIKeyHeader, key)
 		req.Header.Set("format", "JSONCompact")
+		addToken(h, req)
 		resp, err := http.DefaultClient.Do(req) // keeps alive towards the proxy, like a browser
 		if err != nil {
 			t.Fatal(err)
@@ -151,7 +152,7 @@ func TestRealHoldUI(t *testing.T) {
 		h.ServeHTTP(w, r)
 	})}
 	go func() { _ = srv.Serve(l) }()
-	t.Logf("UI on http://%s/ for %d s, engine %s", l.Addr(), secs, s.URL())
+	t.Logf("UI on %s for %d s, engine %s", h.Link(l.Addr().String()), secs, s.URL())
 	time.Sleep(time.Duration(secs) * time.Second)
 	_ = srv.Close()
 }

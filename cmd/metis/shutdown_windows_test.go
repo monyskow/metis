@@ -57,20 +57,21 @@ func TestWindowsShutdown(t *testing.T) {
 		}
 		ws := newWorkspace(t)
 		m := startMetis(t, bin, home, nil, "serve", "-w", ws, "-no-open")
-		var url string
+		var link string
 		select {
-		case url = <-m.match(serveURL.FindString):
+		case link = <-m.match(serveURL.FindString):
 		case err := <-m.done:
 			t.Fatalf("metis serve exited: %v\n%s", err, m.stderr())
 		case <-time.After(2 * time.Minute):
 			t.Fatalf("no URL in output\n%s", m.stderr())
 		}
 
-		key := uiKey(t, url)
+		client, url := openLink(t, link)
+		key := uiKey(t, client, url)
 		req, _ := http.NewRequest(http.MethodPost, url+"api/", strings.NewReader("SELECT 6 * 7 AS answer"))
 		req.Header.Set(server.APIKeyHeader, key)
 		req.Header.Set("format", "JSONCompact")
-		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("query: %v\n%s", err, m.stderr())
 		}
@@ -290,8 +291,8 @@ func typeKeys(t *testing.T, conin *os.File, s string) {
 	}
 }
 
-// serveURL is the UI address in the banner of metis serve.
-var serveURL = regexp.MustCompile(`http://127\.0\.0\.1:[0-9]+/`)
+// serveURL is the link in the banner of metis serve.
+var serveURL = regexp.MustCompile(`http://127\.0\.0\.1:[0-9]+/\?token=[0-9a-f]{64}`)
 
 var allocConsole = windows.NewLazySystemDLL("kernel32.dll").NewProc("AllocConsole")
 

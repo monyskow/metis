@@ -5,6 +5,9 @@
 // drives the UI in headless Chrome over the DevTools protocol (load, create a
 // profile metis creates, run a query, see the result, open a notebook), then stops serve
 // with SIGTERM and expects a clean exit. Fails on:
+//   - a UI that opens at the bare address before the link with the token was
+//     opened, a token left in the address bar after it, or a reload or a
+//     second tab that does not work without the token (#180);
 //   - a way to add a Python notebook cell left visible (the "add cell" menu
 //     item, a SQL cell's type badge that still takes clicks), or a Python
 //     cell that does not show metis's "Python cells do not work" message;
@@ -407,14 +410,16 @@ class UI extends Page {
     return super.click(at);
   }
 
-  async run(url) {
+  // run opens link, the address with the token; url is the one without it.
+  async run(link, url) {
+    await this.checkClosed(url);
     // The operating system prefers dark: a fresh profile must still be light.
     await this.cdp.send(
       "Emulation.setEmulatedMedia",
       { features: [{ name: "prefers-color-scheme", value: "dark" }] },
       this.sid,
     );
-    await this.cdp.send("Page.navigate", { url }, this.sid);
+    await this.cdp.send("Page.navigate", { url: link }, this.sid);
     await this.boot();
     const profileId = await this.checkProfiles();
     await this.checkSavedQueries(profileId, [SEEDED_QUERY]);
@@ -498,6 +503,23 @@ class UI extends Page {
     const current = JSON.stringify(`Switch connection, current: ${conn}`);
     await this.waitFor(`${conn} connection`, `e.getAttribute("aria-label") === ${current}`, 120_000);
     log(`connected to ${conn}`);
+    if (await this.eval(`location.href.includes("token")`)) throw new Error("UI: the token is still in the address bar");
+  }
+
+  // checkClosed fails unless the page at url, opened before the link, is
+  // metis's text that asks for the link.
+  async checkClosed(url) {
+    await this.cdp.send("Page.navigate", { url }, this.sid);
+    const want = "with the link metis serve printed in the terminal";
+    let text;
+    for (const deadline = Date.now() + 10_000; Date.now() < deadline; await sleep(100)) {
+      text = await this.eval("document.body?.innerText");
+      if (text?.includes(want)) {
+        log("the address without the token asks for the link");
+        return;
+      }
+    }
+    throw new Error(`UI: ${url} without the token does not ask for the link, it shows ${JSON.stringify(text?.slice(0, 200))}`);
   }
 
   // checkProfiles fails unless Duck-UI's storage holds exactly one profile,
@@ -761,9 +783,12 @@ async function check(opts, env, rec, proxyHits, failures) {
   await probePageProxy(env.cdp, browserContextId, proxyHits.page);
   const ui = new UI(env.cdp, await newPage(env.cdp, pages, "about:blank", browserContextId), rec);
   try {
-    await ui.run(url);
+    await ui.run(env.serve.link, url);
     log("query result shown");
     await ui.notebook();
+    log("opening a second tab without the token");
+    rec.pageLoads++;
+    await new UI(env.cdp, await newPage(env.cdp, pages, url, browserContextId), rec).boot();
   } catch (e) {
     failures.push(e.message);
     note("fail", e.message);

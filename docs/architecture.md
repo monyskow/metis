@@ -663,6 +663,21 @@ Scheduler or with redirected stdin it never waits.
      connections.
 3. Serve the embedded Duck-UI `dist/` on `127.0.0.1:<ui-port>` (package
    `internal/uiserver`), with:
+   - The link `http://127.0.0.1:<ui-port>/?token=<token>` (#180), which the
+     banner shows and the browser opens. `/` with the right token sets a
+     cookie and redirects to the same URL without `token`. Every request
+     without the cookie gets 403 and a text that asks for the link, before
+     any route is looked at; see the security model.
+   - `/sw.js`: metis's own service worker (`static/sw.js`) in place of
+     Duck-UI's. Duck-UI's answers every page load from its cache, so on a
+     fixed `-port` the browser would never send the link to metis, nor show
+     the text that asks for it. metis's has no fetch handler and caches
+     nothing. When it replaces Duck-UI's in a browser that used an earlier
+     metis on the same port, it deletes that worker's caches and reloads the
+     pages it controlled, about 3 s after the page opened (checked in
+     headless Chrome with v0.1.0). The cost: the page is no longer cached
+     for offline use, which is of no use without metis, and chunks come from
+     the browser's HTTP cache.
    - `/env.js` generated per session, replacing the empty one in the
      tarball: `window.env = {...}` with `DUCK_UI_EXTERNAL_CONNECTION_NAME =
      metis`, `DUCK_UI_EXTERNAL_HOST = http://<host>/api`,
@@ -726,7 +741,7 @@ Scheduler or with redirected stdin it never waits.
      - The route is `?page=live` (Duck-UI keeps the page in `?page=` and
        `&section=`, the invite in the fragment as `#live=<code>`). A page
        request with `page=live` gets a 302 to the same path without `page`
-       and `section`. Duck-UI's service worker answers navigations from
+       and `section`. Duck-UI's service worker answered navigations from
        its cache, so env.js also drops `page=live` and `live=` from the URL
        with `history.replaceState`, at start and on `popstate` and
        `hashchange` (its handlers run before Duck-UI's), and a direct or
@@ -761,8 +776,7 @@ Scheduler or with redirected stdin it never waits.
        Duck Brain", the result actions and the panel. metis answers that
        path itself with `{"databases":[],"ui":{"hideBrain":true}}`
        (`no-store`); the bundle's copy attaches no database either. Duck-UI
-       reads it once at start, and its service worker neither precaches
-       nor caches it.
+       reads it once at start.
      - `hideBrain` leaves Settings > AI (`?page=settings&section=ai`). A
        page request for it gets a 302 to `?page=settings` (the first
        section, Profile), and env.js drops `section=ai` from the URL at
@@ -876,9 +890,7 @@ Scheduler or with redirected stdin it never waits.
        `docs/logo`, which `TestStaticLogoMatchesDocs` keeps equal.
      `TestBundleLogo` fails when a Duck-UI bump renames or moves the icon
      files, the index.html link, the manifest icons, the img component, its
-     size classes, the header's logo or the dark class. Limits: a browser
-     whose Duck-UI service worker precached the bundle's icons on the same
-     origin (a fixed `-port`) keeps them until the worker updates.
+     size classes, the header's logo or the dark class.
    - metis name (#167). The page `<title>` and the manifest's `name` and
      `short_name` say `metis`. `title.go` rewrites the bundle's
      `index.html` (the text of its one `<title>`) and
@@ -971,7 +983,7 @@ Scheduler or with redirected stdin it never waits.
    |---|---|
    | `default-src 'self'` | Everything else (manifest, service worker scope) from the bundle only |
    | `script-src 'self' 'wasm-unsafe-eval'` | Bundle scripts. `wasm-unsafe-eval` lets the in-browser DuckDB-WASM compile; without it the UI hangs at "Initializing DuckDB..." and never runs a query, even against httpserver. It does not allow JS `eval` |
-   | `worker-src 'self'` | DuckDB-WASM workers and the service worker `sw.js` are bundle files. Duck-UI makes `blob:` workers only for CDN worker URLs, which metis disables |
+   | `worker-src 'self'` | DuckDB-WASM workers are bundle files, the service worker `sw.js` is metis's. Duck-UI makes `blob:` workers only for CDN worker URLs, which metis disables |
    | `style-src 'self' 'unsafe-inline'` | Svelte and CodeMirror set inline styles |
    | `img-src 'self' data: blob:` | Icons, chart exports |
    | `font-src 'self' data:` | Inter and JetBrains Mono ship in `fonts/` |
@@ -993,8 +1005,7 @@ Scheduler or with redirected stdin it never waits.
    and on Duck-UI's "[DuckDB] Failed to install" warning.
    DuckLake and Excel do not work in the in-browser engine, as before;
    Excel works through `/api/`. The patched chunks keep their upstream
-   names, which `assets/` serves as immutable and Duck-UI's service worker
-   caches first, so a browser that loaded an unpatched build of the same
+   names, which `assets/` serves as immutable, so a browser that loaded an unpatched build of the same
    Duck-UI version on the same origin (a fixed `-port`) keeps the old code.
    No release shipped Duck-UI v2.6.1 unpatched; a later change to the patch
    on an unchanged Duck-UI version would need new chunk names. One `script-src`
@@ -1003,9 +1014,7 @@ Scheduler or with redirected stdin it never waits.
    `/databases/manifest.json` is metis's own (Duck Brain off, above).
 
    What the UI loads at start in httpserver mode: all bundle chunks, the
-   fonts, `sw.js` and `workbox-*.js` (Duck-UI registers a service worker,
-   which precaches the small top-level files and caches `env.js`
-   network-first), and the DuckDB-WASM build: `duckdb-base-*.wasm`
+   fonts, `sw.js` (metis's, above) and the DuckDB-WASM build: `duckdb-base-*.wasm`
    (about 34 MB) and its worker. The WASM engine always boots, because the
    in-browser connection is always in Duck-UI's list.
 
@@ -1017,8 +1026,7 @@ Scheduler or with redirected stdin it never waits.
    released (the binary is about 61 MB) and fails unless it finds exactly
    one `base` wasm and worker behind their URL stubs, so a Duck-UI bump
    that changes the layout does not ship a broken bundle;
-   `TestBundleDuckDBWASM` checks the embedded bundle the same way. The
-   service worker does not precache the build.
+   `TestBundleDuckDBWASM` checks the embedded bundle the same way.
    The UI port is taken before the engine starts, so a busy `-port` fails
    at once. The HTTP server has a header timeout but no write timeout: a
    long query is legitimate.
@@ -1113,7 +1121,7 @@ Scheduler or with redirected stdin it never waits.
    Before a restart metis prints the memory and the limit, the `/api/`
    queries in flight (oldest first, at most 3, one line of 200
    characters each, non-printable characters shown as `?`; the proxy
-   records them only after the origin and UI key checks,
+   records them only after the token, origin and UI key checks,
    `internal/uiserver/inflight.go`), that in-memory tables, temp tables
    and `SET` settings are lost, and to write big results with `COPY TO`.
    The UI is not changed: the request ends with the usual 502 "the DuckDB
@@ -1717,18 +1725,49 @@ for osx_amd64 and windows_arm64 (checked 2026-11-23).
 
 ## Security model
 
-Threat: a web page open in the same browser posts to the local API and
-runs SQL with filesystem access.
+Threats: a web page open in the same browser posts to the local API and
+runs SQL with filesystem access; another user of the same machine connects to
+the port and does the same.
 
-- Bind loopback only. This does not keep out other users of the same
-  machine: `env.js` hands the UI key to any local client (a request without
-  `Sec-Fetch-Site` passes), which can then run SQL as the user running
-  metis. The README warns about shared machines.
+- Bind loopback only. This keeps the network out, not other users of the
+  same machine.
+- A random link token (#180, 32 bytes from crypto/rand), new on every start
+  of `metis serve`, stored nowhere and compared in constant time. Before it,
+  up to v0.1.0, any local client got the UI key from `env.js`. Everything
+  answers 403 without the token, also a route added later, except `/sw.js`,
+  the web app manifest and the icons: they hold no secret, and the browser
+  asks for them without cookies or before the link was opened.
+  - The link is valid until serve stops, not one-time, and no flag turns the
+    token off (owner's decision in #180).
+  - `/?token=...` is the only place that takes the token. It sets a session
+    cookie, `HttpOnly` and `SameSite=Lax`, and redirects, so the token leaves
+    the address bar. `Lax`, not `Strict`: a link opened from another page
+    (a terminal in the browser) would lose a `Strict` cookie on the redirect.
+    `env.js` and `/api/` have checks of their own against other sites, below.
+  - The cookie is named `metis-<port>`, after the port in the Host header.
+    Browsers share cookies between all ports of a host, so one name would let
+    two serves log each other out. The browser's port, not metis's: two SSH
+    tunnels may lead to the same port on two servers.
+  - The proxy drops the cookie, so the engine never sees the token. The banner,
+    on stdout, is the only output with the link. Nothing on stderr has it,
+    also not the message that no browser could be opened, so
+    `metis serve 2>serve.log` keeps the token out of the log.
+- What the token does not cover, also in the README:
+  - `openBrowser` passes the link as a command argument, which other users
+    can read in the process list: for a moment, or on Linux for the life of a
+    browser that `xdg-open` started. A private file that redirects to the
+    link would avoid it, but a browser packaged as a snap (Ubuntu's default)
+    is expected not to see such a file under `/tmp` (not tested). `-no-open`
+    avoids it.
+  - Since cookies are shared by all ports, a page that another user serves on
+    the same loopback host gets the cookie when the user opens it in the same
+    browser. No cookie attribute limits a cookie to a port.
+  - Administrators and other programs of the same user.
 - Random per-session engine token; the engine requires it. It stays in
   metis: the `/api/` proxy drops any `X-API-Key`, `Authorization`,
   `Cookie`, `Origin` and `Referer` from the browser and sets `X-API-Key` to
   the engine token itself.
-- A second random UI key, which the browser gets in `env.js` and must
+- A random UI key besides it, which the browser gets in `env.js` and must
   send as `X-API-Key` to `/api/` (401 without a key). Duck-UI sends
   no key when `DUCK_UI_EXTERNAL_API_KEY` is empty, and then nothing would
   stop another site from making a form-style cross-origin `POST` to
@@ -1741,14 +1780,13 @@ runs SQL with filesystem access.
   (until #75 it was kept in `tmp/ui.key` in the workspace, so a tab
   survived a restart of metis; serve now writes nothing there). A tab
   keeps the key from the `env.js` it loaded, so after a restart of metis
-  (not of the engine, which keeps the UI key) its next query fails until
-  the page is reloaded (checked in headless Chrome). A wrong key (an
-  earlier metis session, another workspace on the same port) gets 403
-  with "this page belongs to an earlier metis session. Reload the page.",
-  which Duck-UI shows as is; it replaces the text of a 401 with
-  "Authentication failed - check your credentials". Scripts that query
-  `/api/` read the key from `env.js` as the browser does
-  (`scripts/lib/serve.mjs`).
+  (not of the engine, which keeps the UI key) its next query fails: with
+  the text that asks for the link, and once the new link was opened in the
+  same browser with "this page belongs to an earlier metis session. Reload
+  the page." (403, the key is wrong). Duck-UI shows the text of a 403 as is;
+  it replaces the text of a 401 with "Authentication failed - check your
+  credentials". Scripts that query `/api/` open the link and read the key
+  from `env.js` as the browser does (`scripts/lib/serve.mjs`).
 - `env.js` holds the UI key, so no other site may read it:
   `Cross-Origin-Resource-Policy: same-origin` stops `<script src>` from
   another origin, and requests marked `Sec-Fetch-Site: cross-site` or

@@ -47,7 +47,8 @@ const (
 const serveUsage = `Usage: metis [serve] [flags]
 
 Serves the Duck-UI on 127.0.0.1 with one DuckDB engine behind it and opens
-the browser. CTRL+C stops both. The engine starts on an in-memory database
+the browser. The UI opens only with the printed link, whose token is new on
+every start. CTRL+C stops both. The engine starts on an in-memory database
 unless -db names a file. It runs sources.sql (or sources.<env>.sql) first,
 when there is one, then each -sql file in order, again on every restart.
 Each -sql-after file runs once the engine's API is up, before the UI may
@@ -150,7 +151,8 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			fmt.Fprintf(stderr, "metis: found %s, not opened; use -db %s\n", p, p)
 		}
 	}
-	// A new UI key on every start: a tab opened before needs a reload.
+	// A new UI key and link token on every start: a tab opened before needs
+	// the new link.
 	ref := &engineRef{}
 	h, err := uiserver.New(uiFS(), ref, uiserver.Options{Log: stderr, MaxRows: *maxRows})
 	if err != nil {
@@ -243,19 +245,15 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	served := make(chan error, 1)
 	go func() { served <- hs.Serve(ln) }()
 
-	url := "http://" + ln.Addr().String() + "/"
+	link := h.Link(ln.Addr().String())
 	keys := readRestartKey(terminalStdin(), errw)
-	fmt.Fprintf(stdout, "\n%s\n", banner(ws.Root, sources, *db, sqlFiles, sqlAfterFiles, srv.TempDir(), memoryBanner(memLimit), url))
+	fmt.Fprintf(stdout, "\n%s\n", banner(ws.Root, sources, *db, sqlFiles, sqlAfterFiles, srv.TempDir(), memoryBanner(memLimit), link))
 	fmt.Fprintln(stdout, "Press CTRL+C to stop.")
 	if keys != nil {
 		fmt.Fprintln(stdout, "Type r and Enter to restart the engine, which cancels a running query.")
 	}
 	if !*noOpen {
-		go func() {
-			if err := openBrowser(url); err != nil {
-				fmt.Fprintf(errw, "metis: could not open a browser (%v); open %s yourself\n", err, url)
-			}
-		}()
+		go openBrowserOrAdvise(link, errw)
 	}
 
 	code = supervise(ctx, srv, served, died, keys, memoryAlerts{events: memory, over: memoryOver, running: h.RunningQueries}, errw)
@@ -279,7 +277,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 // banner is what serve prints once the UI is up, one "name  value" line
 // each. The ui line is what scripts look for (scripts/lib/serve.mjs).
-func banner(root, sources, db string, sql, sqlAfter []string, tmp, memory, url string) string {
+func banner(root, sources, db string, sql, sqlAfter []string, tmp, memory, link string) string {
 	if sources == "" {
 		sources = "none"
 	}
@@ -301,7 +299,7 @@ func banner(root, sources, db string, sql, sqlAfter []string, tmp, memory, url s
 	row("database", db)
 	row("temp", tmp)
 	row("memory", memory)
-	row("ui", url)
+	row("ui", link)
 	return b.String()
 }
 
@@ -738,8 +736,19 @@ func browserCommand(goos, url string) []string {
 	}
 }
 
+// openBrowserOrAdvise opens link in the default browser. When that fails it
+// says so on out without the link: stderr may go to a log file, and whoever
+// reads the token there can use the UI. The errors of os/exec name the
+// opener, never its arguments.
+func openBrowserOrAdvise(link string, out io.Writer) {
+	if err := openBrowser(link); err != nil {
+		fmt.Fprintf(out, "metis: could not open a browser (%v); open the link in the \"ui\" line yourself\n", err)
+	}
+}
+
 // openBrowser opens url in the default browser and returns when the opener
-// exits.
+// exits. The url is an argument of the opener, and on Linux often of the
+// browser too, so other users of the machine may read it in the process list.
 func openBrowser(url string) error {
 	c := browserCommand(runtime.GOOS, url)
 	// Stdout and Stderr stay nil: whatever the opener prints would land in

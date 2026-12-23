@@ -68,6 +68,7 @@ func TestRunningQueriesOnlyAfterChecks(t *testing.T) {
 		body := &spyBody{Reader: strings.NewReader("SELECT '\x1b[2J'")}
 		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/", body)
 		prepare(r)
+		addToken(f.h, r)
 		w := httptest.NewRecorder()
 		f.h.ServeHTTP(w, r)
 		if w.Code < 400 {
@@ -81,6 +82,11 @@ func TestRunningQueriesOnlyAfterChecks(t *testing.T) {
 	body := &spyBody{Reader: strings.NewReader("SELECT 1")}
 	r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/", body)
 	r.Header.Set(server.APIKeyHeader, "k")
+	f.h.ServeHTTP(httptest.NewRecorder(), r)
+	if body.read {
+		t.Error("request without the token: body read")
+	}
+	addToken(f.h, r)
 	f.h.ServeHTTP(httptest.NewRecorder(), r)
 	if !body.read {
 		t.Error("accepted request: body not read")

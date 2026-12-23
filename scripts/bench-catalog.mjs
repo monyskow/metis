@@ -444,7 +444,7 @@ async function measure(opts, env) {
   const left = () => Math.max(1000, deadline - Date.now());
   await cdp.send("Page.enable", {}, ui.sid);
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: watcher(opts.db) }, ui.sid);
-  await cdp.send("Page.navigate", { url: env.serve.url }, ui.sid);
+  await cdp.send("Page.navigate", { url: env.serve.link }, ui.sid);
   const name = `e.placeholder === "Your name"`;
   const card = `e.textContent.trim().startsWith("SQL query")`;
   await ui.waitFor("profile form or SQL card", `(${name}) || (${card})`, 60_000);
