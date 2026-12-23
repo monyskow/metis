@@ -153,8 +153,13 @@ run does a full load.
 - Stop and timeout first ask `metis run` to end (SIGTERM, on Windows
   CTRL+BREAK), so that it still writes its report, and kill it when it does not
   end within a few seconds.
+- A Windows service has no console, and CTRL+BREAK needs one. metis-automation
+  makes one console at its start, which nobody sees, and starts each `metis run`
+  in it, in a process group of its own, see [Windows service](#windows-service).
 - When metis-automation itself dies, its running tasks must die too. Otherwise a
   restart could start a second copy of the same task.
+- On Windows it puts itself into a job object with kill-on-close before it starts
+  the first task. Without one, its tasks run on after it is killed.
 - On macOS and Linux a kill (SIGKILL) must reach `metis run` and its DuckDB
   processes. SIGKILL of `metis run` alone leaves DuckDB running, see
   [Killing a publish](#killing-a-publish).
@@ -238,8 +243,75 @@ the server, three times per case and server.
   changes were all on the server, although the run was dead (3 of 3 on 2019).
   After SIGTERM none were (3 of 3).
 
-Not measured: Windows, a remote or busy SQL Server, Linux, several workspaces at
-once.
+Not measured: killing a publish on Windows, a remote or busy SQL Server, Linux,
+several workspaces at once.
+
+### Windows service
+
+Test of 2026-12-23 (issue #174) with `metis run` v0.1.0 (windows_amd64) on Windows
+11 Pro 26H2 ARM64, build 26300.10251, not in a domain. The amd64 programs ran
+under x64 emulation. A small Go service in session 0 started one or two `metis run`
+and stopped them in the middle of a long DuckDB statement. It was built once as a console
+program and once as a GUI program; neither had a console when it ran as a service.
+
+CTRL+BREAK is `GenerateConsoleCtrlEvent` with the process id of one `metis run`,
+which was started with `CREATE_NEW_PROCESS_GROUP`:
+
+| Console | Result |
+|---|---|
+| None: the service calls it directly | the call fails with "The handle is invalid", `metis run` runs on |
+| `AllocConsole` once at the start of the service; every `metis run` shares that console | works |
+| `CREATE_NO_WINDOW` gives each `metis run` a console of its own; the service calls `AttachConsole`, sends the event and calls `FreeConsole` | works |
+
+- "Works" means: exit code 130 within 51 ms, the log complete, the report with
+  status `cancelled`, the running script `cancelled`, the next one `skipped`, no
+  `duckdb.exe` left. The other `metis run` and the service ran on.
+- Both ways worked under LocalSystem and under a virtual account.
+- Sharing one console is the simpler way. A process has at most one console, so
+  with `AttachConsole` the service can stop only one task at a time.
+
+A hard kill of the service process (`TerminateProcess`, not a service stop):
+
+| Service | `metis run` and `duckdb.exe` |
+|---|---|
+| Without a job object | both still running after 5 s, when the test ended them |
+| In a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` | both gone within 71 ms; the log is there, no report |
+
+The service put itself into the job before it started `metis run`, so nothing can
+start outside it. The job that `metis run` makes for DuckDB nests in it, and
+CTRL+BREAK works the same inside it.
+
+#### Account and secrets
+
+A stored secret opens only for the account that ran `metis secret set`:
+
+| Stored by | Opens for | Does not open for (`metis run` exits 2) |
+|---|---|---|
+| the logged-in user | that user | LocalSystem, virtual account, second local account |
+| LocalSystem | LocalSystem, also in a process outside the service | the logged-in user, virtual account, second local account |
+| virtual account `NT SERVICE\<service>` | the same service, also after it was deleted and created again | the logged-in user, LocalSystem |
+| second local account | that account, in a new logon session | not tested |
+
+The reason is in `internal/secret/crypt_windows.go`: metis calls `CryptProtectData`
+without `CRYPTPROTECT_LOCAL_MACHINE`, so Windows encrypts with a key of the current
+account. LocalSystem is no exception.
+
+- So `metis secret set` must run under the account of the service. Nobody can log
+  in as LocalSystem or a virtual account. There the service itself can run
+  `metis secret set NAME` with the value on stdin; this worked for both.
+- `secrets.json` has one entry per name. When a person stores the same name again
+  under their own account, the service can no longer open it (from the code, not
+  tested).
+- An ordinary account needs the right "Log on as a service". Without it Windows
+  refused to start the service (error 1069, event 7041). The test did not grant the
+  right, so no service ran under an ordinary account. Its secret opened in a second
+  logon with the password, so a service with that password should open it too.
+- A virtual account needs no password and no extra right. It fits when the sources
+  use a stored password. For Windows authentication to a SQL Server on another
+  machine a domain account is the expected choice; that was not tested.
+
+Not measured: a domain account or a group managed service account, native amd64
+hardware, Windows Server, a restart of Windows, a changed password of the account.
 
 ## Not in version 1
 
@@ -251,13 +323,9 @@ once.
 
 ## Open points
 
-1. How metis-automation runs as a service on Windows, and whether CTRL+BREAK
-   reaches `metis run` there: a service has no console of its own.
-2. The account it runs under: on Windows a stored secret opens only for the user
-   who set it, so `metis secret set` must run under the same account.
-3. The memory of DuckDB processes running side by side: whether `max_running` is
+1. The memory of DuckDB processes running side by side: whether `max_running` is
    enough or a task needs its own limit.
-4. How a second program is packaged without making the metis zip depend on it.
+2. How a second program is packaged without making the metis zip depend on it.
 
 ## Order of work
 
