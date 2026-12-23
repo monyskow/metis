@@ -253,11 +253,7 @@ func cmdServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stdout, "Type r and Enter to restart the engine, which cancels a running query.")
 	}
 	if !*noOpen {
-		go func() {
-			if err := openBrowser(link); err != nil {
-				fmt.Fprintf(errw, "metis: could not open a browser (%v); open %s yourself\n", err, link)
-			}
-		}()
+		go openBrowserOrAdvise(link, errw)
 	}
 
 	code = supervise(ctx, srv, served, died, keys, memoryAlerts{events: memory, over: memoryOver, running: h.RunningQueries}, errw)
@@ -737,6 +733,16 @@ func browserCommand(goos, url string) []string {
 		return []string{"rundll32", "url.dll,FileProtocolHandler", url}
 	default:
 		return []string{"xdg-open", url}
+	}
+}
+
+// openBrowserOrAdvise opens link in the default browser. When that fails it
+// says so on out without the link: stderr may go to a log file, and whoever
+// reads the token there can use the UI. The errors of os/exec name the
+// opener, never its arguments.
+func openBrowserOrAdvise(link string, out io.Writer) {
+	if err := openBrowser(link); err != nil {
+		fmt.Fprintf(out, "metis: could not open a browser (%v); open the link in the \"ui\" line yourself\n", err)
 	}
 }
 

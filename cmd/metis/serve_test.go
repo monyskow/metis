@@ -333,6 +333,40 @@ func TestBrowserCommand(t *testing.T) {
 	}
 }
 
+// The message about a browser that does not open goes to stderr, which may be
+// a log file: it must not carry the link's token.
+func TestOpenBrowserFailureHidesLink(t *testing.T) {
+	const link = "http://127.0.0.1:1234/?token=ab12"
+	fail := func(t *testing.T, want string) {
+		t.Helper()
+		var out bytes.Buffer
+		openBrowserOrAdvise(link, &out)
+		if got := out.String(); !strings.Contains(got, "could not open a browser") || !strings.Contains(got, want) {
+			t.Errorf("message %q, want containing %q", got, want)
+		}
+		if got := out.String(); strings.Contains(got, "ab12") || strings.Contains(got, "127.0.0.1") {
+			t.Errorf("message shows the link: %q", got)
+		}
+	}
+	opener := browserCommand(runtime.GOOS, link)[0]
+	t.Run("no opener", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		fail(t, opener)
+	})
+	t.Run("opener fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("needs a shell script as the opener")
+		}
+		dir := t.TempDir()
+		script := "#!/bin/sh\necho \"cannot open $1\" >&2\nexit 3\n"
+		if err := os.WriteFile(filepath.Join(dir, opener), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		fail(t, "exit status 3")
+	})
+}
+
 func TestReadRestartKey(t *testing.T) {
 	if readRestartKey(nil, io.Discard) != nil {
 		t.Error("nil reader gives a channel")

@@ -723,7 +723,8 @@ attached. What the link does not cover:
 - Browsers send cookies to every port of a host. If you open a page that
   another user serves on `127.0.0.1` of the same machine, that user gets the
   cookie and can use your UI until serve stops.
-- If you write serve's output to a file, the link is in it.
+- If you write serve's standard output to a file, the link is in it.
+  Standard error does not have it.
 - Administrators, and other programs that run as you, can read your files
   anyway.
 

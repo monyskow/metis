@@ -1748,8 +1748,10 @@ the port and does the same.
     Browsers share cookies between all ports of a host, so one name would let
     two serves log each other out. The browser's port, not metis's: two SSH
     tunnels may lead to the same port on two servers.
-  - The proxy drops the cookie, so the engine never sees the token, and no
-    log line has it; the banner is the only output with the link.
+  - The proxy drops the cookie, so the engine never sees the token. The banner,
+    on stdout, is the only output with the link. Nothing on stderr has it,
+    also not the message that no browser could be opened, so
+    `metis serve 2>serve.log` keeps the token out of the log.
 - What the token does not cover, also in the README:
   - `openBrowser` passes the link as a command argument, which other users
     can read in the process list: for a moment, or on Linux for the life of a
