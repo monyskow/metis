@@ -695,6 +695,14 @@ Open <http://127.0.0.1:8080> on your machine. The local port may differ
 from the server's (`-L 9000:127.0.0.1:8080` and http://127.0.0.1:9000):
 the UI takes its address from the browser's request.
 
+**Do not run `metis serve` on a machine you share with people you do not
+trust.** `127.0.0.1` keeps the network out, not other users logged on to
+the same machine. Any of them can open the UI while it runs, and then run
+SQL as you: read your files and query the databases you attached. The UI
+key does not stop them, because metis hands it to every local program that
+asks. The same holds for the machine an SSH tunnel starts from. Stop
+metis when you are done; `metis run` opens no port.
+
 ## Development
 
 `metis` finds DuckDB next to its own binary. During development point it at
