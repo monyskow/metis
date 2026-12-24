@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,6 +21,10 @@ const (
 	// memory when a script prints a very long line.
 	outputTailSize = 4096
 
+	// outputHeadSize is enough for the first line of metis run up to the id of
+	// the run, and for warnings before it.
+	outputHeadSize = 4096
+
 	// outputBacklog is how many lines wait for an output that is blocked. More
 	// are dropped and counted.
 	outputBacklog = 1000
@@ -30,11 +35,17 @@ const (
 	timeLayout = "2006-01-02 15:04:05"
 )
 
+// runLine is the first line of a run that has a log, see "Stable interface" in
+// docs/architecture.md. Lines of a script start with its name instead.
+var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6}(?:-\d+)?) in `)
+
 // RunWorkspace runs the tasks of a workspace at their planned times with the
 // given metis program until ctx is cancelled. It then stops the running tasks
 // and returns after they have ended. Every start and every result is one line
-// on out. The tasks do not wait for out: when it is blocked for long, lines are
-// dropped and a later line says how many.
+// on out, and every ended run is an entry in the history of the workspace. The
+// tasks do not wait for out: when it is blocked for long, lines are dropped and
+// a later line says how many. They do not wait for the history either: when it
+// cannot be written, a line warns.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, out io.Writer) {
 	lines := newLineWriter(out, time.Now, time.Local)
 	defer lines.close()
@@ -49,6 +60,10 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		now:   time.Now,
 		zone:  time.Local,
 		lines: lines,
+		history: newHistoryWriter(func(run recordedRun) error {
+			run.entry.addFiles(ws.Path, run.runID)
+			return appendHistory(ws.Path, run.entry)
+		}),
 		ended: make(chan endedRun),
 	}
 	s.runTasks(ctx, tasks)
@@ -60,9 +75,10 @@ type scheduler struct {
 	run func(ctx context.Context, task Task, output io.Writer) (metisrun.Result, error)
 	// now is the clock of the server, which can be set at any moment. Waits
 	// that do not depend on it use time.Now, which also has a monotonic clock.
-	now   func() time.Time
-	zone  *time.Location
-	lines *lineWriter
+	now     func() time.Time
+	zone    *time.Location
+	lines   *lineWriter
+	history *historyWriter
 
 	tasks   []*scheduledTask
 	queue   []*scheduledTask // first in, first out
@@ -88,6 +104,8 @@ type scheduledTask struct {
 	// the time at which the task was planned from scratch.
 	plannedFrom time.Time
 	next        time.Time
+	// planned is the planned time of the current or last run and its retries.
+	planned time.Time
 	// retry is the number of the current or waiting retry, 0 for a planned run.
 	retry   int
 	retryAt time.Time
@@ -101,8 +119,11 @@ type endedRun struct {
 	result   metisrun.Result
 	err      error
 	lastLine string
+	runID    string // names the log and the report, "" when there are none
 }
 
+// runTasks runs the tasks until ctx is cancelled, and returns when they have
+// ended and the history is written.
 func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 	start := s.now().Round(0)
 	for _, task := range tasks {
@@ -120,6 +141,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		select {
 		case <-ctx.Done():
 		case <-timer.C:
+		case warning := <-s.history.warnings:
+			s.lines.print(warning)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -134,6 +157,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 	for s.running > 0 {
 		s.finish(<-s.ended, true)
 	}
+	s.history.close(s.lines.print)
 }
 
 // queueDue puts every task whose planned time or retry has come into the queue.
@@ -168,10 +192,11 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 	case phaseQueued:
 		if task.retry == 0 {
 			task.skipped++
+			return
 		}
-		task.retry = 0
+		task.planned, task.retry = task.plannedFrom, 0
 	default:
-		task.retry = 0
+		task.planned, task.retry = task.plannedFrom, 0
 		s.enqueue(task)
 	}
 }
@@ -215,18 +240,19 @@ func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
 	task.phase = phaseRunning
 	s.running++
 	go func() {
-		output := &outputTail{}
+		output := &runOutput{}
 		result, err := s.run(ctx, task.Task, output)
-		s.ended <- endedRun{task: task, result: result, err: err, lastLine: output.lastLine()}
+		s.ended <- endedRun{task: task, result: result, err: err, lastLine: output.lastLine(), runID: output.runID()}
 	}()
 }
 
-// finish prints the result of a run and plans its retry. When stopping is
-// true, nothing starts any more, so there is no retry.
+// finish prints the result of a run, records it in the history and plans its
+// retry. When stopping is true, nothing starts any more, so there is no retry.
 func (s *scheduler) finish(run endedRun, stopping bool) {
 	task := run.task
 	task.phase = phaseIdle
 	s.running--
+	recordErr := s.history.add(recordedRun{entry: s.historyEntry(run), runID: run.runID})
 
 	text := run.describe()
 	if task.skipped > 0 {
@@ -243,6 +269,25 @@ func (s *scheduler) finish(run endedRun, stopping bool) {
 		text += ", last line: " + run.lastLine
 	}
 	s.print(task, text)
+	if recordErr != nil {
+		s.lines.print(notInHistory(task.Name, recordErr))
+	}
+}
+
+// historyEntry must be called before the next retry is planned.
+func (s *scheduler) historyEntry(run endedRun) HistoryEntry {
+	entry := HistoryEntry{
+		Task: run.task.Name, Planned: run.task.planned,
+		Start: run.result.Start, End: run.result.End,
+		Attempt: run.task.retry + 1, Result: run.result.State,
+	}
+	if entry.Result == "" {
+		// metis run did not start, so there are no times of it.
+		entry.Result = metisrun.StateFailed
+		entry.Start = s.now()
+		entry.End = entry.Start
+	}
+	return entry
 }
 
 // planRetry starts the wait for the next retry of a failed task, if there is
@@ -312,13 +357,16 @@ func (r endedRun) describe() string {
 	}
 }
 
-// outputTail keeps the end of the output of a run. The last line of metis run
+// runOutput keeps the beginning and the end of the output of a run. The first
+// line of metis run names the run, also when it is killed later. The last line
 // names its report, or the reason why it did not start any script.
-type outputTail struct {
+type runOutput struct {
+	head []byte
 	tail []byte
 }
 
-func (o *outputTail) Write(p []byte) (int, error) {
+func (o *runOutput) Write(p []byte) (int, error) {
+	o.head = append(o.head, p[:min(len(p), outputHeadSize-len(o.head))]...)
 	o.tail = append(o.tail, p...)
 	if extra := len(o.tail) - outputTailSize; extra > 0 {
 		o.tail = append([]byte(nil), o.tail[extra:]...)
@@ -326,7 +374,17 @@ func (o *outputTail) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (o *outputTail) lastLine() string {
+// runID returns the id in the names of the log and the report, or "" when
+// metis run ended before it made them.
+func (o *runOutput) runID() string {
+	match := runLine.FindSubmatch(o.head)
+	if match == nil {
+		return ""
+	}
+	return string(match[1])
+}
+
+func (o *runOutput) lastLine() string {
 	text := strings.TrimSpace(strings.ToValidUTF8(string(o.tail), ""))
 	return strings.TrimSpace(text[strings.LastIndexByte(text, '\n')+1:])
 }

@@ -1364,7 +1364,8 @@ Recommendation:
 The optional second program (`cmd/metis-automation`) that starts tasks
 through `metis run` at planned times. The concept, with the parts that are
 not built, is [automation.md](automation.md). Built so far: reading and
-checking its two files (#176) and running the tasks of one workspace (#184).
+checking its two files (#176), running the tasks of one workspace (#184) and
+keeping their run history (#188).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1374,7 +1375,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
 
 ### metis-automation check
@@ -1458,6 +1459,43 @@ Each run is a goroutine that reports back when it has ended.
   blocked, for example by a selection in a Windows terminal or by `less`. Up to
   1000 lines wait. More are dropped, and a line in their place says how many. At
   a stop the program waits at most 2 seconds for the output.
+
+### State in .automation/
+
+`metis-automation run` keeps its state in `<workspace>/.automation/`. The folder
+is made when the first run has ended, never by `check`.
+
+| File | Content |
+|---|---|
+| `history.jsonl` | the run history: one JSON object per ended run, oldest first |
+| `.gitignore` | `*`, so the folder stays out of git whatever the `.gitignore` of the workspace says |
+
+A line of the history, here on several lines:
+
+```
+{"task":"load","planned":"2026-12-24T20:33:44+01:00",
+ "start":"2026-12-24T20:33:44.512+01:00","end":"2026-12-24T20:34:01.669+01:00",
+ "attempt":1,"result":"ok",
+ "log":"logs/run-20261224-203344.log","report":"logs/run-20261224-203344.json"}
+```
+
+- `attempt` is 1 for the planned run and one more for each retry. A retry keeps
+  the `planned` time of the run that failed.
+- `result` is `ok`, `failed`, `timed out` or `stopped`. A `metis run` that could
+  not be started is `failed`, with the same start and end.
+- `log` and `report` are relative to the workspace. A file that does not exist
+  has no key: a killed `metis run` leaves no report, and one that got bad
+  arguments leaves neither. The names come from the first line `metis run`
+  prints, because the last one is missing after a kill.
+- Every entry is flushed to the disk. A crash in the middle of a write leaves a
+  cut line. The next write starts a new line after it, and `ReadHistory` leaves
+  out lines it cannot read, so only the entry being written is lost.
+- The history is written by a goroutine of its own, so the tasks do not wait for
+  the disk. An entry that cannot be written is lost, and a line says so:
+  `load: warning: run is missing in the history: <error>`. When the disk hangs,
+  up to 1000 entries wait, and a stop waits for them at most 2 seconds.
+- A run that is going on when metis-automation is killed gets no entry.
+- Nothing deletes old entries yet.
 
 ### Running one metis run
 

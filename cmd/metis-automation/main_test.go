@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/monyskow/metis/internal/automation"
+	"github.com/monyskow/metis/internal/metisrun"
 )
 
 // playEnv makes the test binary play another program: metis-automation, which
@@ -33,10 +37,20 @@ func TestMain(m *testing.M) {
 
 // standInMetis runs until it is asked to end. args is what metis run gets,
 // "run -w <workspace> ...". While it runs there is a file "running" in the
-// workspace, with the arguments after the workspace.
+// workspace, with the arguments after the workspace. It leaves a log and a
+// report, whose names come from its first line, as those of metis run.
 func standInMetis(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	runID := time.Now().Format("run-20060102-150405")
+	fmt.Printf("%s metis: run %s in %s, sources none, 1 stage(s), parallel 1\n", time.Now().Format(time.TimeOnly), runID, args[2])
+	logs := filepath.Join(args[2], "logs")
+	if err := errors.Join(os.MkdirAll(logs, 0o755),
+		os.WriteFile(filepath.Join(logs, runID+".log"), nil, 0o644),
+		os.WriteFile(filepath.Join(logs, runID+".json"), nil, 0o644)); err != nil {
+		fmt.Println(err)
+		return 1
+	}
 	running := filepath.Join(args[2], "running")
 	if err := os.WriteFile(running, []byte(strings.Join(args[3:], " ")), 0o644); err != nil {
 		fmt.Println(err)
@@ -241,6 +255,7 @@ func TestRunWorkspace(t *testing.T) {
 	}()
 	reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
 	reader.waitFor(`workspace "shop": 1 task(s), run with ` + bin)
+	planned := reader.waitFor("load: first run at ")
 	reader.waitFor("load: started")
 	running, args := waitForMetis(t, dir)
 	if want := "-env prod -- scripts/10_load.sql"; args != want {
@@ -254,6 +269,33 @@ func TestRunWorkspace(t *testing.T) {
 		t.Errorf("runWorkspace: %v", err)
 	}
 	checkMetisEnded(t, running)
+	checkHistory(t, filepath.Join(dir, "shop"), planned)
+}
+
+// checkHistory checks that the history of the workspace has the stopped run,
+// with a log and a report that exist. plannedLine is the output line that ends
+// with its planned time.
+func checkHistory(t *testing.T, workspace, plannedLine string) {
+	t.Helper()
+	entries, err := automation.ReadHistory(workspace)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("history %+v, %v, want one entry", entries, err)
+	}
+	entry := entries[0]
+	if entry.Task != "load" || entry.Attempt != 1 || entry.Result != metisrun.StateStopped {
+		t.Errorf("entry %+v, want the first attempt of load, stopped", entry)
+	}
+	if planned := entry.Planned.Local().Format(time.DateTime); !strings.HasSuffix(plannedLine, planned) {
+		t.Errorf("planned time %s, want the one of %q", planned, plannedLine)
+	}
+	if entry.Start.Before(entry.Planned) || !entry.End.After(entry.Start) {
+		t.Errorf("start %s and end %s do not fit the planned time %s", entry.Start, entry.End, entry.Planned)
+	}
+	for _, file := range []string{entry.Log, entry.Report} {
+		if _, err := os.Stat(filepath.Join(workspace, filepath.FromSlash(file))); file == "" || err != nil {
+			t.Errorf("log or report %q: %v", file, err)
+		}
+	}
 }
 
 // automationProcess is a metis-automation run whose task is running.

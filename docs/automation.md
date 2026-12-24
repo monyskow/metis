@@ -2,6 +2,7 @@
 
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks of one workspace on time, without a screen.
+Of step 3 the run history is built.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -367,8 +368,10 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
 1. Read and check `tasks.toml` and `automation.toml`.
 2. Run one workspace on time through `metis run`, with timeout, retries and
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
-3. State, history and deletion of old logs. The state includes the process group of
-   each run on macOS and Linux, noted in `.automation/` when the run starts.
+3. State, history and deletion of old logs. Built so far: the history, see
+   [State in .automation/](architecture.md#state-in-automation). The state
+   includes the process group of each run on macOS and Linux, noted in
+   `.automation/` when the run starts.
 4. Many workspaces, `max_running` and the lock. With the lock held, and before the
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL, see [Killing metis-automation](#killing-metis-automation).
