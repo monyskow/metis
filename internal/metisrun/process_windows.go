@@ -78,6 +78,10 @@ func isolate(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 }
 
+// inherit does nothing: the job object ends every run with this process, and
+// metis run would not start with cmd.ExtraFiles, which Windows does not support.
+func inherit(*exec.Cmd, *os.File) {}
+
 // processTree is metis run and every process it started, in a job object of
 // this run. The job nests in the one of this process, and the one metis run
 // makes nests in it.

@@ -3,10 +3,9 @@
 package metisrun
 
 import (
+	"errors"
 	"os"
 	"os/exec"
-	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -61,27 +60,20 @@ func suspend(t *testing.T, pid int) {
 	}
 }
 
-var metisPIDLine = regexp.MustCompile(`metis pid (\d+)`)
-
-// startAutomation starts the stand-in for metis-automation without a console,
-// like a Windows service, and returns when its slow script is running.
-func startAutomation(t *testing.T, metis, workspace string, timeout time.Duration) (automation *exec.Cmd, out *output, metisPID, duckdbPID int) {
+// startDetachedAutomation starts the stand-in for metis-automation without a
+// console, like a Windows service.
+func startDetachedAutomation(t *testing.T, metis, workspace string, timeout time.Duration) (automation *exec.Cmd, out *output, metisPID, duckdbPID int) {
 	t.Helper()
-	out = &output{}
-	automation = exec.Command(os.Args[0], "stand-in-automation", metis, workspace, timeout.String())
-	automation.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
-	automation.Stdout, automation.Stderr = out, out
-	if err := automation.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = automation.Process.Kill() })
-	waitUntil(t, "start of metis run", out, func() bool { return metisPIDLine.MatchString(out.String()) })
-	metisPID, err := strconv.Atoi(metisPIDLine.FindStringSubmatch(out.String())[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return automation, out, metisPID, slowEngine(t, metisPID, out)
+	withoutConsole := &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS}
+	return startAutomation(t, withoutConsole, metis, workspace, timeout.String())
 }
+
+// killGroupAfterTest does nothing: the job object of the killed stand-in ends
+// its run.
+func killGroupAfterTest(*testing.T, int) {}
+
+// lockedFile is for macOS and Linux only: no run gets a file on Windows.
+func lockedFile(string) (*os.File, error) { return nil, errors.ErrUnsupported }
 
 // waitUntilGone fails unless the processes end within two seconds. Windows does
 // not end the processes of a closed job at once.
@@ -103,7 +95,7 @@ func waitUntilGone(t *testing.T, pids ...int) {
 func TestStopWithoutConsole(t *testing.T) {
 	forEachMetis(t, func(t *testing.T, metis string) {
 		workspace := newWorkspace(t)
-		automation, out, metisPID, duckdbPID := startAutomation(t, metis, workspace, testTimeout)
+		automation, out, metisPID, duckdbPID := startDetachedAutomation(t, metis, workspace, testTimeout)
 		if err := automation.Wait(); err != nil {
 			t.Fatalf("stand-in for metis-automation: %v; output:\n%s", err, out)
 		}
@@ -119,7 +111,7 @@ func TestStopWithoutConsole(t *testing.T) {
 // end the run.
 func TestKilledAutomationEndsRun(t *testing.T) {
 	forEachMetis(t, func(t *testing.T, metis string) {
-		automation, _, metisPID, duckdbPID := startAutomation(t, metis, newWorkspace(t), time.Hour)
+		automation, _, metisPID, duckdbPID := startDetachedAutomation(t, metis, newWorkspace(t), time.Hour)
 		if err := automation.Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
