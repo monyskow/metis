@@ -20,14 +20,25 @@ const (
 	// memory when a script prints a very long line.
 	outputTailSize = 4096
 
+	// outputBacklog is how many lines wait for an output that is blocked. More
+	// are dropped and counted.
+	outputBacklog = 1000
+
+	// flushLimit bounds the wait for a blocked output at a stop.
+	flushLimit = 2 * time.Second
+
 	timeLayout = "2006-01-02 15:04:05"
 )
 
 // RunWorkspace runs the tasks of a workspace at their planned times with the
 // given metis program until ctx is cancelled. It then stops the running tasks
 // and returns after they have ended. Every start and every result is one line
-// on out.
+// on out. The tasks do not wait for out: when it is blocked for long, lines are
+// dropped and a later line says how many.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, out io.Writer) {
+	lines := newLineWriter(out, time.Now, time.Local)
+	defer lines.close()
+	lines.print(fmt.Sprintf("workspace %q: %d task(s), run with %s", ws.Name, len(tasks), metis))
 	s := &scheduler{
 		run: func(ctx context.Context, task Task, output io.Writer) (metisrun.Result, error) {
 			return metisrun.Run(ctx, metisrun.Options{
@@ -37,7 +48,7 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		},
 		now:   time.Now,
 		zone:  time.Local,
-		out:   out,
+		lines: lines,
 		ended: make(chan endedRun),
 	}
 	s.runTasks(ctx, tasks)
@@ -49,9 +60,9 @@ type scheduler struct {
 	run func(ctx context.Context, task Task, output io.Writer) (metisrun.Result, error)
 	// now is the clock of the server, which can be set at any moment. Waits
 	// that do not depend on it use time.Now, which also has a monotonic clock.
-	now  func() time.Time
-	zone *time.Location
-	out  io.Writer
+	now   func() time.Time
+	zone  *time.Location
+	lines *lineWriter
 
 	tasks   []*scheduledTask
 	queue   []*scheduledTask // first in, first out
@@ -102,6 +113,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 	}
 
 	for ctx.Err() == nil {
+		s.lines.reportDropped()
 		s.queueDue()
 		s.startQueued(ctx)
 		timer := time.NewTimer(s.untilNextCheck())
@@ -117,7 +129,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		timer.Stop()
 	}
 	if s.running > 0 {
-		fmt.Fprintf(s.out, "%s stopping %d running task(s)\n", s.now().In(s.zone).Format(timeLayout), s.running)
+		s.lines.print(fmt.Sprintf("stopping %d running task(s)", s.running))
 	}
 	for s.running > 0 {
 		s.finish(<-s.ended, true)
@@ -264,10 +276,8 @@ func (s *scheduler) untilNextCheck() time.Duration {
 	return wait
 }
 
-// print writes one line about a task. An error can have several lines.
 func (s *scheduler) print(task *scheduledTask, text string) {
-	text = strings.ReplaceAll(text, "\n", "; ")
-	fmt.Fprintf(s.out, "%s %s: %s\n", s.now().In(s.zone).Format(timeLayout), task.Name, text)
+	s.lines.print(task.Name + ": " + text)
 }
 
 // planFrom plans the task as after a start of the program at the time now.
@@ -319,4 +329,77 @@ func (o *outputTail) Write(p []byte) (int, error) {
 func (o *outputTail) lastLine() string {
 	text := strings.TrimSpace(strings.ToValidUTF8(string(o.tail), ""))
 	return strings.TrimSpace(text[strings.LastIndexByte(text, '\n')+1:])
+}
+
+// lineWriter prints lines from a goroutine of its own, so that a blocked output
+// never holds the tasks: a terminal in which a person selects text, or a pager
+// that is not read on. Its methods belong to one goroutine, the scheduler.
+type lineWriter struct {
+	now     func() time.Time
+	zone    *time.Location
+	backlog chan string
+	written chan struct{} // closed when the backlog is closed and written
+	dropped int
+}
+
+func newLineWriter(out io.Writer, now func() time.Time, zone *time.Location) *lineWriter {
+	w := &lineWriter{now: now, zone: zone, backlog: make(chan string, outputBacklog), written: make(chan struct{})}
+	go func() {
+		defer close(w.written)
+		for line := range w.backlog {
+			fmt.Fprint(out, line)
+		}
+	}()
+	return w
+}
+
+// print puts one line with the time into the backlog, or drops it when the
+// backlog is full. An error in the text can have several lines.
+func (w *lineWriter) print(text string) {
+	// The count of dropped lines comes first, in the place of those lines.
+	w.reportDropped()
+	if w.dropped > 0 || !w.tryPrint(text) {
+		w.dropped++
+	}
+}
+
+// reportDropped prints how many lines were dropped, once there is room again.
+func (w *lineWriter) reportDropped() {
+	if w.dropped > 0 && w.tryPrint(w.droppedText()) {
+		w.dropped = 0
+	}
+}
+
+func (w *lineWriter) droppedText() string {
+	return fmt.Sprintf("%d line(s) dropped because the output was blocked", w.dropped)
+}
+
+func (w *lineWriter) tryPrint(text string) bool {
+	select {
+	case w.backlog <- w.line(text):
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *lineWriter) line(text string) string {
+	return w.now().In(w.zone).Format(timeLayout) + " " + strings.ReplaceAll(text, "\n", "; ") + "\n"
+}
+
+// close waits until the backlog is written, but not longer than flushLimit.
+func (w *lineWriter) close() {
+	limit, cancel := context.WithTimeout(context.Background(), flushLimit)
+	defer cancel()
+	if w.dropped > 0 {
+		select {
+		case w.backlog <- w.line(w.droppedText()):
+		case <-limit.Done():
+		}
+	}
+	close(w.backlog)
+	select {
+	case <-w.written:
+	case <-limit.Done():
+	}
 }

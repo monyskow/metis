@@ -256,6 +256,48 @@ func TestRunWorkspace(t *testing.T) {
 	checkMetisEnded(t, running)
 }
 
+// automationProcess is a metis-automation run whose task is running.
+type automationProcess struct {
+	cmd     *exec.Cmd
+	output  io.ReadCloser
+	reader  *lineReader
+	running string // see standInMetis
+}
+
+// startAutomation starts metis-automation, through the launcher command when
+// one is given, and returns when its task is running.
+func startAutomation(t *testing.T, launcher ...string) *automationProcess {
+	t.Helper()
+	bin := t.TempDir()
+	copyTestBinary(t, bin, "metis")
+	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": strings.Replace(validTasks, "15s", "5s", 1)})
+	command := append(launcher, copyTestBinary(t, bin, "metis-automation"), "run", "-dir", dir)
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Env = append(os.Environ(), playEnv+"=1")
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
+	reader.waitFor("load: started")
+	running, _ := waitForMetis(t, dir)
+	return &automationProcess{cmd: cmd, output: output, reader: reader, running: running}
+}
+
+// checkStopped waits for the end of metis-automation and checks that it and its
+// task ended in order.
+func (p *automationProcess) checkStopped(t *testing.T) {
+	t.Helper()
+	if err := p.cmd.Wait(); err != nil {
+		t.Errorf("metis-automation: %v, want exit code 0", err)
+	}
+	checkMetisEnded(t, p.running)
+}
+
 // Every signal stops the running task in order and gives exit code 0, also
 // when nobody reads the output any more, as after CTRL+C in "... | tee log".
 func TestRunSignals(t *testing.T) {
@@ -277,39 +319,44 @@ func TestRunSignals(t *testing.T) {
 			if signal.Ignored(test.signal) {
 				t.Skipf("the tests run with %s ignored, as under nohup", name)
 			}
-			bin := t.TempDir()
-			copyTestBinary(t, bin, "metis")
-			dir := newAutomation(t, oneWorkspace, map[string]string{"shop": strings.Replace(validTasks, "15s", "5s", 1)})
-			cmd := exec.Command(copyTestBinary(t, bin, "metis-automation"), "run", "-dir", dir)
-			cmd.Env = append(os.Environ(), playEnv+"=1")
-			output, err := cmd.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = cmd.Process.Kill() })
-			reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
-			reader.waitFor("load: started")
-			running, _ := waitForMetis(t, dir)
+			automation := startAutomation(t)
 			if test.closeOutput {
-				if err := output.Close(); err != nil {
+				if err := automation.output.Close(); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := cmd.Process.Signal(test.signal); err != nil {
+			if err := automation.cmd.Process.Signal(test.signal); err != nil {
 				t.Fatal(err)
 			}
 			if !test.closeOutput {
-				reader.waitFor("load: stopped after")
+				automation.reader.waitFor("load: stopped after")
 			}
-			if err := cmd.Wait(); err != nil {
-				t.Errorf("metis-automation: %v, want exit code 0", err)
-			}
-			checkMetisEnded(t, running)
+			automation.checkStopped(t)
 		})
 	}
+}
+
+// A script ignores SIGINT for a program it starts in the background. CTRL+C is
+// then meant for another program, and SIGTERM still stops this one.
+func TestRunIgnoredSIGINT(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no signals to ignore")
+	}
+	t.Parallel()
+	automation := startAutomation(t, "sh", "-c", `trap "" INT; exec "$0" "$@"`)
+	if err := automation.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	// The stand-in for metis would end at once.
+	time.Sleep(time.Second)
+	if _, err := os.Stat(automation.running); err != nil {
+		t.Errorf("the ignored SIGINT stopped the task: %v", err)
+	}
+	if err := automation.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	automation.reader.waitFor("load: stopped after")
+	automation.checkStopped(t)
 }
 
 // Each of these is an error on stderr before any task starts.

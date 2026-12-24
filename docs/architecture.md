@@ -1412,7 +1412,7 @@ started then. The files are read once; a change needs a restart.
 Every start and every result is one line on stdout with the local time:
 
 ```
-workspace "shop": 2 task(s), run with /opt/metis/metis
+2026-12-24 20:33:39 workspace "shop": 2 task(s), run with /opt/metis/metis
 2026-12-24 20:33:39 load: first run at 2026-12-24 20:33:44
 2026-12-24 20:33:39 report: first run at 2026-12-25 04:00:00
 2026-12-24 20:33:44 load: started
@@ -1431,7 +1431,9 @@ workspace "shop": 2 task(s), run with /opt/metis/metis
 - Besides CTRL+C and SIGTERM, SIGHUP (the terminal was closed) and SIGPIPE
   (nobody reads stdout any more) stop it too. They would otherwise end
   metis-automation alone and leave its tasks running on macOS and Linux.
-  Under `nohup` SIGHUP stays ignored. A second CTRL+C does nothing: a task
+  SIGHUP and SIGINT stay ignored when they are at the start: `nohup` ignores
+  SIGHUP, and a script ignores SIGINT for a program it starts with `&`, so
+  that CTRL+C reaches only the program in the foreground. A second CTRL+C does nothing: a task
   that does not end is killed after 10 seconds anyway.
 
 `RunWorkspace` in `scheduler.go` is one loop that owns the state of all tasks.
@@ -1451,6 +1453,11 @@ Each run is a goroutine that reports back when it has ended.
   for `daily_at`, the task is planned again from the new time and a line says
   so. After a smaller change forward over a planned time the task runs at once.
   The wait of a retry does not depend on the clock.
+
+- Lines are written by a goroutine of its own, so the tasks go on when stdout is
+  blocked, for example by a selection in a Windows terminal or by `less`. Up to
+  1000 lines wait. More are dropped, and a line in their place says how many. At
+  a stop the program waits at most 2 seconds for the output.
 
 ### Running one metis run
 

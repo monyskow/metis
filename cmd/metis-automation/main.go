@@ -87,10 +87,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 // SIGTERM these are the two that would end this process without its tasks when
 // the terminal is closed or the program that reads stdout is gone.
 func stopSignals() []os.Signal {
-	signals := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE}
-	// nohup ignores SIGHUP on purpose, and catching it would undo that.
-	if !signal.Ignored(syscall.SIGHUP) {
-		signals = append(signals, syscall.SIGHUP)
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGPIPE}
+	// Catching a signal that is ignored at the start would undo that. nohup
+	// ignores SIGHUP, and a script ignores SIGINT for a program it starts in
+	// the background, so that CTRL+C reaches only the one in the foreground.
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if !signal.Ignored(sig) {
+			signals = append(signals, sig)
+		}
 	}
 	return signals
 }
@@ -141,7 +145,6 @@ func runWorkspace(ctx context.Context, dir string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "workspace %q: %d task(s), run with %s\n", entry.Name, len(tasks), metis)
 	automation.RunWorkspace(ctx, metis, entry, tasks, stdout)
 	return nil
 }

@@ -29,14 +29,31 @@ type fakeRun struct {
 // safeBuffer collects the output of the scheduler, which runs in a goroutine
 // of its own.
 type safeBuffer struct {
-	mu     sync.Mutex
-	buffer bytes.Buffer
+	mu      sync.Mutex
+	buffer  bytes.Buffer
+	blocked chan struct{} // when set, Write waits until it is closed
 }
 
 func (b *safeBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
+	blocked := b.blocked
+	b.mu.Unlock()
+	if blocked != nil {
+		<-blocked
+	}
+	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buffer.Write(p)
+}
+
+// block makes the output wait, like a terminal in which text is selected,
+// until release is called.
+func (b *safeBuffer) block() (release func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	blocked := make(chan struct{})
+	b.blocked = blocked
+	return func() { close(blocked) }
 }
 
 // take returns what was written since the last call.
@@ -79,7 +96,9 @@ func testScheduler(t *testing.T, clock string, tasks []Task, runs map[string][]f
 		}
 		go func() {
 			defer close(s.done)
-			scheduler := &scheduler{run: s.run, now: now, zone: zone, out: &s.out, ended: make(chan endedRun)}
+			lines := newLineWriter(&s.out, now, zone)
+			defer lines.close()
+			scheduler := &scheduler{run: s.run, now: now, zone: zone, lines: lines, ended: make(chan endedRun)}
 			scheduler.runTasks(ctx, tasks)
 		}()
 		test(s)
@@ -438,11 +457,78 @@ func TestSchedulerStop(t *testing.T) {
 
 func TestSchedulerStopPromisesNoRetry(t *testing.T) {
 	var out bytes.Buffer
-	s := &scheduler{now: time.Now, zone: time.UTC, out: &out, running: 1}
+	lines := newLineWriter(&out, time.Now, time.UTC)
+	s := &scheduler{now: time.Now, zone: time.UTC, lines: lines, running: 1}
 	task := &scheduledTask{Task: everyTask("load", time.Minute, "", &Retry{Count: 1, Delay: time.Second, MaxDelay: time.Second})}
 	s.finish(endedRun{task: task, result: metisrun.Result{State: metisrun.StateFailed}}, true)
+	lines.close()
 	if strings.Contains(out.String(), "retry") || task.phase != phaseIdle {
 		t.Errorf("phase %d, output %q, want no retry", task.phase, out.String())
+	}
+}
+
+// A blocked output holds neither the tasks nor their plan. When it flows again,
+// the lines come in order, with a count in the place of the dropped ones.
+func TestSchedulerBlockedOutput(t *testing.T) {
+	const runs = 1000
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", 5*time.Second, "", nil)}, nil, func(s *schedulerTest) {
+		s.wait(500 * time.Millisecond)
+		s.out.take()
+		release := s.out.block()
+		s.wait(runs*5*time.Second + time.Second)
+		release()
+		s.wait(5 * time.Second)
+
+		lines := strings.Split(strings.TrimSpace(s.out.take()), "\n")
+		dropped, event := 0, 0
+		for _, line := range lines {
+			text := line[len(timeLayout)+1:]
+			if strings.HasSuffix(text, "line(s) dropped because the output was blocked") {
+				if _, err := fmt.Sscanf(text, "%d", &dropped); err != nil {
+					t.Fatal(err)
+				}
+				event += dropped
+				continue
+			}
+			run := event/2 + 1
+			at, want := 5*run, "load: started"
+			if event%2 == 1 {
+				at, want = 5*run+1, "load: ok after 1s"
+			}
+			clock := time.Date(2026, 1, 10, 12, 0, at, 0, time.UTC).Format(timeLayout)
+			if want = clock + " " + want; line != want {
+				t.Fatalf("line of event %d is %q, want %q", event, line, want)
+			}
+			event++
+		}
+		if dropped == 0 || event != 2*(runs+1) {
+			t.Errorf("%d events, %d of them dropped, want %d events and some dropped", event, dropped, 2*(runs+1))
+		}
+	})
+}
+
+// A stop ends the program although nobody reads the output, with and without
+// room for more lines.
+func TestSchedulerStopWithBlockedOutput(t *testing.T) {
+	for name, blockedFor := range map[string]time.Duration{"short": 7 * time.Second, "backlog full": 2*time.Hour + 2*time.Second} {
+		t.Run(name, func(t *testing.T) {
+			testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", 5*time.Second, "", nil)}, nil, func(s *schedulerTest) {
+				s.wait(500 * time.Millisecond)
+				release := s.out.block()
+				defer release()
+				s.wait(blockedFor)
+				stopped := time.Now()
+				s.stop()
+				select {
+				case <-s.done:
+				case <-time.After(time.Minute):
+					t.Fatal("did not end within a minute")
+				}
+				if took := time.Since(stopped); took != flushLimit {
+					t.Errorf("ended %s after the stop, want %s", took, flushLimit)
+				}
+			})
+		})
 	}
 }
 
