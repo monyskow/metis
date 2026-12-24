@@ -25,6 +25,12 @@ func isolate(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+// inherit gives file to metis run. It arrives there without close-on-exec, so
+// DuckDB and everything else metis run starts gets it too.
+func inherit(cmd *exec.Cmd, file *os.File) {
+	cmd.ExtraFiles = []*os.File{file}
+}
+
 // processTree is metis run and every process it started.
 type processTree struct {
 	metis *os.Process

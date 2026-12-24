@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -93,21 +95,52 @@ func standInMetis(args []string) int {
 }
 
 // standInAutomation runs the slow script. args is the metis program, the
-// workspace and the timeout. It prints the process id of metis run, and the
-// result when the run has ended.
+// workspace, the timeout and, when the run gets a locked file, its path. It
+// prints the process id of metis run, and the result when the run has ended.
 func standInAutomation(args []string) int {
 	timeout, err := time.ParseDuration(args[2])
 	if err != nil {
 		fmt.Println(err)
 		return 1
 	}
+	var lock *os.File
+	if len(args) > 3 {
+		if lock, err = lockedFile(args[3]); err != nil {
+			fmt.Println(err)
+			return 1
+		}
+	}
 	result, err := Run(context.Background(), Options{
 		Metis: args[0], Workspace: args[1], Scripts: []string{slowScript}, Timeout: timeout,
+		Inherit: lock,
 		Output:  os.Stdout,
-		started: func(pid int) { fmt.Printf("metis pid %d\n", pid) },
+		Started: func(pid int) { fmt.Printf("metis pid %d\n", pid) },
 	})
 	fmt.Printf("result %s, exit code %d, error %v\n", result.State, result.ExitCode, err)
 	return 0
+}
+
+var metisPIDLine = regexp.MustCompile(`metis pid (\d+)`)
+
+// startAutomation starts the stand-in for metis-automation and returns when its
+// slow script is running. args are those of standInAutomation.
+func startAutomation(t *testing.T, attr *syscall.SysProcAttr, args ...string) (automation *exec.Cmd, out *output, metisPID, duckdbPID int) {
+	t.Helper()
+	out = &output{}
+	automation = exec.Command(os.Args[0], append([]string{"stand-in-automation"}, args...)...)
+	automation.SysProcAttr = attr
+	automation.Stdout, automation.Stderr = out, out
+	if err := automation.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = automation.Process.Kill() })
+	waitUntil(t, "start of metis run", out, func() bool { return metisPIDLine.MatchString(out.String()) })
+	metisPID, err := strconv.Atoi(metisPIDLine.FindStringSubmatch(out.String())[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	killGroupAfterTest(t, metisPID)
+	return automation, out, metisPID, slowEngine(t, metisPID, out)
 }
 
 // newWorkspace makes a workspace with the scripts of these tests.
@@ -200,6 +233,12 @@ type slowRun struct {
 // startSlowRun returns when the slow script is running.
 func startSlowRun(t *testing.T, metis string, timeout time.Duration) *slowRun {
 	t.Helper()
+	return startSlowRunWith(t, metis, timeout, nil)
+}
+
+// startSlowRunWith is startSlowRun with a file for the processes of the run.
+func startSlowRunWith(t *testing.T, metis string, timeout time.Duration, inherit *os.File) *slowRun {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	run := &slowRun{workspace: newWorkspace(t), out: &output{}, stop: cancel, done: make(chan struct{})}
 	started := make(chan int, 1)
@@ -207,7 +246,8 @@ func startSlowRun(t *testing.T, metis string, timeout time.Duration) *slowRun {
 		defer close(run.done)
 		run.result, run.err = Run(ctx, Options{
 			Metis: metis, Workspace: run.workspace, Scripts: []string{slowScript},
-			Timeout: timeout, Output: run.out, started: func(pid int) { started <- pid },
+			Timeout: timeout, Output: run.out, Inherit: inherit,
+			Started: func(pid int) { started <- pid },
 		})
 	}()
 	t.Cleanup(func() {
@@ -443,7 +483,7 @@ func TestRunCancelledBeforeStart(t *testing.T) {
 	cancel()
 	result, err := Run(ctx, Options{
 		Metis: os.Args[0], Workspace: newWorkspace(t), Scripts: []string{okScript},
-		started: func(int) { t.Error("metis run was started") },
+		Started: func(int) { t.Error("metis run was started") },
 	})
 	if err != nil || result.State != StateStopped {
 		t.Errorf("%+v, %v; want state %q", result, err, StateStopped)
@@ -475,7 +515,7 @@ func TestStopAfterFailure(t *testing.T) {
 		result, err := Run(ctx, Options{
 			Metis: metis, Workspace: newWorkspace(t), Scripts: []string{failScript},
 			Output:  writerFunc(func(p []byte) (int, error) { stopOnce(); return len(p), nil }),
-			started: func(pid int) { started <- pid },
+			Started: func(pid int) { started <- pid },
 		})
 		if err != nil || result.State != StateFailed || result.ExitCode != 1 {
 			t.Errorf("%+v, %v; want state %q, exit code 1", result, err, StateFailed)

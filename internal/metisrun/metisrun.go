@@ -51,9 +51,19 @@ type Options struct {
 	// with the result.
 	Output io.Writer
 
-	// started gets the process id of metis run. Tests use it to look at
-	// the process tree.
-	started func(pid int)
+	// Inherit is an open file that every process of the run gets on macOS and
+	// Linux, or nil. An flock on it is held as long as any of them lives, also
+	// when this process is killed. To let go of it, the caller closes the
+	// file: an unlock would take the lock away from the run too. On Windows it
+	// is ignored, because there no process of the run outlives this one.
+	Inherit *os.File
+
+	// Started gets the process id of metis run right after its start, or is
+	// nil. On macOS and Linux this is also the id of its process group. The
+	// number is not used again before Started returns, even when metis run has
+	// already ended. A stop and the timeout wait for Started, so it must be
+	// quick.
+	Started func(pid int)
 }
 
 // Result is the outcome of one run.
@@ -137,8 +147,8 @@ func Run(ctx context.Context, opt Options) (Result, error) {
 		_ = cmd.Wait()
 		return Result{}, fmt.Errorf("track the processes of metis run: %w", err)
 	}
-	if opt.started != nil {
-		opt.started(cmd.Process.Pid)
+	if opt.Started != nil {
+		opt.Started(cmd.Process.Pid)
 	}
 
 	state, runErr := supervise(ctx, cmd, tree, opt.Timeout)
@@ -161,6 +171,9 @@ func command(opt Options, out *outputWriter) *exec.Cmd {
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.WaitDelay = outputDelay
 	isolate(cmd)
+	if opt.Inherit != nil {
+		inherit(cmd, opt.Inherit)
+	}
 	return cmd
 }
 
