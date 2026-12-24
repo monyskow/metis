@@ -45,24 +45,30 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 // on out, and every ended run is an entry in the history of the workspace. The
 // tasks do not wait for out: when it is blocked for long, lines are dropped and
 // a later line says how many. They do not wait for the history either: when it
-// cannot be written, a line warns.
+// cannot be written, a line warns. While a run goes on, a note in the workspace
+// says so, also after a kill of this process. A run waits for its note, but only
+// for noteLimit, and then starts without one and with a warning.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, out io.Writer) {
 	lines := newLineWriter(out, time.Now, time.Local)
 	defer lines.close()
 	lines.print(fmt.Sprintf("workspace %q: %d task(s), run with %s", ws.Name, len(tasks), metis))
+	notes := newNoteKeeper(func(run runningRun, warn func(err error)) (*runNote, error) {
+		return createNote(ws.Path, run, warn)
+	})
 	s := &scheduler{
-		run: func(ctx context.Context, task Task, output io.Writer) (metisrun.Result, error) {
+		run: func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error) {
 			return metisrun.Run(ctx, metisrun.Options{
 				Metis: metis, Workspace: ws.Path, Scripts: task.Scripts, Env: ws.Env,
 				Timeout: task.Timeout, Output: output,
+				Inherit: note.inherited(), Started: note.started,
 			})
 		},
 		now:   time.Now,
 		zone:  time.Local,
 		lines: lines,
+		notes: notes,
 		history: newHistoryWriter(func(run recordedRun) error {
-			run.entry.addFiles(ws.Path, run.runID)
-			return appendHistory(ws.Path, run.entry)
+			return notes.recordRun(ws.Path, run)
 		}),
 		ended: make(chan endedRun),
 	}
@@ -72,12 +78,13 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 // scheduler decides when the tasks of one workspace start. All its state
 // belongs to the goroutine of runTasks; the runs only send to ended.
 type scheduler struct {
-	run func(ctx context.Context, task Task, output io.Writer) (metisrun.Result, error)
+	run func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error)
 	// now is the clock of the server, which can be set at any moment. Waits
 	// that do not depend on it use time.Now, which also has a monotonic clock.
 	now     func() time.Time
 	zone    *time.Location
 	lines   *lineWriter
+	notes   *noteKeeper
 	history *historyWriter
 
 	tasks   []*scheduledTask
@@ -120,6 +127,7 @@ type endedRun struct {
 	err      error
 	lastLine string
 	runID    string // names the log and the report, "" when there are none
+	note     *runNote
 }
 
 // runTasks runs the tasks until ctx is cancelled, and returns when they have
@@ -143,6 +151,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		case <-timer.C:
 		case warning := <-s.history.warnings:
 			s.lines.print(warning)
+		case warning := <-s.notes.warnings:
+			s.lines.print(warning)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -158,6 +168,19 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		s.finish(<-s.ended, true)
 	}
 	s.history.close(s.lines.print)
+	s.printNoteWarnings()
+}
+
+// printNoteWarnings prints the warnings that came during the stop.
+func (s *scheduler) printNoteWarnings() {
+	for {
+		select {
+		case warning := <-s.notes.warnings:
+			s.lines.print(warning)
+		default:
+			return
+		}
+	}
 }
 
 // queueDue puts every task whose planned time or retry has come into the queue.
@@ -239,10 +262,12 @@ func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
 	s.print(task, text)
 	task.phase = phaseRunning
 	s.running++
+	running := runningRun{Task: task.Name, Planned: task.planned, Start: s.now(), Attempt: task.retry + 1}
 	go func() {
-		output := &runOutput{}
-		result, err := s.run(ctx, task.Task, output)
-		s.ended <- endedRun{task: task, result: result, err: err, lastLine: output.lastLine(), runID: output.runID()}
+		note := s.notes.begin(running)
+		output := &runOutput{named: note.named}
+		result, err := s.run(ctx, task.Task, note, output)
+		s.ended <- endedRun{task: task, result: result, err: err, lastLine: output.lastLine(), runID: output.runID(), note: note}
 	}()
 }
 
@@ -252,7 +277,7 @@ func (s *scheduler) finish(run endedRun, stopping bool) {
 	task := run.task
 	task.phase = phaseIdle
 	s.running--
-	recordErr := s.history.add(recordedRun{entry: s.historyEntry(run), runID: run.runID})
+	recordErr := s.history.add(recordedRun{entry: s.historyEntry(run), runID: run.runID, note: run.note})
 
 	text := run.describe()
 	if task.skipped > 0 {
@@ -270,6 +295,8 @@ func (s *scheduler) finish(run endedRun, stopping bool) {
 	}
 	s.print(task, text)
 	if recordErr != nil {
+		// The note stays, as after an entry that could not be written.
+		go func() { _ = run.note.close() }()
 		s.lines.print(notInHistory(task.Name, recordErr))
 	}
 }
@@ -361,12 +388,19 @@ func (r endedRun) describe() string {
 // line of metis run names the run, also when it is killed later. The last line
 // names its report, or the reason why it did not start any script.
 type runOutput struct {
-	head []byte
-	tail []byte
+	named func(runID string) // called once, when the run has named itself; may be nil
+	head  []byte
+	tail  []byte
 }
 
 func (o *runOutput) Write(p []byte) (int, error) {
-	o.head = append(o.head, p[:min(len(p), outputHeadSize-len(o.head))]...)
+	if room := outputHeadSize - len(o.head); room > 0 {
+		o.head = append(o.head, p[:min(len(p), room)]...)
+		if id := o.runID(); id != "" && o.named != nil {
+			o.named(id)
+			o.named = nil
+		}
+	}
 	o.tail = append(o.tail, p...)
 	if extra := len(o.tail) - outputTailSize; extra > 0 {
 		o.tail = append([]byte(nil), o.tail[extra:]...)

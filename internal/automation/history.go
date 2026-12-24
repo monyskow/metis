@@ -154,6 +154,7 @@ type historyWriter struct {
 type recordedRun struct {
 	entry HistoryEntry
 	runID string
+	note  *runNote
 }
 
 // newHistoryWriter starts the goroutine, which calls write for each run.

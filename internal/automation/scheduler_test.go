@@ -78,6 +78,8 @@ type schedulerTest struct {
 	recorded    []recordedRun
 	diskError   error         // when set, no run gets into the history
 	diskBlocked chan struct{} // when set, the disk hangs until it is closed
+	notesIn     string        // when set, the notes are real ones in this workspace
+	noteError   error         // when set, no run gets a note
 
 	runs   map[string][]fakeRun // the next runs of each task; when used up, a run is ok after 1 second
 	active []Task
@@ -103,7 +105,7 @@ func testScheduler(t *testing.T, clock string, tasks []Task, runs map[string][]f
 			defer close(s.done)
 			lines := newLineWriter(&s.out, now, zone)
 			defer lines.close()
-			scheduler := &scheduler{run: s.run, now: now, zone: zone, lines: lines, history: newHistoryWriter(s.record), ended: make(chan endedRun)}
+			scheduler := &scheduler{run: s.run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), ended: make(chan endedRun)}
 			scheduler.runTasks(ctx, tasks)
 		}()
 		test(s)
@@ -112,7 +114,7 @@ func testScheduler(t *testing.T, clock string, tasks []Task, runs map[string][]f
 	})
 }
 
-func (s *schedulerTest) run(ctx context.Context, task Task, output io.Writer) (metisrun.Result, error) {
+func (s *schedulerTest) run(ctx context.Context, task Task, _ *runNote, output io.Writer) (metisrun.Result, error) {
 	run := s.begin(task)
 	defer s.end(task)
 	if run.state == "" {
@@ -133,20 +135,45 @@ func (s *schedulerTest) run(ctx context.Context, task Task, output io.Writer) (m
 	return result, run.err
 }
 
-// record plays the disk of the history.
-func (s *schedulerTest) record(run recordedRun) error {
+// waitForDisk returns when the disk does not hang.
+func (s *schedulerTest) waitForDisk() {
 	s.mu.Lock()
 	blocked := s.diskBlocked
 	s.mu.Unlock()
 	if blocked != nil {
 		<-blocked
 	}
+}
+
+// record plays the disk of the history.
+func (s *schedulerTest) record(run recordedRun) error {
+	s.waitForDisk()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.diskError == nil {
-		s.recorded = append(s.recorded, run)
+	if s.diskError != nil {
+		return s.diskError
 	}
-	return s.diskError
+	s.recorded = append(s.recorded, run)
+	return run.note.remove()
+}
+
+// createNote plays the disk of the notes. Without a workspace for them it makes
+// none, which is no error.
+func (s *schedulerTest) createNote(run runningRun, warn func(err error)) (*runNote, error) {
+	s.waitForDisk()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.noteError != nil || s.notesIn == "" {
+		return nil, s.noteError
+	}
+	return createNote(s.notesIn, run, warn)
+}
+
+// setNotes changes what happens to the notes from now on.
+func (s *schedulerTest) setNotes(workspaceDir string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notesIn, s.noteError = workspaceDir, err
 }
 
 // setDisk changes how the disk of the history behaves from now on.
@@ -499,7 +526,7 @@ func TestSchedulerStop(t *testing.T) {
 func TestSchedulerStopPromisesNoRetry(t *testing.T) {
 	var out bytes.Buffer
 	lines := newLineWriter(&out, time.Now, time.UTC)
-	s := &scheduler{now: time.Now, zone: time.UTC, lines: lines, history: newHistoryWriter(func(recordedRun) error { return nil }), running: 1}
+	s := &scheduler{now: time.Now, zone: time.UTC, lines: lines, notes: newNoteKeeper(nil), history: newHistoryWriter(func(recordedRun) error { return nil }), running: 1}
 	task := &scheduledTask{Task: everyTask("load", time.Minute, "", &Retry{Count: 1, Delay: time.Second, MaxDelay: time.Second})}
 	s.finish(endedRun{task: task, result: metisrun.Result{State: metisrun.StateFailed}}, true)
 	s.history.close(lines.print)
@@ -682,6 +709,65 @@ func TestSchedulerHistoryDiskHangs(t *testing.T) {
 	})
 }
 
+// A disk that hangs delays one run by noteLimit and the next ones not at all. The
+// note that comes too late is removed, and later runs are noted again.
+func TestSchedulerNoteDiskHangs(t *testing.T) {
+	dir := t.TempDir()
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", 10*time.Second, "", nil)}, nil, func(s *schedulerTest) {
+		blocked := make(chan struct{})
+		s.setNotes(dir, nil)
+		s.setDisk(nil, blocked)
+		s.wait(25500 * time.Millisecond)
+		s.checkOutput(`
+2026-01-10 12:00:00 load: first run at 2026-01-10 12:00:10
+2026-01-10 12:00:10 load: started
+2026-01-10 12:00:11 load: warning: note of the running run: not written, the disk did not answer within 1s
+2026-01-10 12:00:12 load: ok after 1s
+2026-01-10 12:00:20 load: started
+2026-01-10 12:00:20 load: warning: note of the running run: not written, the disk still does not answer
+2026-01-10 12:00:21 load: ok after 1s
+`)
+		close(blocked)
+		s.setDisk(nil, nil)
+		s.wait(time.Second)
+		checkNotes(t, dir, 0)
+		s.wait(4 * time.Second) // 12:00:30.5
+		checkNotes(t, dir, 1)
+		s.wait(time.Second)
+		checkNotes(t, dir, 0)
+		s.checkOutput(`
+2026-01-10 12:00:30 load: started
+2026-01-10 12:00:31 load: ok after 1s
+`)
+	})
+}
+
+// A note that cannot be made costs one warning. Each attempt has a note of its
+// own, with the planned time and the attempt that its history entry gets.
+func TestSchedulerNotes(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 5 * time.Second, MaxDelay: 5 * time.Second}
+	runs := map[string][]fakeRun{"load": {{takes: time.Second, state: metisrun.StateFailed}}}
+	dir := t.TempDir()
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", 20*time.Second, "", retry)}, runs, func(s *schedulerTest) {
+		s.setNotes("", errors.New("disk full"))
+		s.wait(21500 * time.Millisecond)
+		s.checkOutput(`
+2026-01-10 12:00:00 load: first run at 2026-01-10 12:00:20
+2026-01-10 12:00:20 load: started
+2026-01-10 12:00:20 load: warning: note of the running run: disk full
+2026-01-10 12:00:21 load: failed after 1s (exit code 1), retry 1 of 1 in 5s, last line: report of load
+`)
+		s.setNotes(dir, nil)
+		s.wait(5 * time.Second)
+		note := readNote(t, checkNotes(t, dir, 1)[0])
+		planned, start := note.Planned.Format(time.TimeOnly), note.Start.Format(time.TimeOnly)
+		if note.Task != "load" || planned != "12:00:20" || start != "12:00:26" || note.Attempt != 2 {
+			t.Errorf("note %+v, want attempt 2 of load, planned 12:00:20, started 12:00:26", note)
+		}
+	})
+	checkNotes(t, dir, 0)
+}
+
 func TestRunOutputRunID(t *testing.T) {
 	const first = "20:34:05 metis: run run-20261224-203405-2 in /srv/etl/shop, sources none, 1 stage(s), parallel 4\n"
 	tests := map[string]struct {
@@ -699,7 +785,8 @@ func TestRunOutputRunID(t *testing.T) {
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			output := &runOutput{}
+			var named []string
+			output := &runOutput{named: func(runID string) { named = append(named, runID) }}
 			for _, text := range test.writes {
 				if n, err := output.Write([]byte(text)); n != len(text) || err != nil {
 					t.Fatalf("Write = %d, %v", n, err)
@@ -707,6 +794,9 @@ func TestRunOutputRunID(t *testing.T) {
 			}
 			if got := output.runID(); got != test.want {
 				t.Errorf("run id %q, want %q", got, test.want)
+			}
+			if got := strings.Join(named, " "); got != test.want {
+				t.Errorf("announced %q, want %q once", got, test.want)
 			}
 		})
 	}

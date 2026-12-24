@@ -2,7 +2,7 @@
 
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks of one workspace on time, without a screen.
-Of step 3 the run history is built.
+Of step 3 the run history and the notes of running runs are built.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -47,7 +47,7 @@ A nightly extract still needs only `metis run` and the OS.
   automation.toml          workspaces, limits, port, failure command
 <workspace>/
   tasks.toml              task definitions, in git
-  .automation/             state: disabled tasks, run history, lock; not in git
+  .automation/             state: disabled tasks, run history, running runs, lock; not in git
   logs/                   logs and reports of metis run, as today
 ```
 
@@ -171,8 +171,13 @@ run does a full load.
   [Killing a publish](#killing-a-publish).
 - On macOS and Linux nothing ends the tasks when metis-automation itself gets
   SIGKILL, see [Killing metis-automation](#killing-metis-automation). So it notes
-  the process group of each run in `.automation/`, and after a restart it ends the
-  runs that are left before it starts tasks (decided in #184, not built yet).
+  the process group of each run in `.automation/`, see
+  [Notes of running runs](architecture.md#notes-of-running-runs). After a restart it
+  ends the runs that are left before it starts tasks (decided in #184, not built yet).
+- The notes are written on Windows too, without the process group, so that a run
+  lost to a kill can get a history entry on every system.
+- A note that cannot be written is a warning and does not stop the tasks. A run
+  waits for its note at most 1 second.
 - One instance per workspace: it holds a lock in `.automation/`. A second one
   shows the workspace as taken and does not run its tasks.
 - Disabling a task is stored in `.automation/`, survives a restart and is clearly
@@ -368,10 +373,9 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
 1. Read and check `tasks.toml` and `automation.toml`.
 2. Run one workspace on time through `metis run`, with timeout, retries and
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
-3. State, history and deletion of old logs. Built so far: the history, see
-   [State in .automation/](architecture.md#state-in-automation). The state
-   includes the process group of each run on macOS and Linux, noted in
-   `.automation/` when the run starts.
+3. State, history and deletion of old logs. Built so far: the history and a note
+   of each running run, with its process group on macOS and Linux, see
+   [State in .automation/](architecture.md#state-in-automation).
 4. Many workspaces, `max_running` and the lock. With the lock held, and before the
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL, see [Killing metis-automation](#killing-metis-automation).
