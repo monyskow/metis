@@ -1,12 +1,58 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+// playEnv makes the test binary play another program: metis-automation, which
+// passes the variable on, or metis when the file has that name.
+const playEnv = "METIS_AUTOMATION_TEST_PLAY"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(playEnv) == "" {
+		os.Exit(m.Run())
+	}
+	if strings.HasPrefix(filepath.Base(os.Args[0]), "metis-automation") {
+		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	os.Exit(standInMetis(os.Args[1:]))
+}
+
+// standInMetis runs until it is asked to end. args is what metis run gets,
+// "run -w <workspace> ...". While it runs there is a file "running" in the
+// workspace, with the arguments after the workspace.
+func standInMetis(args []string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	running := filepath.Join(args[2], "running")
+	if err := os.WriteFile(running, []byte(strings.Join(args[3:], " ")), 0o644); err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Minute):
+	}
+	if err := os.Remove(running); err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	fmt.Println("asked to end")
+	return 130
+}
 
 const validTasks = `version = 1
 
@@ -102,10 +148,240 @@ func TestCheckExitFailed(t *testing.T) {
 }
 
 func TestBadArguments(t *testing.T) {
-	for _, args := range [][]string{nil, {"chekc"}, {"check", "-nope"}, {"check", "folder"}} {
+	for _, args := range [][]string{nil, {"chekc"}, {"check", "-nope"}, {"check", "folder"}, {"run", "-nope"}, {"run", "folder"}} {
 		var stdout, stderr bytes.Buffer
 		if code := run(args, &stdout, &stderr); code != exitUsage || stderr.Len() == 0 {
 			t.Errorf("run(%q) = %d, stderr %q, want %d and a message", args, code, stderr.String(), exitUsage)
 		}
+	}
+}
+
+const oneWorkspace = `version = 1
+
+[[workspace]]
+name = "shop"
+path = "shop"
+env = "prod"
+`
+
+// copyTestBinary copies the test binary into dir under the given program name.
+func copyTestBinary(t *testing.T, dir, name string) string {
+	t.Helper()
+	content, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, content, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// lineReader reads the output of metis-automation line by line.
+type lineReader struct {
+	t       *testing.T
+	scanner *bufio.Scanner
+}
+
+// waitFor reads until a line contains text and returns that line.
+func (r *lineReader) waitFor(text string) string {
+	r.t.Helper()
+	var read []string
+	for r.scanner.Scan() {
+		if strings.Contains(r.scanner.Text(), text) {
+			return r.scanner.Text()
+		}
+		read = append(read, r.scanner.Text())
+	}
+	r.t.Fatalf("no line with %q in the output:\n%s", text, strings.Join(read, "\n"))
+	return ""
+}
+
+// waitForMetis waits until metis run has started and returns its marker file
+// and the arguments it got after the workspace.
+func waitForMetis(t *testing.T, dir string) (running, args string) {
+	t.Helper()
+	running = filepath.Join(dir, "shop", "running")
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if content, err := os.ReadFile(running); err == nil && len(content) > 0 {
+			return running, string(content)
+		}
+	}
+	t.Fatal("metis run did not start within 30 seconds")
+	return "", ""
+}
+
+func checkMetisEnded(t *testing.T, running string) {
+	t.Helper()
+	if _, err := os.Stat(running); !os.IsNotExist(err) {
+		t.Errorf("metis run was not ended in order: %s is still there (%v)", running, err)
+	}
+}
+
+// The tasks run with the metis on the PATH, and a cancelled context stops them.
+func TestRunWorkspace(t *testing.T) {
+	bin := t.TempDir()
+	copyTestBinary(t, bin, "metis")
+	t.Setenv("PATH", bin)
+	t.Setenv(playEnv, "1")
+	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": strings.Replace(validTasks, "15s", "5s", 1)})
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	output, stdout := io.Pipe()
+	ended := make(chan error, 1)
+	go func() {
+		err := runWorkspace(ctx, dir, stdout)
+		_ = stdout.Close()
+		ended <- err
+	}()
+	reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
+	reader.waitFor(`workspace "shop": 1 task(s), run with ` + bin)
+	reader.waitFor("load: started")
+	running, args := waitForMetis(t, dir)
+	if want := "-env prod -- scripts/10_load.sql"; args != want {
+		t.Errorf("metis run got %q after the workspace, want %q", args, want)
+	}
+	stop()
+	if line := reader.waitFor("load: stopped after"); !strings.HasSuffix(line, "last line: asked to end") {
+		t.Errorf("result line %q does not end with the last line of metis run", line)
+	}
+	if err := <-ended; err != nil {
+		t.Errorf("runWorkspace: %v", err)
+	}
+	checkMetisEnded(t, running)
+}
+
+// automationProcess is a metis-automation run whose task is running.
+type automationProcess struct {
+	cmd     *exec.Cmd
+	output  io.ReadCloser
+	reader  *lineReader
+	running string // see standInMetis
+}
+
+// startAutomation starts metis-automation, through the launcher command when
+// one is given, and returns when its task is running.
+func startAutomation(t *testing.T, launcher ...string) *automationProcess {
+	t.Helper()
+	bin := t.TempDir()
+	copyTestBinary(t, bin, "metis")
+	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": strings.Replace(validTasks, "15s", "5s", 1)})
+	command := append(launcher, copyTestBinary(t, bin, "metis-automation"), "run", "-dir", dir)
+	cmd := exec.Command(command[0], command[1:]...)
+	cmd.Env = append(os.Environ(), playEnv+"=1")
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
+	reader.waitFor("load: started")
+	running, _ := waitForMetis(t, dir)
+	return &automationProcess{cmd: cmd, output: output, reader: reader, running: running}
+}
+
+// checkStopped waits for the end of metis-automation and checks that it and its
+// task ended in order.
+func (p *automationProcess) checkStopped(t *testing.T) {
+	t.Helper()
+	if err := p.cmd.Wait(); err != nil {
+		t.Errorf("metis-automation: %v, want exit code 0", err)
+	}
+	checkMetisEnded(t, p.running)
+}
+
+// Every signal stops the running task in order and gives exit code 0, also
+// when nobody reads the output any more, as after CTRL+C in "... | tee log".
+func TestRunSignals(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no signals to send; TestRunWorkspace covers the stop")
+	}
+	tests := map[string]struct {
+		signal      syscall.Signal
+		closeOutput bool
+	}{
+		"SIGTERM":                     {syscall.SIGTERM, false},
+		"SIGINT":                      {syscall.SIGINT, false},
+		"SIGHUP":                      {syscall.SIGHUP, false},
+		"SIGINT with a closed output": {syscall.SIGINT, true},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if signal.Ignored(test.signal) {
+				t.Skipf("the tests run with %s ignored, as under nohup", name)
+			}
+			automation := startAutomation(t)
+			if test.closeOutput {
+				if err := automation.output.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := automation.cmd.Process.Signal(test.signal); err != nil {
+				t.Fatal(err)
+			}
+			if !test.closeOutput {
+				automation.reader.waitFor("load: stopped after")
+			}
+			automation.checkStopped(t)
+		})
+	}
+}
+
+// A script ignores SIGINT for a program it starts in the background. CTRL+C is
+// then meant for another program, and SIGTERM still stops this one.
+func TestRunIgnoredSIGINT(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no signals to ignore")
+	}
+	t.Parallel()
+	automation := startAutomation(t, "sh", "-c", `trap "" INT; exec "$0" "$@"`)
+	if err := automation.cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	// The stand-in for metis would end at once.
+	time.Sleep(time.Second)
+	if _, err := os.Stat(automation.running); err != nil {
+		t.Errorf("the ignored SIGINT stopped the task: %v", err)
+	}
+	if err := automation.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	automation.reader.waitFor("load: stopped after")
+	automation.checkStopped(t)
+}
+
+// Each of these is an error on stderr before any task starts.
+func TestRunStartErrors(t *testing.T) {
+	noMetis := t.TempDir()
+	t.Setenv("PATH", noMetis)
+	tests := map[string]struct {
+		config string
+		tasks  map[string]string
+		want   string
+	}{
+		"invalid automation.toml": {oneWorkspace + "ports = 1\n", map[string]string{"shop": validTasks}, `unknown key "ports"`},
+		"invalid tasks.toml":      {oneWorkspace, map[string]string{"shop": validTasks + "retries = 3\n"}, `task "load": unknown key "retries"`},
+		"two workspaces":          {twoWorkspaces, map[string]string{"shop": validTasks, "erp": validTasks}, "has 2 workspaces, only one workspace is supported so far"},
+		"no workspace":            {"version = 1\n", nil, "has 0 workspaces"},
+		"no tasks":                {oneWorkspace, map[string]string{"shop": "version = 1\n"}, `workspace "shop" has no tasks`},
+		"no metis":                {oneWorkspace, map[string]string{"shop": validTasks}, "nor on the PATH"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"run", "-dir", newAutomation(t, test.config, test.tasks)}, &stdout, &stderr)
+			if code != exitFailed || stdout.Len() > 0 || !strings.HasPrefix(stderr.String(), "error: ") || !strings.Contains(stderr.String(), test.want) {
+				t.Errorf("code %d, stdout %q, stderr %q, want code %d and an error with %q", code, stdout.String(), stderr.String(), exitFailed, test.want)
+			}
+		})
 	}
 }

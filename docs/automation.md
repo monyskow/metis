@@ -1,8 +1,8 @@
 # Metis automation: concept
 
-Status: concept. Only step 1 of the [order of work](#order-of-work) is built:
-reading and checking `tasks.toml` and `automation.toml`. `docs/architecture.md`
-describes only what exists.
+Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
+`metis-automation run` runs the tasks of one workspace on time, without a screen.
+`docs/architecture.md` describes only what exists.
 
 ## What it is
 
@@ -112,6 +112,10 @@ retry = { count = 3, delay = "5m", max_delay = "15m" }
 - `max_running` limits the tasks running at once in all workspaces together.
 - A task that has to wait for `exclusive` or `max_running` waits in a queue, at
   most once per task.
+- When the clock of the server is set by more than one interval, or by more than
+  12 hours for `daily_at`, the task is planned again from the new time, as after a
+  restart. A smaller change keeps the plan. A computer that was asleep sees the
+  same as a clock set forward.
 - After a restart nothing is caught up. The screen shows that a planned run was
   missed, and a person can start it with "run now".
 
@@ -153,7 +157,7 @@ run does a full load.
   timed out, stopped, missed, disabled.
 - Stop and timeout first ask `metis run` to end (SIGTERM, on Windows
   CTRL+BREAK), so that it still writes its report, and kill it when it does not
-  end within a few seconds.
+  end within 10 seconds.
 - A Windows service has no console, and CTRL+BREAK needs one. metis-automation
   makes one console at its start, which nobody sees, and starts each `metis run`
   in it, in a process group of its own, see [Windows service](#windows-service).
@@ -164,6 +168,10 @@ run does a full load.
 - On macOS and Linux a kill (SIGKILL) must reach `metis run` and its DuckDB
   processes. SIGKILL of `metis run` alone leaves DuckDB running, see
   [Killing a publish](#killing-a-publish).
+- On macOS and Linux nothing ends the tasks when metis-automation itself gets
+  SIGKILL, see [Killing metis-automation](#killing-metis-automation). So it notes
+  the process group of each run in `.automation/`, and after a restart it ends the
+  runs that are left before it starts tasks (decided in #184, not built yet).
 - One instance per workspace: it holds a lock in `.automation/`. A second one
   shows the workspace as taken and does not run its tasks.
 - Disabling a task is stored in `.automation/`, survives a restart and is clearly
@@ -244,8 +252,34 @@ the server, three times per case and server.
   changes were all on the server, although the run was dead (3 of 3 on 2019).
   After SIGTERM none were (3 of 3).
 
+This is about SIGKILL of `metis run`. After SIGKILL of metis-automation the next
+statement does start, see [Killing metis-automation](#killing-metis-automation).
+
 Not measured: killing a publish on Windows, a remote or busy SQL Server, Linux,
 several workspaces at once.
+
+### Killing metis-automation
+
+Test for issue #183 with the real metis and DuckDB and a script of `COPY`
+statements: SIGKILL of the process that started `metis run`, during the first
+statement. SIGTERM and CTRL+C are not affected, the tasks then end in order.
+
+| System | Runs | What still ran |
+|---|---|---|
+| macOS arm64, second statement takes 6 to 8 s | 5 | the first and the second statement in full, not the third |
+| macOS arm64, second statement is instant | 3 | the first (up to 57 s) and the second statement; in one of the runs the third too |
+| Linux amd64 (Rosetta), second statement is instant | 3 | the first and the second statement, not the third |
+
+- `metis run` notices only when it next prints a line, because nobody reads its
+  output any more. A long statement prints nothing, so `metis run` and DuckDB go on
+  until it ends, however long it takes. DuckDB has already started the statement
+  after it when `metis run` dies, so that one runs in full too. No report is written.
+- The lock on the DuckDB file is held all that time. Opening the file 5 seconds
+  after the kill failed with `Could not set lock on file` (2 runs on macOS; not
+  checked on Linux). A task without a DuckDB file has no such protection from a
+  second copy.
+- On Windows the job object ended `metis run` and DuckDB, see
+  [Windows service](#windows-service).
 
 ### Windows service
 
@@ -333,8 +367,13 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
 1. Read and check `tasks.toml` and `automation.toml`.
 2. Run one workspace on time through `metis run`, with timeout, retries and
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
-3. State, history and deletion of old logs.
-4. Many workspaces, `max_running` and the lock.
+3. State, history and deletion of old logs. The state includes the process group of
+   each run on macOS and Linux, noted in `.automation/` when the run starts.
+4. Many workspaces, `max_running` and the lock. With the lock held, and before the
+   first task starts, end the runs that are left from a metis-automation that got
+   SIGKILL, see [Killing metis-automation](#killing-metis-automation).
 5. Screen.
 6. Failure command with an example script.
-7. Windows service and packaging.
+7. Windows service and packaging. Check whether a user who logs off makes Windows
+   send `CTRL_LOGOFF_EVENT` to a `metis run` under the service and so cancels it.
+   This is only a suspicion, nobody has seen it.

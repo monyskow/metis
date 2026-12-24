@@ -1,6 +1,7 @@
-// Package automation reads and checks the two files of metis-automation:
-// automation.toml, with the settings and the list of workspaces, and
-// tasks.toml, with the tasks of one workspace. The rules live only here, so
+// Package automation runs the tasks of a workspace at their planned times. It
+// also reads and checks the two files of metis-automation: automation.toml,
+// with the settings and the list of workspaces, and tasks.toml, with the tasks
+// of one workspace. The rules of the files live only here, so
 // that everything that reads or writes the files agrees on them.
 package automation
 
