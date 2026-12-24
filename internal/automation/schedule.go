@@ -2,9 +2,10 @@ package automation
 
 import "time"
 
-// dailyClockCorrection is how far the clock may be set back before a task with
-// DailyAt is planned again. Up to half a day, skipping the repeated time leaves
-// a gap between two runs that is closer to one day than running at it again.
+// dailyClockCorrection is how far the clock may be set before a task with
+// DailyAt is planned again. After it was set back by up to half a day, skipping
+// the repeated time leaves a gap between two runs that is closer to one day
+// than running at it again.
 const dailyClockCorrection = 12 * time.Hour
 
 // FirstRun returns the first planned time of the task after metis-automation
@@ -30,11 +31,7 @@ func (t Task) FirstRun(start time.Time, zone *time.Location) time.Time {
 // dailyClockCorrection, that could stop the task for as long as the clock was
 // wrong, so the task is planned again as by FirstRun.
 func (t Task) NextRun(planned, now time.Time, zone *time.Location) (next time.Time, skipped int) {
-	correction := t.Every
-	if t.DailyAt != nil {
-		correction = dailyClockCorrection
-	}
-	if planned.Sub(now) > correction {
+	if planned.Sub(now) > t.clockCorrection() {
 		return t.FirstRun(now, zone), 0
 	}
 	if t.DailyAt != nil {
@@ -48,6 +45,15 @@ func (t Task) NextRun(planned, now time.Time, zone *time.Location) (next time.Ti
 	// Negative when the clock was set back by exactly one interval.
 	passed := max(0, now.Sub(planned)/t.Every)
 	return planned.Add((passed + 1) * t.Every).In(zone), int(passed)
+}
+
+// clockCorrection is the largest change of the clock that leaves the plan of
+// the task as it is.
+func (t Task) clockCorrection() time.Duration {
+	if t.DailyAt != nil {
+		return dailyClockCorrection
+	}
+	return t.Every
 }
 
 // RetryWait returns how long a failed task waits before the given retry, where

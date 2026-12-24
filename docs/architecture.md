@@ -32,7 +32,7 @@ file server, workspace conventions and logging. All data work is DuckDB.
 | `httpserver` extension | HTTP API for the UI | Query.Farm repository build (the community repository has only a stub for 2.x), MIT, repo Query-farm/httpserver; links OpenSSL statically |
 | `mssql` extension | SQL Server over native TDS | Community extension, v0.3.x, hugr-lab |
 | workspace | User's scripts and data | Plain folder, see below |
-| `metis-automation` | Optional second program, Go; so far it only checks its two files | Not in the release zip yet, see [metis-automation](#metis-automation) |
+| `metis-automation` | Optional second program, Go; starts `metis run` at planned times, so far for one workspace | Not in the release zip yet, see [metis-automation](#metis-automation) |
 
 ## Distribution layout
 
@@ -1361,15 +1361,23 @@ Recommendation:
 
 ## metis-automation
 
-The optional second program (`cmd/metis-automation`) that will start tasks
+The optional second program (`cmd/metis-automation`) that starts tasks
 through `metis run` at planned times. The concept, with the parts that are
 not built, is [automation.md](automation.md). Built so far: reading and
-checking its two files (#176). `scripts/build.sh` does not build it, so it is
-not in the release zip.
+checking its two files (#176) and running the tasks of one workspace (#184).
+`scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
 metis-automation check [-dir <automation folder>]      # default: the current folder
+metis-automation run   [-dir <automation folder>]
 ```
+
+| Package | Role |
+|---|---|
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`) |
+| `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
+
+### metis-automation check
 
 `check` reads `automation.toml` in the folder and the `tasks.toml` of every
 workspace it lists. It prints one line per valid file and one `error:` line
@@ -1386,6 +1394,81 @@ error: workspace "erp": /srv/etl/erp/tasks.toml: task "load": every is 1s, the s
 | 0 | every file is valid |
 | 1 | at least one error, also when a file or a workspace folder is missing |
 | 2 | unknown command, flag or argument |
+
+### metis-automation run
+
+`run` runs the tasks of the workspace until CTRL+C or SIGTERM. It then starts
+nothing more, stops the running tasks and exits when they have ended.
+
+| Code | When |
+|---|---|
+| 0 | stopped by a signal, whatever the results of the tasks were |
+| 1 | an error at the start: an invalid or missing file, no workspace or more than one (only one is supported so far), a workspace without tasks, or no metis found |
+| 2 | unknown flag or argument |
+
+An error at the start is one or more `error:` lines on stderr, and no task has
+started then. The files are read once; a change needs a restart.
+
+Every start and every result is one line on stdout with the local time:
+
+```
+workspace "shop": 2 task(s), run with /opt/metis/metis
+2026-12-24 20:33:39 load: first run at 2026-12-24 20:33:44
+2026-12-24 20:33:39 report: first run at 2026-12-25 04:00:00
+2026-12-24 20:33:44 load: started
+2026-12-24 20:34:01 load: ok after 17.157s, 3 planned run(s) skipped
+2026-12-24 20:34:04 load: started
+2026-12-24 20:34:05 load: failed after 98ms (exit code 1), retry 1 of 2 in 2s, last line: 20:34:05 metis: run run-20261224-203405 failed in 26ms, report logs/run-20261224-203405.json
+2026-12-24 20:34:07 load: started, retry 1 of 2
+2026-12-24 20:34:08 stopping 1 running task(s)
+2026-12-24 20:34:08 load: stopped after 1.02s, last line: 20:34:08 metis: run run-20261224-203407 cancelled in 960ms, report logs/run-20261224-203407.json
+```
+
+- The results are `ok`, `failed`, `timed out` and `stopped`. For all but `ok`
+  the line ends with the last line `metis run` printed: its report, or the
+  reason why it did not start a script. These lines are for people and are not
+  a [stable interface](#stable-interface).
+- Besides CTRL+C and SIGTERM, SIGHUP (the terminal was closed) and SIGPIPE
+  (nobody reads stdout any more) stop it too. They would otherwise end
+  metis-automation alone and leave its tasks running on macOS and Linux.
+  Under `nohup` SIGHUP stays ignored. A second CTRL+C does nothing: a task
+  that does not end is killed after 10 seconds anyway.
+
+`RunWorkspace` in `scheduler.go` is one loop that owns the state of all tasks.
+Each run is a goroutine that reports back when it has ended.
+
+- A planned time puts the task into a queue, first in, first out. When the task
+  is running or already in the queue, the planned time is only counted, and the
+  next result line names the count.
+- A task leaves the queue when no other task with its `exclusive` name is
+  running.
+- A failed or timed out task waits for its retry outside the queue, so it holds
+  nothing. The next planned run replaces a retry that has not started, also one
+  in the queue.
+- Planned times follow the clock of the server. The loop looks at it at least
+  once a second, because a timer does not notice that the clock was set. When it
+  was set back or forward by more than one interval, or by more than 12 hours
+  for `daily_at`, the task is planned again from the new time and a line says
+  so. After a smaller change forward over a planned time the task runs at once.
+  The wait of a retry does not depend on the clock.
+
+### Running one metis run
+
+`metisrun.Find` takes metis from the folder of metis-automation, otherwise from
+the PATH. `metisrun.Run` returns when no process of the run is left, so the next
+run can open the DuckDB file.
+
+- A stop and a timeout ask `metis run` to end (SIGTERM, on Windows CTRL+BREAK),
+  so that it writes its report, and kill it after 10 seconds.
+- On macOS and Linux every run is a process group. What is left of it after
+  `metis run` has exited is killed.
+- On Windows every run is in a job object of its own, and metis-automation is in
+  one with kill-on-close, so its tasks end with it however it ends. It makes a
+  console when it has none, because CTRL+BREAK needs one.
+- After SIGKILL of metis-automation on macOS and Linux its tasks run on, see
+  [Killing metis-automation](automation.md#killing-metis-automation).
+
+### Files of metis-automation
 
 Package `internal/automation` holds the rules, `ReadConfig` for
 `automation.toml` and `ReadTasks` for `tasks.toml`:

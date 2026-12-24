@@ -1,23 +1,27 @@
 // Command metis-automation is the optional companion of metis that starts
-// tasks at their planned time. So far it only checks its two files.
+// the tasks of a workspace at their planned time.
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/monyskow/metis/internal/automation"
+	"github.com/monyskow/metis/internal/metisrun"
 	"github.com/monyskow/metis/internal/workspace"
 )
 
 // Exit codes, with the same meaning as those of metis.
 const (
-	exitOK     = 0
-	exitFailed = 1 // check found an error
+	exitOK     = 0 // also run stopped by a signal
+	exitFailed = 1 // check found an error, or run could not start
 	exitUsage  = 2 // unknown command or flag
 )
 
@@ -25,6 +29,7 @@ const usage = `metis-automation: runs metis tasks at planned times (in developme
 
 Usage:
   metis-automation check [flags]   check automation.toml and the tasks.toml of every workspace
+  metis-automation run [flags]     run the tasks of the workspace at their planned times
 
 Run "metis-automation <command> -h" for flags.
 `
@@ -41,6 +46,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "check":
 		return cmdCheck(args[1:], stdout, stderr)
+	case "run":
+		return cmdRun(args[1:], stdout, stderr)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 		return exitOK
@@ -50,27 +57,93 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdCheck(args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("check", flag.ContinueOnError)
+	dir, code, ok := parseDir("check", args, stderr)
+	if !ok {
+		return code
+	}
+	if !check(dir, stdout) {
+		return exitFailed
+	}
+	return exitOK
+}
+
+func cmdRun(args []string, stdout, stderr io.Writer) int {
+	dir, code, ok := parseDir("run", args, stderr)
+	if !ok {
+		return code
+	}
+	// The signals stay caught until the tasks have ended: a second CTRL+C that
+	// ended this process would leave them running on macOS and Linux.
+	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
+	defer stop()
+	if err := runWorkspace(ctx, dir, stdout); err != nil {
+		printErrors(stderr, "", err)
+		return exitFailed
+	}
+	return exitOK
+}
+
+// stopSignals returns the signals that stop the tasks. Besides CTRL+C and
+// SIGTERM these are the two that would end this process without its tasks when
+// the terminal is closed or the program that reads stdout is gone.
+func stopSignals() []os.Signal {
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE}
+	// nohup ignores SIGHUP on purpose, and catching it would undo that.
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signals
+}
+
+// parseDir reads the flags of a command, which are the same for all of them.
+// When ok is false, the command ends with the exit code.
+func parseDir(command string, args []string, stderr io.Writer) (dir string, code int, ok bool) {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	dir := flags.String("dir", ".", "automation `folder`, the one with "+automation.ConfigFile)
+	flags.StringVar(&dir, "dir", ".", "automation `folder`, the one with "+automation.ConfigFile)
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: metis-automation check [flags]")
+		fmt.Fprintf(stderr, "Usage: metis-automation %s [flags]\n", command)
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
+			return "", exitOK, false
 		}
-		return exitUsage
+		return "", exitUsage, false
 	}
 	if flags.NArg() > 0 {
 		flags.Usage()
-		return exitUsage
+		return "", exitUsage, false
 	}
-	if !check(*dir, stdout) {
-		return exitFailed
+	return dir, exitOK, true
+}
+
+// runWorkspace runs the tasks of the only workspace in the automation folder
+// dir until ctx is cancelled. An error means that no task was started.
+func runWorkspace(ctx context.Context, dir string, stdout io.Writer) error {
+	config, err := automation.ReadConfig(dir)
+	if err != nil {
+		return err
 	}
-	return exitOK
+	if count := len(config.Workspaces); count != 1 {
+		return fmt.Errorf("%s has %d workspaces, only one workspace is supported so far", automation.ConfigFile, count)
+	}
+	entry := config.Workspaces[0]
+	tasks, err := readWorkspaceTasks(entry.Path)
+	if err != nil {
+		return err
+	}
+	// Nothing would ever run: a changed file is not read again.
+	if len(tasks) == 0 {
+		return fmt.Errorf("workspace %q has no tasks", entry.Name)
+	}
+	metis, err := metisrun.Find()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "workspace %q: %d task(s), run with %s\n", entry.Name, len(tasks), metis)
+	automation.RunWorkspace(ctx, metis, entry, tasks, stdout)
+	return nil
 }
 
 // check prints the result of automation.toml and of every workspace in it, and
