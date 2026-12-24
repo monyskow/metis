@@ -2,7 +2,8 @@
 
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks of one workspace on time, without a screen.
-Of step 3 the run history and the notes of running runs are built.
+Step 3 is built: the run history, the notes of running runs and the deletion of
+old logs.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -60,6 +61,8 @@ copies everything. The automation folder holds configuration only.
 version = 1
 port = 8080
 max_running = 2
+keep_successful_logs = "48h"
+keep_other_logs = "720h"
 
 [on_failure]
 command = ["powershell", "-File", "notify.ps1"]
@@ -210,9 +213,15 @@ can be added later.
 ## Logs
 
 A run of three scripts wrote about 43 KB in 2 files in the spike. At 15 seconds
-that is about 250 MB and 11,500 files a day. metis-automation deletes the logs and
-reports of its own runs: successful ones after 1 day, others after 30 days, both
-configurable. It never deletes files of a `metis run` started by a person.
+that is about 250 MB and 11,500 files a day. metis-automation deletes the logs,
+reports and history entries of its own runs: successful ones after 1 day
+(`keep_successful_logs`), all others after 30 days (`keep_other_logs`). Both are
+durations in `automation.toml`, such as `"24h"`, for all tasks together. A failed
+run is needed longer, because somebody may look for the reason days later.
+
+It deletes only the files that its history names, so never those of a `metis run`
+started by a person. See
+[Deletion of old runs](architecture.md#deletion-of-old-runs).
 
 ## What was measured
 
@@ -373,8 +382,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
 1. Read and check `tasks.toml` and `automation.toml`.
 2. Run one workspace on time through `metis run`, with timeout, retries and
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
-3. State, history and deletion of old logs. Built so far: the history and a note
-   of each running run, with its process group on macOS and Linux, see
+3. State, history and deletion of old logs. Built, see
    [State in .automation/](architecture.md#state-in-automation).
 4. Many workspaces, `max_running` and the lock. With the lock held, and before the
    first task starts, end the runs that are left from a metis-automation that got

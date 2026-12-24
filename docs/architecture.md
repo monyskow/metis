@@ -1365,7 +1365,8 @@ The optional second program (`cmd/metis-automation`) that starts tasks
 through `metis run` at planned times. The concept, with the parts that are
 not built, is [automation.md](automation.md). Built so far: reading and
 checking its two files (#176), running the tasks of one workspace (#184),
-keeping their run history (#188) and noting each running run (#192).
+keeping their run history (#188), noting each running run (#192) and deleting
+old logs (#189).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1375,7 +1376,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
 
 ### metis-automation check
@@ -1468,6 +1469,7 @@ is made when the first run starts, never by `check`.
 | File | Content |
 |---|---|
 | `history.jsonl` | the run history: one JSON object per ended run, oldest first |
+| `history.jsonl.new` | the next history while old entries are removed, see [Deletion of old runs](#deletion-of-old-runs) |
 | `running/<start>-<number>.jsonl` | the note of one running run, see [Notes of running runs](#notes-of-running-runs) |
 | `.gitignore` | `*`, so the folder stays out of git whatever the `.gitignore` of the workspace says |
 
@@ -1497,7 +1499,34 @@ A line of the history, here on several lines:
   up to 1000 entries wait, and a stop waits for them at most 2 seconds.
 - A run that is going on when metis-automation is killed gets no entry. Its note
   stays.
-- Nothing deletes old entries yet.
+
+#### Deletion of old runs
+
+`metis-automation run` deletes the log, the report and the history entry of a run
+when its `end` is longer ago than `keep_successful_logs` (result `ok`) or
+`keep_other_logs` (every other result) of `automation.toml`. It does so right
+after the start and then every hour, in a goroutine of its own. So a file can stay
+up to an hour longer.
+
+- Only files that the history names are deleted, and only when the name is one
+  that `metis run` gives: `logs/run-<ts>.log` or `logs/run-<ts>.json`. A link or a
+  folder with such a name stays. `logs` itself may be a link, `metis run` then
+  writes there too.
+- The report goes first and the log last. As long as the log exists, `metis run`
+  gives its name to no other run.
+- An entry stays until its files are gone, so the next try is an hour later. All
+  failures of one try are one line: `warning: old logs not deleted, next try in
+  1h0m0s: 3 run(s), the first one: logs/run-20261224-203344.log: <error>`. A file
+  that is already gone is no error.
+- A line of the history that cannot be read, or that has no `end`, stays as it is.
+  An `end` in the future is not old. The clock of the server decides: when it is
+  wrongly set forward by a month, the logs of that month are deleted.
+- The lines that stay are written to `history.jsonl.new`, which then replaces
+  `history.jsonl` by a rename. A crash or a full disk leaves the old file or the new
+  one. Entries appended in the meantime are copied under a lock that also every
+  append takes, so an append waits only for that copy and the rename.
+- A stop ends the deletion before the next file and waits at most 2 seconds for a
+  disk that hangs. Entries whose files are already gone go at the next start.
 
 #### Notes of running runs
 
@@ -1593,6 +1622,8 @@ Package `internal/automation` holds the rules, `ReadConfig` for
 | `version` | yes | `1` |
 | `port` | no, 8080 | 1 to 65535 |
 | `max_running` | no, 2 | at least 1 |
+| `keep_successful_logs` | no, `"24h"` | a duration, for the logs, reports and history entries of `ok` runs |
+| `keep_other_logs` | no, `"720h"` | the same for all other runs |
 | `[on_failure]` `command` | yes, in the table | list of texts, the program first; the table itself is optional |
 | `[[workspace]]` `name` | yes | different for every workspace |
 | `[[workspace]]` `path` | yes | a relative path starts at the automation folder |
@@ -1610,7 +1641,8 @@ Package `internal/automation` holds the rules, `ReadConfig` for
 | `exclusive` | no | a name |
 | `retry` | no | `count` (at least 1), `delay` and `max_delay`, all three required |
 
-A duration is a text in Go's format above zero: `"15s"`, `"30m"`, `"1h30m"`.
+A duration is a text in Go's format above zero: `"15s"`, `"30m"`, `"1h30m"`. It
+has no unit for days in either file: 30 days are `"720h"`.
 A file without tasks or workspaces is valid, so the last one can be removed.
 
 ## Offline extension loading

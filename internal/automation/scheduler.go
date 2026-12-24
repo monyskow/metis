@@ -47,7 +47,8 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 // a later line says how many. They do not wait for the history either: when it
 // cannot be written, a line warns. While a run goes on, a note in the workspace
 // says so, also after a kill of this process. A run waits for its note, but only
-// for noteLimit, and then starts without one and with a warning.
+// for noteLimit, and then starts without one and with a warning. Old runs are
+// deleted in the background, as the keep times of the workspace say.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, out io.Writer) {
 	lines := newLineWriter(out, time.Now, time.Local)
 	defer lines.close()
@@ -55,6 +56,9 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 	notes := newNoteKeeper(func(run runningRun, warn func(err error)) (*runNote, error) {
 		return createNote(ws.Path, run, warn)
 	})
+	deletion := newLogDeletion(ws, time.Now)
+	deletion.start(ctx)
+	defer deletion.wait()
 	s := &scheduler{
 		run: func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error) {
 			return metisrun.Run(ctx, metisrun.Options{
@@ -68,9 +72,12 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		lines: lines,
 		notes: notes,
 		history: newHistoryWriter(func(run recordedRun) error {
+			deletion.historyLock.Lock()
+			defer deletion.historyLock.Unlock()
 			return notes.recordRun(ws.Path, run)
 		}),
-		ended: make(chan endedRun),
+		deletionWarnings: deletion.warnings,
+		ended:            make(chan endedRun),
 	}
 	s.runTasks(ctx, tasks)
 }
@@ -86,6 +93,8 @@ type scheduler struct {
 	lines   *lineWriter
 	notes   *noteKeeper
 	history *historyWriter
+	// deletionWarnings is nil when no old runs are deleted.
+	deletionWarnings <-chan string
 
 	tasks   []*scheduledTask
 	queue   []*scheduledTask // first in, first out
@@ -152,6 +161,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		case warning := <-s.history.warnings:
 			s.lines.print(warning)
 		case warning := <-s.notes.warnings:
+			s.lines.print(warning)
+		case warning := <-s.deletionWarnings:
 			s.lines.print(warning)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because

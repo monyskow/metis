@@ -89,7 +89,10 @@ func TestReadConfigDocExample(t *testing.T) {
 		Port:       8080,
 		MaxRunning: 2,
 		OnFailure:  []string{"powershell", "-File", "notify.ps1"},
-		Workspaces: []Workspace{{Name: "mal-dashboards", Path: path, Env: "prod"}},
+		Workspaces: []Workspace{{
+			Name: "mal-dashboards", Path: path, Env: "prod",
+			KeepSuccessfulLogs: 48 * time.Hour, KeepOtherLogs: 30 * 24 * time.Hour,
+		}},
 	}
 	if !reflect.DeepEqual(config, want) {
 		t.Errorf("config = %+v, want %+v", config, want)
@@ -135,7 +138,10 @@ func TestReadConfigDefaults(t *testing.T) {
 	want := &Config{
 		Port:       8080,
 		MaxRunning: 2,
-		Workspaces: []Workspace{{Name: "shop", Path: filepath.Join(filepath.Dir(dir), "shop")}},
+		Workspaces: []Workspace{{
+			Name: "shop", Path: filepath.Join(filepath.Dir(dir), "shop"),
+			KeepSuccessfulLogs: 24 * time.Hour, KeepOtherLogs: 30 * 24 * time.Hour,
+		}},
 	}
 	if !reflect.DeepEqual(config, want) {
 		t.Errorf("config = %+v, want %+v", config, want)
@@ -163,6 +169,11 @@ func TestReadConfigErrors(t *testing.T) {
 			[]string{`workspace "shop": env "sources.prod.sql" is not valid, use only <env> of sources.<env>.sql`}},
 		{"port out of range", "version = 1\nport = 70000\n" + shop,
 			[]string{`port is 70000, it must be from 1 to 65535`}},
+		{"keep times", "version = 1\nkeep_successful_logs = \"0s\"\nkeep_other_logs = \"30d\"\n" + shop,
+			[]string{
+				`keep_successful_logs is "0s", it must be above zero`,
+				`keep_other_logs is "30d", it must be a duration such as "15s", "30m" or "1h30m"`,
+			}},
 		{"no command", "version = 1\n[on_failure]\n" + shop, []string{`[on_failure]: missing key "command"`}},
 		{"command as text", "version = 1\n[on_failure]\ncommand = \"notify.ps1\"\n" + shop,
 			[]string{`[on_failure]: command must be a list of texts in quotes`}},
@@ -200,9 +211,8 @@ func TestReadConfigKeepsReadableWorkspaces(t *testing.T) {
 	if err == nil {
 		t.Fatal("no error for the workspace without a path")
 	}
-	want := []Workspace{{Name: "shop", Path: filepath.Join(dir, "shop")}}
-	if !reflect.DeepEqual(config.Workspaces, want) {
-		t.Errorf("workspaces = %+v, want %+v", config.Workspaces, want)
+	if len(config.Workspaces) != 1 || config.Workspaces[0].Name != "shop" || config.Workspaces[0].Path != filepath.Join(dir, "shop") {
+		t.Errorf("workspaces = %+v, want only shop", config.Workspaces)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"math"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -18,6 +19,9 @@ const (
 
 	defaultPort       = 8080
 	defaultMaxRunning = 2
+
+	defaultKeepSuccessfulLogs = 24 * time.Hour
+	defaultKeepOtherLogs      = 30 * 24 * time.Hour
 )
 
 // Config is the content of automation.toml.
@@ -40,6 +44,11 @@ type Workspace struct {
 	Path string
 	// Env picks sources.<env>.sql, as metis run -env does. It may be empty.
 	Env string
+	// KeepSuccessfulLogs is how long the logs, reports and history entries of
+	// successful runs stay after their end, KeepOtherLogs the same for all other
+	// runs. The file has them once, for all workspaces. Zero keeps them forever.
+	KeepSuccessfulLogs time.Duration
+	KeepOtherLogs      time.Duration
 }
 
 // ReadConfig reads automation.toml in the folder dir. The error joins every
@@ -56,7 +65,7 @@ func ReadConfig(dir string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	top.checkKeys([]string{"version"}, []string{"port", "max_running", "on_failure", "workspace"})
+	top.checkKeys([]string{"version"}, []string{"port", "max_running", "keep_successful_logs", "keep_other_logs", "on_failure", "workspace"})
 
 	config := &Config{Port: defaultPort, MaxRunning: defaultMaxRunning}
 	if port, ok := top.integerBetween("port", 1, math.MaxUint16); ok {
@@ -69,8 +78,25 @@ func ReadConfig(dir string) (*Config, error) {
 		onFailure.checkKeys([]string{"command"}, nil)
 		config.OnFailure, _ = onFailure.texts("command")
 	}
+	keepSuccessful, keepOther := readKeepTimes(top)
 	config.Workspaces = readWorkspaces(top, dir)
+	for i := range config.Workspaces {
+		config.Workspaces[i].KeepSuccessfulLogs = keepSuccessful
+		config.Workspaces[i].KeepOtherLogs = keepOther
+	}
 	return config, top.problems.err()
+}
+
+// readKeepTimes returns how long the logs of successful and of other runs stay.
+func readKeepTimes(top *table) (successful, other time.Duration) {
+	successful, other = defaultKeepSuccessfulLogs, defaultKeepOtherLogs
+	if keep, ok := top.duration("keep_successful_logs"); ok {
+		successful = keep
+	}
+	if keep, ok := top.duration("keep_other_logs"); ok {
+		other = keep
+	}
+	return successful, other
 }
 
 // readWorkspaces returns the [[workspace]] entries that have a name and a path.
