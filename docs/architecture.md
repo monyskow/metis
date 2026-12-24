@@ -1364,8 +1364,8 @@ Recommendation:
 The optional second program (`cmd/metis-automation`) that starts tasks
 through `metis run` at planned times. The concept, with the parts that are
 not built, is [automation.md](automation.md). Built so far: reading and
-checking its two files (#176), running the tasks of one workspace (#184) and
-keeping their run history (#188).
+checking its two files (#176), running the tasks of one workspace (#184),
+keeping their run history (#188) and noting each running run (#192).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1375,7 +1375,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
 
 ### metis-automation check
@@ -1463,11 +1463,12 @@ Each run is a goroutine that reports back when it has ended.
 ### State in .automation/
 
 `metis-automation run` keeps its state in `<workspace>/.automation/`. The folder
-is made when the first run has ended, never by `check`.
+is made when the first run starts, never by `check`.
 
 | File | Content |
 |---|---|
 | `history.jsonl` | the run history: one JSON object per ended run, oldest first |
+| `running/<start>-<number>.jsonl` | the note of one running run, see [Notes of running runs](#notes-of-running-runs) |
 | `.gitignore` | `*`, so the folder stays out of git whatever the `.gitignore` of the workspace says |
 
 A line of the history, here on several lines:
@@ -1494,8 +1495,63 @@ A line of the history, here on several lines:
   the disk. An entry that cannot be written is lost, and a line says so:
   `load: warning: run is missing in the history: <error>`. When the disk hangs,
   up to 1000 entries wait, and a stop waits for them at most 2 seconds.
-- A run that is going on when metis-automation is killed gets no entry.
+- A run that is going on when metis-automation is killed gets no entry. Its note
+  stays.
 - Nothing deletes old entries yet.
+
+#### Notes of running runs
+
+Every run has a note, a file of its own in `.automation/running/`. It exists
+before `metis run` starts and is removed when the run is in the history. So a
+note that is left tells of a run that metis-automation could not finish.
+Nothing reads the notes yet (#190).
+
+A line is the whole note as JSON, and the last line that can be read counts. The
+last one of a run on macOS, here on several lines:
+
+```
+{"task":"load","planned":"2026-12-24T20:33:44+01:00",
+ "start":"2026-12-24T20:33:44.512+01:00","attempt":1,
+ "group":41873,"leader_start":"1798140824515873",
+ "log":"logs/run-20261224-203344.log"}
+```
+
+- `task`, `planned` and `attempt` are those of the later history entry. `start`
+  is just before the start of `metis run`.
+- `group` and `leader_start` are added right after the start: the process group,
+  and `metisrun.LeaderStart` of the `metis run` that leads it. A process that got
+  the same number later has another start. Windows has neither key.
+- `log` is added when `metis run` prints the id of the run.
+- Lines are added to the file and it is never replaced, because a new file would
+  not have the lock. A line that was cut off costs only what it added.
+
+On macOS and Linux metis-automation locks the note (`flock`) and every process
+of the run inherits the open file. The lock is free when the last of them has
+ended. After a kill of metis-automation a note tells:
+
+| Note | Meaning |
+|---|---|
+| locked | the run goes on, or a part of it: DuckDB can outlive `metis run` |
+| locked, without `group` | the same; the kill came right after the start, or the disk was full |
+| not locked | no process of the run is left; on Windows always, because the job object ended it |
+| not locked, empty | the kill came before the start, or the disk was full |
+
+The history can already have an entry with the same `task`, `planned` and
+`attempt`: the kill came between the entry and the removal of the note, or the
+note could not be removed.
+
+A run waits for its note, but at most 1 second. Then it starts without one. While
+the disk still does not answer, the next runs do not wait at all. Everything
+after the start is written in the background. Whatever fails is a line, at most
+one per run while it goes on, and the tasks go on:
+`load: warning: note of the running run: <error>`.
+
+- A note that comes too late is removed: its run does not hold the lock, so it
+  would look ended.
+- On a full disk there can be a note that is locked but empty. Each later update
+  tries to write everything again.
+- When the history entry could not be written, the note stays, not locked. It is
+  the only trace of that run.
 
 ### Running one metis run
 
@@ -1510,7 +1566,8 @@ run can open the DuckDB file.
 - On Windows every run is in a job object of its own, and metis-automation is in
   one with kill-on-close, so its tasks end with it however it ends. It makes a
   console when it has none, because CTRL+BREAK needs one.
-- After SIGKILL of metis-automation on macOS and Linux its tasks run on, see
+- After SIGKILL of metis-automation on macOS and Linux its tasks run on, and
+  their [notes](#notes-of-running-runs) tell which processes they have, see
   [Killing metis-automation](automation.md#killing-metis-automation).
 
 ### Files of metis-automation
