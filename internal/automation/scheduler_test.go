@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,7 +74,11 @@ type schedulerTest struct {
 	done      chan struct{} // closed when the scheduler has returned
 	clockMove atomic.Int64  // how far the clock of the server was set, in nanoseconds
 
-	mu     sync.Mutex
+	mu          sync.Mutex
+	recorded    []recordedRun
+	diskError   error         // when set, no run gets into the history
+	diskBlocked chan struct{} // when set, the disk hangs until it is closed
+
 	runs   map[string][]fakeRun // the next runs of each task; when used up, a run is ok after 1 second
 	active []Task
 }
@@ -98,7 +103,7 @@ func testScheduler(t *testing.T, clock string, tasks []Task, runs map[string][]f
 			defer close(s.done)
 			lines := newLineWriter(&s.out, now, zone)
 			defer lines.close()
-			scheduler := &scheduler{run: s.run, now: now, zone: zone, lines: lines, ended: make(chan endedRun)}
+			scheduler := &scheduler{run: s.run, now: now, zone: zone, lines: lines, history: newHistoryWriter(s.record), ended: make(chan endedRun)}
 			scheduler.runTasks(ctx, tasks)
 		}()
 		test(s)
@@ -126,6 +131,42 @@ func (s *schedulerTest) run(ctx context.Context, task Task, output io.Writer) (m
 	result.End = time.Now()
 	fmt.Fprintf(output, "some output\nreport of %s\n", task.Name)
 	return result, run.err
+}
+
+// record plays the disk of the history.
+func (s *schedulerTest) record(run recordedRun) error {
+	s.mu.Lock()
+	blocked := s.diskBlocked
+	s.mu.Unlock()
+	if blocked != nil {
+		<-blocked
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.diskError == nil {
+		s.recorded = append(s.recorded, run)
+	}
+	return s.diskError
+}
+
+// setDisk changes how the disk of the history behaves from now on.
+func (s *schedulerTest) setDisk(err error, blocked chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.diskError, s.diskBlocked = err, blocked
+}
+
+// history returns the runs in the history, each as "planned task attempt result".
+func (s *schedulerTest) history() []string {
+	synctest.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var lines []string
+	for _, run := range s.recorded {
+		entry := run.entry
+		lines = append(lines, fmt.Sprintf("%s %s %d %s", entry.Planned.Format(time.TimeOnly), entry.Task, entry.Attempt, entry.Result))
+	}
+	return lines
 }
 
 // begin takes the next fake run of the task and checks that it may run now.
@@ -458,9 +499,10 @@ func TestSchedulerStop(t *testing.T) {
 func TestSchedulerStopPromisesNoRetry(t *testing.T) {
 	var out bytes.Buffer
 	lines := newLineWriter(&out, time.Now, time.UTC)
-	s := &scheduler{now: time.Now, zone: time.UTC, lines: lines, running: 1}
+	s := &scheduler{now: time.Now, zone: time.UTC, lines: lines, history: newHistoryWriter(func(recordedRun) error { return nil }), running: 1}
 	task := &scheduledTask{Task: everyTask("load", time.Minute, "", &Retry{Count: 1, Delay: time.Second, MaxDelay: time.Second})}
 	s.finish(endedRun{task: task, result: metisrun.Result{State: metisrun.StateFailed}}, true)
+	s.history.close(lines.print)
 	lines.close()
 	if strings.Contains(out.String(), "retry") || task.phase != phaseIdle {
 		t.Errorf("phase %d, output %q, want no retry", task.phase, out.String())
@@ -532,7 +574,145 @@ func TestSchedulerStopWithBlockedOutput(t *testing.T) {
 	}
 }
 
-func TestOutputTailLastLine(t *testing.T) {
+// A retry keeps the planned time of the run that failed, also when it starts
+// late. A planned time that comes while the task runs changes nothing, and one
+// that replaces a retry starts a new count.
+func TestSchedulerHistory(t *testing.T) {
+	retry := &Retry{Count: 2, Delay: 5 * time.Second, MaxDelay: 5 * time.Second}
+	runs := map[string][]fakeRun{
+		"load": {
+			{takes: 25 * time.Second, state: metisrun.StateFailed}, // 20 to 45, over the planned time 40
+			{err: errors.New("no such file")},                      // 50
+			{takes: time.Second, state: metisrun.StateTimedOut},    // 55 to 56
+			{takes: 17 * time.Second, state: metisrun.StateFailed}, // 60 to 77, its retry would come after 80
+			{takes: time.Hour, state: metisrun.StateOK},            // 80
+		},
+		"other": {{takes: time.Second, state: metisrun.StateOK}}, // planned at 30, waits until 45
+	}
+	tasks := []Task{
+		everyTask("load", 20*time.Second, "work.duckdb", retry),
+		everyTask("other", 30*time.Second, "work.duckdb", nil),
+	}
+	testScheduler(t, "2026-01-10 12:00:00", tasks, runs, func(s *schedulerTest) {
+		s.wait(82500 * time.Millisecond)
+		s.stop()
+		<-s.done
+		want := []string{
+			"12:00:20 load 1 failed",
+			"12:00:30 other 1 ok",
+			"12:00:20 load 2 failed",
+			"12:00:20 load 3 timed out",
+			"12:01:00 load 1 failed",
+			"12:01:00 other 1 ok",
+			"12:01:20 load 1 stopped",
+		}
+		if got := s.history(); !slices.Equal(got, want) {
+			t.Errorf("history:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		for _, run := range s.recorded {
+			if run.entry.Start.IsZero() || run.entry.End.Before(run.entry.Start) {
+				t.Errorf("start and end do not fit: %+v", run.entry)
+			}
+		}
+	})
+}
+
+// A run that waited for exclusive has the first planned time it waited from.
+func TestSchedulerHistoryQueuedRun(t *testing.T) {
+	runs := map[string][]fakeRun{"a": {{takes: 25 * time.Second, state: metisrun.StateOK}}}
+	tasks := []Task{everyTask("a", 10*time.Second, "work.duckdb", nil), everyTask("b", 11*time.Second, "work.duckdb", nil)}
+	testScheduler(t, "2026-01-10 12:00:00", tasks, runs, func(s *schedulerTest) {
+		s.wait(36500 * time.Millisecond)
+		if got, want := s.history(), []string{"12:00:10 a 1 ok", "12:00:11 b 1 ok"}; !slices.Equal(got, want) {
+			t.Errorf("history %q, want %q", got, want)
+		}
+	})
+}
+
+// A full disk costs one warning per run and nothing else.
+func TestSchedulerHistoryNotWritten(t *testing.T) {
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", 10*time.Second, "", nil)}, nil, func(s *schedulerTest) {
+		s.setDisk(errors.New("disk full"), nil)
+		s.wait(11500 * time.Millisecond)
+		s.setDisk(nil, nil)
+		s.wait(10 * time.Second)
+		s.checkOutput(`
+2026-01-10 12:00:00 load: first run at 2026-01-10 12:00:10
+2026-01-10 12:00:10 load: started
+2026-01-10 12:00:11 load: ok after 1s
+2026-01-10 12:00:11 load: warning: run is missing in the history: disk full
+2026-01-10 12:00:20 load: started
+2026-01-10 12:00:21 load: ok after 1s
+`)
+		if got, want := s.history(), []string{"12:00:20 load 1 ok"}; !slices.Equal(got, want) {
+			t.Errorf("history %q, want %q", got, want)
+		}
+	})
+}
+
+// A disk that hangs holds neither the tasks nor, for long, a stop. When it
+// answers again, the runs that waited are written.
+func TestSchedulerHistoryDiskHangs(t *testing.T) {
+	const every, more = 5 * time.Second, 3
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", every, "", nil)}, nil, func(s *schedulerTest) {
+		blocked := make(chan struct{})
+		s.setDisk(nil, blocked)
+		// One run is with the disk, the others wait.
+		s.wait((historyBacklog+1+more)*every + 1500*time.Millisecond)
+		output := s.out.take()
+		if got := strings.Count(output, "load: ok after 1s"); got != historyBacklog+1+more {
+			t.Errorf("%d runs ended, want %d", got, historyBacklog+1+more)
+		}
+		if got := strings.Count(output, "load: warning: run is missing in the history: 1000 runs wait for the disk"); got != more {
+			t.Errorf("%d warnings, want %d", got, more)
+		}
+		stopped := time.Now()
+		s.stop()
+		<-s.done
+		if took := time.Since(stopped); took != historyLimit {
+			t.Errorf("ended %s after the stop, want %s", took, historyLimit)
+		}
+		if output := s.out.take(); !strings.Contains(output, "warning: the last runs may be missing in the history") {
+			t.Errorf("no warning at the stop:\n%s", output)
+		}
+		close(blocked)
+		if got := len(s.history()); got != historyBacklog+1 {
+			t.Errorf("%d runs in the history, want %d", got, historyBacklog+1)
+		}
+	})
+}
+
+func TestRunOutputRunID(t *testing.T) {
+	const first = "20:34:05 metis: run run-20261224-203405-2 in /srv/etl/shop, sources none, 1 stage(s), parallel 4\n"
+	tests := map[string]struct {
+		writes []string
+		want   string
+	}{
+		"nothing":             {nil, ""},
+		"bad arguments":       {[]string{"metis: sources.prod.sql does not exist\n"}, ""},
+		"first line":          {[]string{first, "20:34:05 metis: stage 10: 1 script(s)\n"}, "run-20261224-203405-2"},
+		"in pieces":           {[]string{first[:30], first[30:]}, "run-20261224-203405-2"},
+		"cut in the id":       {[]string{first[:35]}, ""},
+		"after a warning":     {[]string{"metis: warning: duckdb may keep running\n", first}, "run-20261224-203405-2"},
+		"long output after":   {[]string{first, strings.Repeat("x", 3*outputHeadSize)}, "run-20261224-203405-2"},
+		"printed by a script": {[]string{"[10_load] " + first}, ""},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			output := &runOutput{}
+			for _, text := range test.writes {
+				if n, err := output.Write([]byte(text)); n != len(text) || err != nil {
+					t.Fatalf("Write = %d, %v", n, err)
+				}
+			}
+			if got := output.runID(); got != test.want {
+				t.Errorf("run id %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestRunOutputLastLine(t *testing.T) {
 	long := strings.Repeat("x", 3*outputTailSize)
 	tests := map[string]struct {
 		writes []string
@@ -547,7 +727,7 @@ func TestOutputTailLastLine(t *testing.T) {
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			output := &outputTail{}
+			output := &runOutput{}
 			for _, text := range test.writes {
 				if n, err := output.Write([]byte(text)); n != len(text) || err != nil {
 					t.Fatalf("Write = %d, %v", n, err)
