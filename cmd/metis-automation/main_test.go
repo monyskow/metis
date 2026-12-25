@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -303,6 +306,7 @@ type automationProcess struct {
 	cmd     *exec.Cmd
 	output  io.ReadCloser
 	reader  *lineReader
+	dir     string // the automation folder
 	running string // see standInMetis
 }
 
@@ -314,6 +318,16 @@ func startAutomation(t *testing.T, launcher ...string) *automationProcess {
 	copyTestBinary(t, bin, "metis")
 	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": strings.Replace(validTasks, "15s", "5s", 1)})
 	command := append(launcher, copyTestBinary(t, bin, "metis-automation"), "run", "-dir", dir)
+	automation := startProcess(t, command)
+	automation.dir = dir
+	automation.reader.waitFor("load: started")
+	automation.running, _ = waitForMetis(t, dir)
+	return automation
+}
+
+// startProcess starts a command in which the test binary plays metis-automation.
+func startProcess(t *testing.T, command []string) *automationProcess {
+	t.Helper()
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Env = append(os.Environ(), playEnv+"=1")
 	output, err := cmd.StdoutPipe()
@@ -323,11 +337,12 @@ func startAutomation(t *testing.T, launcher ...string) *automationProcess {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
-	reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
-	reader.waitFor("load: started")
-	running, _ := waitForMetis(t, dir)
-	return &automationProcess{cmd: cmd, output: output, reader: reader, running: running}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		// Until it is gone it can write into the folder that is deleted next.
+		_ = cmd.Wait()
+	})
+	return &automationProcess{cmd: cmd, output: output, reader: &lineReader{t: t, scanner: bufio.NewScanner(output)}}
 }
 
 // checkStopped waits for the end of metis-automation and checks that it and its
@@ -399,6 +414,113 @@ func TestRunIgnoredSIGINT(t *testing.T) {
 	}
 	automation.reader.waitFor("load: stopped after")
 	automation.checkStopped(t)
+}
+
+// waitForNote waits until the note of the running task is complete, so that
+// nothing in the state folder changes any more, and returns the process group
+// in it, which is 0 on Windows. The stand-in for metis is killed at the end of
+// the test, because it can outlive metis-automation.
+func (p *automationProcess) waitForNote(t *testing.T) (group int) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		for name, content := range p.readState(t) {
+			lines := strings.Split(strings.TrimSpace(content), "\n")
+			var note struct {
+				Group int    `json:"group"`
+				Log   string `json:"log"`
+			}
+			if !strings.HasPrefix(name, "running/") || json.Unmarshal([]byte(lines[len(lines)-1]), &note) != nil {
+				continue
+			}
+			if note.Log == "" || note.Group == 0 && runtime.GOOS != "windows" {
+				continue
+			}
+			if metis, err := os.FindProcess(note.Group); err == nil && note.Group != 0 {
+				t.Cleanup(func() { _ = metis.Kill() })
+			}
+			return note.Group
+		}
+	}
+	t.Fatal("no complete note of the run within 30 seconds")
+	return 0
+}
+
+// readState returns the content of every file in the state folder except the
+// lock, which cannot be read on Windows while it is held.
+func (p *automationProcess) readState(t *testing.T) map[string]string {
+	t.Helper()
+	state := os.DirFS(filepath.Join(p.dir, "shop", automation.StateDir))
+	files := map[string]string{}
+	err := fs.WalkDir(state, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		var content []byte
+		if name != "lock" {
+			content, err = fs.ReadFile(state, name)
+		}
+		files[name] = string(content)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// A second metis-automation is refused before it changes the state of the
+// workspace, and the first one goes on.
+func TestRunTakenWorkspace(t *testing.T) {
+	t.Parallel()
+	first := startAutomation(t)
+	first.waitForNote(t)
+	// Every process that runs the workspace would write this file again.
+	if err := os.Remove(filepath.Join(first.dir, "shop", automation.StateDir, ".gitignore")); err != nil {
+		t.Fatal(err)
+	}
+	before := first.readState(t)
+
+	limit, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	second := exec.CommandContext(limit, first.cmd.Args[0], first.cmd.Args[1:]...)
+	second.Env = first.cmd.Env
+	var stdout, stderr bytes.Buffer
+	second.Stdout, second.Stderr = &stdout, &stderr
+	_ = second.Run() // the exit code says it all
+
+	want := fmt.Sprintf("error: workspace \"shop\" is taken: another metis-automation runs the tasks of %s\n", filepath.Join(first.dir, "shop"))
+	if code := second.ProcessState.ExitCode(); code != exitFailed || stdout.Len() > 0 || stderr.String() != want {
+		t.Errorf("code %d, stdout %q, stderr %q, want code %d and %q", code, stdout.String(), stderr.String(), exitFailed, want)
+	}
+	if after := first.readState(t); !maps.Equal(before, after) {
+		t.Errorf("the refused process changed the state from %q to %q", before, after)
+	}
+	if _, err := os.Stat(first.running); err != nil {
+		t.Errorf("the task of the first process is gone: %v", err)
+	}
+}
+
+// After a hard kill the workspace is free at once, also on macOS and Linux,
+// where the task runs on.
+func TestRunAfterKill(t *testing.T) {
+	t.Parallel()
+	first := startAutomation(t)
+	group := first.waitForNote(t)
+	if err := first.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = first.cmd.Wait() // reports the kill
+	if group != 0 {
+		metis, err := os.FindProcess(group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := metis.Signal(syscall.Signal(0)); err != nil {
+			t.Fatalf("metis run did not outlive metis-automation, so the test shows nothing: %v", err)
+		}
+	}
+	second := startProcess(t, first.cmd.Args)
+	second.reader.waitFor("load: first run at ")
 }
 
 // Each of these is an error on stderr before any task starts.

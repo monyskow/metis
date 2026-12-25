@@ -1365,8 +1365,8 @@ The optional second program (`cmd/metis-automation`) that starts tasks
 through `metis run` at planned times. The concept, with the parts that are
 not built, is [automation.md](automation.md). Built so far: reading and
 checking its two files (#176), running the tasks of one workspace (#184),
-keeping their run history (#188), noting each running run (#192) and deleting
-old logs (#189).
+keeping their run history (#188), noting each running run (#192), deleting
+old logs (#189) and locking the workspace (#190).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1376,7 +1376,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
 
 ### metis-automation check
@@ -1405,7 +1405,7 @@ nothing more, stops the running tasks and exits when they have ended.
 | Code | When |
 |---|---|
 | 0 | stopped by a signal, whatever the results of the tasks were |
-| 1 | an error at the start: an invalid or missing file, no workspace or more than one (only one is supported so far), a workspace without tasks, or no metis found |
+| 1 | an error at the start: an invalid or missing file, no workspace or more than one (only one is supported so far), a workspace without tasks, no metis found, or a workspace that another metis-automation runs or that cannot be locked |
 | 2 | unknown flag or argument |
 
 An error at the start is one or more `error:` lines on stderr, and no task has
@@ -1464,10 +1464,11 @@ Each run is a goroutine that reports back when it has ended.
 ### State in .automation/
 
 `metis-automation run` keeps its state in `<workspace>/.automation/`. The folder
-is made when the first run starts, never by `check`.
+is made at the start of `run`, never by `check`.
 
 | File | Content |
 |---|---|
+| `lock` | empty; locked while metis-automation runs the workspace, see [Lock of a workspace](#lock-of-a-workspace) |
 | `history.jsonl` | the run history: one JSON object per ended run, oldest first |
 | `history.jsonl.new` | the next history while old entries are removed, see [Deletion of old runs](#deletion-of-old-runs) |
 | `running/<start>-<number>.jsonl` | the note of one running run, see [Notes of running runs](#notes-of-running-runs) |
@@ -1499,6 +1500,27 @@ A line of the history, here on several lines:
   up to 1000 entries wait, and a stop waits for them at most 2 seconds.
 - A run that is going on when metis-automation is killed gets no entry. Its note
   stays.
+
+#### Lock of a workspace
+
+Only one `metis-automation run` at a time can run a workspace. `LockWorkspace`
+locks the file `lock` (`flock`, on Windows `LockFileEx`) before anything else in
+`.automation/` changes, and holds it until all tasks have ended. A second one
+changes nothing there and exits with code 1:
+
+```
+error: workspace "shop" is taken: another metis-automation runs the tasks of /srv/etl/shop
+```
+
+- Only the lock counts, not the file, which stays there. The system frees the lock
+  when the process ends, also after a SIGKILL or a crash of the server.
+- `metis run` and DuckDB do not inherit the lock. So after a SIGKILL of
+  metis-automation the workspace is free, although on macOS and Linux its runs can
+  still go on.
+- When the lock cannot be taken for another reason, for example because
+  `.automation/` is not writable, that is an error at the start too.
+- The file must not be deleted while metis-automation runs: a second one would
+  make and lock a new file.
 
 #### Deletion of old runs
 

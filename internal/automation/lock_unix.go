@@ -3,6 +3,7 @@
 package automation
 
 import (
+	"errors"
 	"os"
 	"syscall"
 
@@ -17,6 +18,16 @@ func lockFile(file *os.File) error {
 		return &os.PathError{Op: "lock", Path: file.Name(), Err: err}
 	}
 	return nil
+}
+
+// lockExclusive takes the lock on an open file for this process. The error is
+// errLocked when another process has it.
+func lockExclusive(file *os.File) error {
+	err := lockFile(file)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return errLocked
+	}
+	return err
 }
 
 // addGroup notes the process group of a metis run that has just started.
