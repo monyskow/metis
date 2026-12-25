@@ -145,7 +145,13 @@ func runWorkspace(ctx context.Context, dir string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	lock, err := automation.LockWorkspace(entry)
+	if err != nil {
+		return err
+	}
 	automation.RunWorkspace(ctx, metis, entry, tasks, stdout)
+	// All tasks have ended, and the end of this process frees the lock anyway.
+	_ = lock.Unlock()
 	return nil
 }
 

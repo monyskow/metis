@@ -3,7 +3,7 @@
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks of one workspace on time, without a screen.
 Step 3 is built: the run history, the notes of running runs and the deletion of
-old logs.
+old logs. Of step 4 the lock of a workspace is built.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -181,8 +181,10 @@ run does a full load.
   lost to a kill can get a history entry on every system.
 - A note that cannot be written is a warning and does not stop the tasks. A run
   waits for its note at most 1 second.
-- One instance per workspace: it holds a lock in `.automation/`. A second one
-  shows the workspace as taken and does not run its tasks.
+- One instance per workspace: it holds a lock in `.automation/`, see
+  [Lock of a workspace](architecture.md#lock-of-a-workspace). A second one ends with
+  an error. With the screen it will show the workspace as taken instead (not built
+  yet).
 - Disabling a task is stored in `.automation/`, survives a restart and is clearly
   visible on the screen, because `tasks.toml` does not show it.
 
@@ -384,7 +386,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
 3. State, history and deletion of old logs. Built, see
    [State in .automation/](architecture.md#state-in-automation).
-4. Many workspaces, `max_running` and the lock. With the lock held, and before the
+4. Many workspaces, `max_running` and the lock (built). With the lock held, and before the
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL, see [Killing metis-automation](#killing-metis-automation).
 5. Screen.
