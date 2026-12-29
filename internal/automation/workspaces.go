@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +18,9 @@ import (
 // openWarningDelay is how long a workspace may take to open before a line says
 // that its disk does not answer.
 const openWarningDelay = 5 * time.Second
+
+// unlockLimit bounds the wait for a disk that hangs at a stop.
+const unlockLimit = 2 * time.Second
 
 // StartFailure says why the tasks of a workspace could not start.
 type StartFailure struct {
@@ -35,12 +40,15 @@ func RunWorkspaces(ctx context.Context, metis string, workspaces []Workspace, ou
 	out = &lockedWriter{target: out}
 	// With room for all, so that one opened after a stop does not block.
 	opened := make(chan openedWorkspace, len(workspaces))
-	firstIn := map[string]string{} // folder to the name of its first workspace
+	firstIn := map[string]string{} // folderKey to the name of its first workspace
 	for _, ws := range workspaces {
-		folder := filepath.Clean(ws.Path)
+		folder := folderKey(ws.Path)
 		if first, repeated := firstIn[folder]; repeated {
 			// The lock would let a random one of them run, each with its own env.
-			opened <- openedWorkspace{ws: ws, err: fmt.Errorf("workspace %q has the same folder %s", first, folder)}
+			// It still does for a folder reached through a link or a mapped drive:
+			// to see that needs the disk, and a disk that hangs must not hold the
+			// other workspaces.
+			opened <- openedWorkspace{ws: ws, err: fmt.Errorf("workspace %q has the same folder %s", first, ws.Path)}
 			continue
 		}
 		firstIn[folder] = ws.Name
@@ -57,10 +65,37 @@ func RunWorkspaces(ctx context.Context, metis string, workspaces []Workspace, ou
 	// Not earlier for a workspace that ends first: when its disk is slow, a change
 	// of its history can still be going on, and the next metis-automation would get
 	// only some of the workspaces.
-	for _, lock := range locks {
-		_ = lock.Unlock() // the end of this process frees it anyway
-	}
+	unlockAll(locks)
 	return failures
+}
+
+// folderKey returns the same text for paths that differ only in how they are
+// written. Letter case does not count where the file system normally ignores it.
+func folderKey(path string) string {
+	path = filepath.Clean(path)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+// unlockAll frees the locks side by side, so that a disk that hangs holds only
+// its own. It returns after unlockLimit at the latest: the end of this process
+// frees the rest.
+func unlockAll(locks []*WorkspaceLock) {
+	var unlocking sync.WaitGroup
+	for _, lock := range locks {
+		unlocking.Go(func() { _ = lock.Unlock() })
+	}
+	done := make(chan struct{})
+	go func() {
+		unlocking.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(unlockLimit):
+	}
 }
 
 // startOpened calls start for each workspace as soon as it is open, and prints

@@ -1490,9 +1490,13 @@ A workspace that cannot start is a warning, and the others run:
 - A workspace that is not open after 5 seconds gets the warning `not started yet`. Its
   tasks start when the disk answers. A stop does not wait for it.
 - Of several entries with the same folder only the first one in `automation.toml`
-  runs. `check` does not report the others.
+  runs. `check` does not report the others. The paths are compared as text, on Windows
+  and macOS without letter case. When a link, a junction or a mapped drive leads to the
+  same folder, that is not seen: the lock then decides which entry runs, which can be
+  another one at each start, and the others get the warning `taken`.
 - The locks of all workspaces are held until the tasks of all have ended, so that a
-  metis-automation started during a stop does not get only some of them.
+  metis-automation started during a stop does not get only some of them. They are then
+  freed side by side, and a disk that hangs delays the end by at most 2 seconds.
 - `max_running` has no effect yet: every task that is due starts.
 
 ### State in .automation/

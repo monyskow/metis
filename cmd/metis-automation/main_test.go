@@ -362,7 +362,10 @@ func startProcess(t *testing.T, command []string) *automationProcess {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// The end of the output then fails a test that waits for a line that never comes.
+	limit := time.AfterFunc(2*time.Minute, func() { _ = cmd.Process.Kill() })
 	t.Cleanup(func() {
+		limit.Stop()
 		_ = cmd.Process.Kill()
 		// Until it is gone it can write into the folder that is deleted next.
 		_ = cmd.Wait()
@@ -567,7 +570,11 @@ func TestRunSeveralWorkspaces(t *testing.T) {
 	t.Parallel()
 	first := startAutomation(t)
 	taken := filepath.Join(first.dir, "shop")
-	config := workspaceEntries("gone", "erp", "broken", taken, "crm", "idle") + "\n[[workspace]]\nname = \"erp-test\"\npath = \"./erp\"\n"
+	sameFolder := "./erp"
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		sameFolder = "./ERP"
+	}
+	config := workspaceEntries("gone", "erp", "broken", taken, "crm", "idle") + fmt.Sprintf("\n[[workspace]]\nname = \"erp-test\"\npath = %q\n", sameFolder)
 	dir := newAutomation(t, config, map[string]string{
 		"erp":    frequentTasks,
 		"crm":    frequentTasks,
@@ -583,7 +590,7 @@ func TestRunSeveralWorkspaces(t *testing.T) {
 		" broken: warning: not started: "+filepath.Join(dir, "broken", "tasks.toml")+`: task "load": unknown key "retries"`,
 		" shop: warning: not started: taken: a metis-automation already runs the tasks of "+taken,
 		" idle: warning: not started: tasks.toml has no tasks",
-		` erp-test: warning: not started: workspace "erp" has the same folder `+filepath.Join(dir, "erp"),
+		` erp-test: warning: not started: workspace "erp" has the same folder `+filepath.Join(dir, sameFolder),
 		" erp: load: started",
 		" crm: load: started",
 	)
