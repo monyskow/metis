@@ -30,6 +30,23 @@ func lockExclusive(file *os.File) error {
 	return err
 }
 
+// noteInUse reports whether a process of the run still has the note, which is
+// open in this process as file. When it has not, this process holds the lock
+// until it closes the file.
+func noteInUse(file *os.File) (bool, error) {
+	err := lockExclusive(file)
+	if errors.Is(err, errLocked) {
+		return true, nil
+	}
+	return false, err
+}
+
+// end ends a run that outlived its metis-automation. note is the path of its
+// note. See metisrun.EndLeftover for guard and the errors.
+func (r runningRun) end(note string, guard func(kill func()) bool) error {
+	return metisrun.EndLeftover(r.Group, r.LeaderStart, note, guard)
+}
+
 // addGroup notes the process group of a metis run that has just started.
 func (n *runningRun) addGroup(pid int) error {
 	// The number alone is worth noting: with the lock held it is most likely

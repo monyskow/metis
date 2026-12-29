@@ -1366,7 +1366,8 @@ through `metis run` at planned times. The concept, with the parts that are
 not built, is [automation.md](automation.md). Built so far: reading and
 checking its two files (#176), running the tasks of one workspace (#184),
 keeping their run history (#188), noting each running run (#192), deleting
-old logs (#189) and locking the workspace (#190).
+old logs (#189), locking the workspace (#190) and ending the runs that a killed
+metis-automation left (#198).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1485,8 +1486,10 @@ A line of the history, here on several lines:
 
 - `attempt` is 1 for the planned run and one more for each retry. A retry keeps
   the `planned` time of the run that failed.
-- `result` is `ok`, `failed`, `timed out` or `stopped`. A `metis run` that could
-  not be started is `failed`, with the same start and end.
+- `result` is `ok`, `failed`, `timed out`, `stopped` or `cut off`. A `metis run`
+  that could not be started is `failed`, with the same start and end. `cut off` is
+  a run that metis-automation could not finish, see
+  [Cleanup at the start](#cleanup-at-the-start).
 - `log` and `report` are relative to the workspace. A file that does not exist
   has no key: a killed `metis run` leaves no report, and one that got bad
   arguments leaves neither. The names come from the first line `metis run`
@@ -1498,8 +1501,8 @@ A line of the history, here on several lines:
   the disk. An entry that cannot be written is lost, and a line says so:
   `load: warning: run is missing in the history: <error>`. When the disk hangs,
   up to 1000 entries wait, and a stop waits for them at most 2 seconds.
-- A run that is going on when metis-automation is killed gets no entry. Its note
-  stays.
+- A run that is going on when metis-automation is killed gets its entry at the
+  next start, from its note.
 
 #### Lock of a workspace
 
@@ -1516,7 +1519,8 @@ error: workspace "shop" is taken: another metis-automation runs the tasks of /sr
   when the process ends, also after a SIGKILL or a crash of the server.
 - `metis run` and DuckDB do not inherit the lock. So after a SIGKILL of
   metis-automation the workspace is free, although on macOS and Linux its runs can
-  still go on.
+  still go on. The next metis-automation ends them, see
+  [Cleanup at the start](#cleanup-at-the-start).
 - When the lock cannot be taken for another reason, for example because
   `.automation/` is not writable, that is an error at the start too.
 - The file must not be deleted while metis-automation runs: a second one would
@@ -1526,7 +1530,7 @@ error: workspace "shop" is taken: another metis-automation runs the tasks of /sr
 
 `metis-automation run` deletes the log, the report and the history entry of a run
 when its `end` is longer ago than `keep_successful_logs` (result `ok`) or
-`keep_other_logs` (every other result) of `automation.toml`. It does so right
+`keep_other_logs` (every other result, also `cut off`) of `automation.toml`. It does so right
 after the start and then every hour, in a goroutine of its own. So a file can stay
 up to an hour longer.
 
@@ -1554,8 +1558,8 @@ up to an hour longer.
 
 Every run has a note, a file of its own in `.automation/running/`. It exists
 before `metis run` starts and is removed when the run is in the history. So a
-note that is left tells of a run that metis-automation could not finish.
-Nothing reads the notes yet (#190).
+note that is left tells of a run that metis-automation could not finish. The next
+start reads it, see [Cleanup at the start](#cleanup-at-the-start).
 
 A line is the whole note as JSON, and the last line that can be read counts. The
 last one of a run on macOS, here on several lines:
@@ -1602,7 +1606,53 @@ one per run while it goes on, and the tasks go on:
 - On a full disk there can be a note that is locked but empty. Each later update
   tries to write everything again.
 - When the history entry could not be written, the note stays, not locked. It is
-  the only trace of that run.
+  the only trace of that run until the next start.
+
+#### Cleanup at the start
+
+With the lock of the workspace held, and before the first deletion and the first
+task, `cleanUpLeftovers` in `leftover.go` goes through the notes that an earlier
+metis-automation left, the oldest first. Each run is one line:
+
+```
+2026-12-24 20:40:02 load: the run of 2026-12-24 20:33:44, left by an earlier metis-automation, was still going on and is ended now
+2026-12-24 20:40:02 report: cut off, the run of 2026-12-24 20:31:00, left by an earlier metis-automation, had already ended
+```
+
+1. A note that is locked is a run that goes on. `metisrun.EndLeftover` ends its
+   process group with SIGKILL, but only when the group is proven to be that run.
+   Then the note must be free within 2 seconds, because a process can have left the
+   group. A run that ends by itself in that time counts as ended too, also when it
+   was not proven. On Windows no run goes on, so nothing is ended there.
+2. The run gets a history entry with the result `cut off`. Its `end` is the time of
+   the cleanup, because the real end of a run that ended alone is not known. The
+   run itself may even have ended well, its `report` then says so.
+3. When the entry is on the disk, the note is removed. After a crash between the
+   two, the next start finds an entry with the same `task`, `planned`, `attempt` and
+   `log`, and only removes the note. Without a `log` in one of them the other three
+   decide. The `log` matters when the clock was set back over a `daily_at`: two runs
+   then have the same planned time.
+
+Whatever fails is a warning, and the tasks start:
+
+| Case | What happens |
+|---|---|
+| The run is not proven to be ours, or does not end within 10 seconds | its processes and note are left alone until the next start; a second copy of the task can start |
+| The history cannot be read or written | the note stays until the next start |
+| The note names no run and is not locked | it is removed |
+| The note names no run and is locked | it is left alone |
+| The disk does not answer for 20 seconds | the cleanup is given up, the other notes stay until the next start |
+
+- A run that was killed before its log was noted gets an entry without `log`. Such
+  a log is never deleted.
+- A run whose entry could not be written while metis-automation was running is
+  `cut off` too, whatever its result was. The note does not have the result.
+- The cleanup is a goroutine of its own, and `RunWorkspace` waits for it. A stop
+  ends that wait at once, also when the disk hangs. A run that already got SIGKILL
+  then gets its entry at the next start.
+- A cleanup that was given up signals nothing any more: `guardKill` checks that
+  under a lock right before each signal. At most the entry it was just writing
+  still gets into the history, under the lock that every change of the history takes.
 
 ### Running one metis run
 
@@ -1617,9 +1667,9 @@ run can open the DuckDB file.
 - On Windows every run is in a job object of its own, and metis-automation is in
   one with kill-on-close, so its tasks end with it however it ends. It makes a
   console when it has none, because CTRL+BREAK needs one.
-- After SIGKILL of metis-automation on macOS and Linux its tasks run on, and
-  their [notes](#notes-of-running-runs) tell which processes they have, see
-  [Killing metis-automation](automation.md#killing-metis-automation).
+- After SIGKILL of metis-automation on macOS and Linux its tasks run on, see
+  [Killing metis-automation](automation.md#killing-metis-automation), until the
+  next start ends them, see [Cleanup at the start](#cleanup-at-the-start).
 
 ### Files of metis-automation
 

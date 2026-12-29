@@ -1,11 +1,10 @@
 package automation
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +27,7 @@ func TestMain(m *testing.M) {
 			time.Sleep(time.Minute)
 			os.Exit(0)
 		case "stand-in-automation":
-			runStandIns(context.Background(), os.Args[2])
+			runStandIns(context.Background(), os.Args[2], os.Stdout)
 			os.Exit(0)
 		}
 	}
@@ -36,9 +35,9 @@ func TestMain(m *testing.M) {
 }
 
 // runStandIns runs one task of the workspace with the stand-in for metis.
-func runStandIns(ctx context.Context, workspaceDir string) {
+func runStandIns(ctx context.Context, workspaceDir string, out io.Writer) {
 	task := Task{Name: "load", Scripts: []string{"scripts/10_load.sql"}, Every: time.Second, Timeout: time.Minute}
-	RunWorkspace(ctx, os.Args[0], Workspace{Name: "shop", Path: workspaceDir}, []Task{task}, os.Stdout)
+	RunWorkspace(ctx, os.Args[0], Workspace{Name: "shop", Path: workspaceDir}, []Task{task}, out)
 }
 
 // checkNotes checks how many notes there are and returns their paths.
@@ -67,14 +66,8 @@ func readNote(t *testing.T, path string) runningRun {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var last runningRun
-	for line := range bytes.Lines(content) {
-		var run runningRun
-		if json.Unmarshal(line, &run) == nil {
-			last = run
-		}
-	}
-	return last
+	run, _ := parseNote(content)
+	return run
 }
 
 func waitUntil(t *testing.T, what string, reached func() bool) {
@@ -167,32 +160,21 @@ func TestNoteAfterKill(t *testing.T) {
 	waitUntil(t, "free note after the end of the run", func() bool { return !isLocked(t, path) })
 }
 
-// The note goes away when the run is in the history. One that an earlier
-// process left stays as it is.
+// The note goes away when the run is in the history.
 func TestNoteOfEndedRun(t *testing.T) {
 	dir := t.TempDir()
-	left, err := createNote(dir, runningRun{Task: "load", Attempt: 3}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := left.close(); err != nil {
-		t.Fatal(err)
-	}
-
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		runStandIns(ctx, dir)
+		runStandIns(ctx, dir, io.Discard)
 	}()
-	waitForFullNote(t, dir, left.file.Name())
+	waitForFullNote(t, dir)
 	stop()
 	<-ended
 
-	if note := checkNotes(t, dir, 1)[0]; note != left.file.Name() || readNote(t, note).Attempt != 3 {
-		t.Errorf("note %s: %+v, want the one of the earlier process", note, readNote(t, note))
-	}
+	checkNotes(t, dir, 0)
 	entries, err := ReadHistory(dir)
 	if err != nil || len(entries) != 1 || entries[0].Result != metisrun.StateStopped {
 		t.Errorf("history %+v, %v, want one stopped run", entries, err)

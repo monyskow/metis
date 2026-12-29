@@ -26,6 +26,10 @@ const endWait = 10 * time.Second
 // to another program. It got no signal.
 var ErrNotProven = errors.New("not proven to be the noted run")
 
+// errKillRefused is the error of killProven when the caller of EndLeftover wants
+// no signal any more.
+var errKillRefused = errors.New("no signal is wanted any more")
+
 // setUp has nothing to do: signals need no console, and there are no job
 // objects.
 func setUp() error { return nil }
@@ -86,16 +90,24 @@ func (t *processTree) killLeftovers() error {
 // gone and a process in the group has the note open. This process may have the
 // note open too.
 //
+// Every signal goes through guard, which calls kill and returns true, or returns
+// false when no signal may be sent any more. EndLeftover then returns an error at
+// once. It can hang on the disk of the note, and guard lets a caller that no
+// longer waits for it make sure that nothing is signalled later. kill never blocks.
+//
 // Without an error no process is running in the group any more, also when the run
 // had already ended before. With ErrNotProven nothing was signalled. With
 // another error the group got SIGKILL, or refused it, and is still there.
-func EndLeftover(group int, leaderStart, note string) error {
+func EndLeftover(group int, leaderStart, note string, guard func(kill func()) bool) error {
 	if err := checkGroupNumber(group); err != nil {
 		return err
 	}
 	signalled := false
 	for deadline := time.Now().Add(endWait); ; time.Sleep(10 * time.Millisecond) {
-		err := killProven(group, leaderStart, note)
+		err := killProven(group, leaderStart, note, guard)
+		if errors.Is(err, errKillRefused) {
+			return err
+		}
 		if err == nil {
 			signalled = true
 		}
@@ -134,11 +146,15 @@ func checkGroupNumber(group int) error {
 
 // killProven sends SIGKILL to the group right after it was proven to be the
 // noted run. EndLeftover sends no signal in any other way.
-func killProven(group int, leaderStart, note string) error {
+func killProven(group int, leaderStart, note string, guard func(kill func()) bool) error {
 	if err := proveGroup(group, leaderStart, note); err != nil {
 		return fmt.Errorf("process group %d is %w: %w", group, ErrNotProven, err)
 	}
-	if err := syscall.Kill(-group, syscall.SIGKILL); err != nil {
+	var err error
+	if !guard(func() { err = syscall.Kill(-group, syscall.SIGKILL) }) {
+		return fmt.Errorf("kill process group %d: %w", group, errKillRefused)
+	}
+	if err != nil {
 		return fmt.Errorf("kill process group %d: %w", group, err)
 	}
 	return nil

@@ -301,12 +301,40 @@ func openFile(t *testing.T, path string) {
 	t.Cleanup(func() { _ = file.Close() })
 }
 
+// endLeftover is EndLeftover for a caller that waits for it, so every signal is
+// allowed.
+func endLeftover(group int, leaderStart, note string) error {
+	return EndLeftover(group, leaderStart, note, func(kill func()) bool {
+		kill()
+		return true
+	})
+}
+
+// A caller that has stopped waiting must be able to prevent every later signal,
+// also to a run that is proven.
+func TestEndLeftoverRefusedKill(t *testing.T) {
+	run := leaveRun(t, os.Args[0])
+	begin := time.Now()
+	err := EndLeftover(run.group, run.leaderStart, run.note, func(func()) bool { return false })
+	if !errors.Is(err, errKillRefused) || errors.Is(err, ErrNotProven) {
+		t.Errorf("error %v, want %v", err, errKillRefused)
+	}
+	if took := time.Since(begin); took > endWait/2 {
+		t.Errorf("took %s", took)
+	}
+	// Long enough for a signal to show.
+	time.Sleep(100 * time.Millisecond)
+	if !isRunning(t, run.group) || !isRunning(t, run.duckdbPID) {
+		t.Error("the run was ended")
+	}
+}
+
 func TestEndLeftover(t *testing.T) {
 	forEachMetis(t, func(t *testing.T, metis string) {
 		t.Run("leader and DuckDB", func(t *testing.T) {
 			run := leaveRun(t, metis)
 			// The start of the leader is enough, so the note is not needed.
-			if err := EndLeftover(run.group, run.leaderStart, filepath.Join(t.TempDir(), "missing")); err != nil {
+			if err := endLeftover(run.group, run.leaderStart, filepath.Join(t.TempDir(), "missing")); err != nil {
 				t.Error(err)
 			}
 			run.checkGone(t)
@@ -315,11 +343,11 @@ func TestEndLeftover(t *testing.T) {
 			run := leaveRun(t, metis)
 			openFile(t, run.note)
 			run.killLeader(t)
-			if err := EndLeftover(run.group, run.leaderStart, run.note); err != nil {
+			if err := endLeftover(run.group, run.leaderStart, run.note); err != nil {
 				t.Error(err)
 			}
 			run.checkGone(t)
-			if err := EndLeftover(run.group, run.leaderStart, run.note); err != nil {
+			if err := endLeftover(run.group, run.leaderStart, run.note); err != nil {
 				t.Errorf("a run that has already ended: %v", err)
 			}
 		})
@@ -332,15 +360,15 @@ func TestEndLeftoverNotProven(t *testing.T) {
 	openFile(t, other.note)
 
 	for _, start := range []string{"", other.leaderStart, run.leaderStart + "0"} {
-		run.checkNotProven(t, EndLeftover(run.group, start, run.note))
+		run.checkNotProven(t, endLeftover(run.group, start, run.note))
 	}
 	// The system would cut this number down to the group of the run.
-	run.checkNotProven(t, EndLeftover(run.group+1<<32, run.leaderStart, run.note))
-	run.checkNotProven(t, EndLeftover(-run.group, run.leaderStart, run.note))
+	run.checkNotProven(t, endLeftover(run.group+1<<32, run.leaderStart, run.note))
+	run.checkNotProven(t, endLeftover(-run.group, run.leaderStart, run.note))
 
 	run.killLeader(t)
-	run.checkNotProven(t, EndLeftover(run.group, run.leaderStart, other.note))
-	run.checkNotProven(t, EndLeftover(run.group, run.leaderStart, filepath.Join(t.TempDir(), "missing")))
+	run.checkNotProven(t, endLeftover(run.group, run.leaderStart, other.note))
+	run.checkNotProven(t, endLeftover(run.group, run.leaderStart, filepath.Join(t.TempDir(), "missing")))
 	if !isRunning(t, other.group) || !isRunning(t, other.duckdbPID) {
 		t.Error("the other run was ended")
 	}
@@ -350,7 +378,7 @@ func TestEndLeftoverRefusesNumbers(t *testing.T) {
 	for _, group := range []int{0, 1, -1, -2, 1 << 32, 1<<32 + 1, syscall.Getpgrp()} {
 		// No proof either, so that a mistake here cannot end other programs. The
 		// text tells that the number alone was the reason.
-		err := EndLeftover(group, "no such start", filepath.Join(t.TempDir(), "missing"))
+		err := endLeftover(group, "no such start", filepath.Join(t.TempDir(), "missing"))
 		if !errors.Is(err, ErrNotProven) || !strings.Contains(err.Error(), "never signalled") {
 			t.Errorf("group %d: error %v, want a refusal of the number", group, err)
 		}
@@ -372,7 +400,7 @@ func TestEndLeftoverIgnoresZombies(t *testing.T) {
 	pid := process.Process.Pid
 	begin := time.Now()
 	// It stays as a zombie, because nothing waits for it before the cleanup.
-	if err := EndLeftover(pid, leaderStart(t, pid), "unused"); err != nil {
+	if err := endLeftover(pid, leaderStart(t, pid), "unused"); err != nil {
 		t.Error(err)
 	}
 	if took := time.Since(begin); took > endWait/2 {
@@ -381,7 +409,7 @@ func TestEndLeftoverIgnoresZombies(t *testing.T) {
 	if isRunning(t, pid) {
 		t.Error("the process is still running")
 	}
-	if err := EndLeftover(pid, "no such start", "unused"); err != nil {
+	if err := endLeftover(pid, "no such start", "unused"); err != nil {
 		t.Errorf("a group of zombies only: %v", err)
 	}
 }
