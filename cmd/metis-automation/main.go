@@ -1,5 +1,5 @@
 // Command metis-automation is the optional companion of metis that starts
-// the tasks of a workspace at their planned time.
+// the tasks of its workspaces at their planned times.
 package main
 
 import (
@@ -15,7 +15,6 @@ import (
 
 	"github.com/monyskow/metis/internal/automation"
 	"github.com/monyskow/metis/internal/metisrun"
-	"github.com/monyskow/metis/internal/workspace"
 )
 
 // Exit codes, with the same meaning as those of metis.
@@ -29,7 +28,7 @@ const usage = `metis-automation: runs metis tasks at planned times (in developme
 
 Usage:
   metis-automation check [flags]   check automation.toml and the tasks.toml of every workspace
-  metis-automation run [flags]     run the tasks of the workspace at their planned times
+  metis-automation run [flags]     run the tasks of every workspace at their planned times
 
 Run "metis-automation <command> -h" for flags.
 `
@@ -76,8 +75,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	// ended this process would leave them running on macOS and Linux.
 	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
-	if err := runWorkspace(ctx, dir, stdout); err != nil {
-		printErrors(stderr, "", err)
+	if !runWorkspaces(ctx, dir, stdout, stderr) {
 		return exitFailed
 	}
 	return exitOK
@@ -122,37 +120,29 @@ func parseDir(command string, args []string, stderr io.Writer) (dir string, code
 	return dir, exitOK, true
 }
 
-// runWorkspace runs the tasks of the only workspace in the automation folder
-// dir until ctx is cancelled. An error means that no task was started.
-func runWorkspace(ctx context.Context, dir string, stdout io.Writer) error {
+// runWorkspaces runs the tasks of every workspace in the automation folder dir
+// until ctx is cancelled. When no task could be started it prints the reasons on
+// stderr and returns false.
+func runWorkspaces(ctx context.Context, dir string, stdout, stderr io.Writer) bool {
 	config, err := automation.ReadConfig(dir)
 	if err != nil {
-		return err
+		printErrors(stderr, "", err)
+		return false
 	}
-	if count := len(config.Workspaces); count != 1 {
-		return fmt.Errorf("%s has %d workspaces, only one workspace is supported so far", automation.ConfigFile, count)
-	}
-	entry := config.Workspaces[0]
-	tasks, err := readWorkspaceTasks(entry.Path)
-	if err != nil {
-		return err
-	}
-	// Nothing would ever run: a changed file is not read again.
-	if len(tasks) == 0 {
-		return fmt.Errorf("workspace %q has no tasks", entry.Name)
+	if len(config.Workspaces) == 0 {
+		printErrors(stderr, "", fmt.Errorf("%s has no workspace", automation.ConfigFile))
+		return false
 	}
 	metis, err := metisrun.Find()
 	if err != nil {
-		return err
+		printErrors(stderr, "", err)
+		return false
 	}
-	lock, err := automation.LockWorkspace(entry)
-	if err != nil {
-		return err
+	failures := automation.RunWorkspaces(ctx, metis, config.Workspaces, stdout)
+	for _, failure := range failures {
+		printErrors(stderr, workspaceLabel(failure.Workspace), failure.Err)
 	}
-	automation.RunWorkspace(ctx, metis, entry, tasks, stdout)
-	// All tasks have ended, and the end of this process frees the lock anyway.
-	_ = lock.Unlock()
-	return nil
+	return len(failures) == 0
 }
 
 // check prints the result of automation.toml and of every workspace in it, and
@@ -169,8 +159,8 @@ func check(dir string, stdout io.Writer) bool {
 		return false
 	}
 	for _, entry := range config.Workspaces {
-		label := fmt.Sprintf("workspace %q: ", entry.Name)
-		tasks, err := readWorkspaceTasks(entry.Path)
+		label := workspaceLabel(entry.Name)
+		tasks, err := automation.ReadWorkspaceTasks(entry.Path)
 		if err != nil {
 			valid = false
 			printErrors(stdout, label, err)
@@ -181,17 +171,13 @@ func check(dir string, stdout io.Writer) bool {
 	return valid
 }
 
-func readWorkspaceTasks(path string) ([]automation.Task, error) {
-	ws, err := workspace.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	return automation.ReadTasks(ws)
+func workspaceLabel(name string) string {
+	return fmt.Sprintf("workspace %q: ", name)
 }
 
 // printErrors prints each of the joined errors on a line of its own.
-func printErrors(stdout io.Writer, label string, err error) {
+func printErrors(out io.Writer, label string, err error) {
 	for line := range strings.Lines(err.Error()) {
-		fmt.Fprintf(stdout, "error: %s%s\n", label, strings.TrimSuffix(line, "\n"))
+		fmt.Fprintf(out, "error: %s%s\n", label, strings.TrimSuffix(line, "\n"))
 	}
 }

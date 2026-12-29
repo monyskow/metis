@@ -42,13 +42,14 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 // RunWorkspace runs the tasks of a workspace at their planned times with the
 // given metis program until ctx is cancelled. It then stops the running tasks
 // and returns after they have ended. Every start and every result is one line
-// on out, and every ended run is an entry in the history of the workspace. The
-// tasks do not wait for out: when it is blocked for long, lines are dropped and
-// a later line says how many. They do not wait for the history either: when it
-// cannot be written, a line warns. While a run goes on, a note in the workspace
-// says so, also after a kill of this process. A run waits for its note, but only
-// for noteLimit, and then starts without one and with a warning. Old runs are
-// deleted in the background, as the keep times of the workspace say.
+// on out, and every ended run is an entry in the history of the workspace. Each
+// line begins with the time and the name of the workspace and is a single write.
+// The tasks do not wait for out: when it is blocked for long, lines are dropped
+// and a later line says how many. They do not wait for the history either: when
+// it cannot be written, a line warns. While a run goes on, a note in the
+// workspace says so, also after a kill of this process. A run waits for its note,
+// but only for noteLimit, and then starts without one and with a warning. Old
+// runs are deleted in the background, as the keep times of the workspace say.
 //
 // The caller holds the WorkspaceLock. Before the first task starts, the runs that
 // an earlier metis-automation left are ended and recorded in the history. One that
@@ -56,8 +57,9 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 // the disk does not answer within cleanupLimit.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, out io.Writer) {
 	lines := newLineWriter(out, time.Now, time.Local)
+	lines.prefix = ws.Name + ": "
 	defer lines.close()
-	lines.print(fmt.Sprintf("workspace %q: %d task(s), run with %s", ws.Name, len(tasks), metis))
+	lines.print(fmt.Sprintf("%d task(s), run with %s", len(tasks), metis))
 	notes := newNoteKeeper(func(run runningRun, warn func(err error)) (*runNote, error) {
 		return createNote(ws.Path, run, warn)
 	})
@@ -447,6 +449,7 @@ func (o *runOutput) lastLine() string {
 type lineWriter struct {
 	now     func() time.Time
 	zone    *time.Location
+	prefix  string // begins the text of every line
 	backlog chan string
 	written chan struct{} // closed when the backlog is closed and written
 	dropped int
@@ -494,7 +497,7 @@ func (w *lineWriter) tryPrint(text string) bool {
 }
 
 func (w *lineWriter) line(text string) string {
-	return w.now().In(w.zone).Format(timeLayout) + " " + strings.ReplaceAll(text, "\n", "; ") + "\n"
+	return w.now().In(w.zone).Format(timeLayout) + " " + strings.ReplaceAll(w.prefix+text, "\n", "; ") + "\n"
 }
 
 // close waits until the backlog is written, but not longer than flushLimit.

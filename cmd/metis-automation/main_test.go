@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -28,6 +29,8 @@ import (
 // passes the variable on, or metis when the file has that name.
 const playEnv = "METIS_AUTOMATION_TEST_PLAY"
 
+const slowStop = 4 * time.Second
+
 func TestMain(m *testing.M) {
 	if os.Getenv(playEnv) == "" {
 		os.Exit(m.Run())
@@ -41,7 +44,8 @@ func TestMain(m *testing.M) {
 // standInMetis runs until it is asked to end. args is what metis run gets,
 // "run -w <workspace> ...". While it runs there is a file "running" in the
 // workspace, with the arguments after the workspace. It leaves a log and a
-// report, whose names come from its first line, as those of metis run.
+// report, whose names come from its first line, as those of metis run. With a
+// file "slow" in the workspace it takes slowStop to end.
 func standInMetis(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -62,6 +66,9 @@ func standInMetis(args []string) int {
 	select {
 	case <-ctx.Done():
 	case <-time.After(time.Minute):
+	}
+	if _, err := os.Stat(filepath.Join(args[2], "slow")); err == nil {
+		time.Sleep(slowStop)
 	}
 	if err := os.Remove(running); err != nil {
 		fmt.Println(err)
@@ -207,22 +214,39 @@ type lineReader struct {
 // waitFor reads until a line contains text and returns that line.
 func (r *lineReader) waitFor(text string) string {
 	r.t.Helper()
-	var read []string
-	for r.scanner.Scan() {
-		if strings.Contains(r.scanner.Text(), text) {
-			return r.scanner.Text()
-		}
-		read = append(read, r.scanner.Text())
-	}
-	r.t.Fatalf("no line with %q in the output:\n%s", text, strings.Join(read, "\n"))
-	return ""
+	return r.waitForAll(text)[0]
 }
 
-// waitForMetis waits until metis run has started and returns its marker file
-// and the arguments it got after the workspace.
-func waitForMetis(t *testing.T, dir string) (running, args string) {
+// waitForAll reads until each of the texts was in a line, in any order, and
+// returns these lines in the order of the texts.
+func (r *lineReader) waitForAll(texts ...string) []string {
+	r.t.Helper()
+	found := make([]string, len(texts))
+	missing := len(texts)
+	var read []string
+	for missing > 0 && r.scanner.Scan() {
+		line := r.scanner.Text()
+		read = append(read, line)
+		for i, text := range texts {
+			if found[i] == "" && strings.Contains(line, text) {
+				found[i] = line
+				missing--
+			}
+		}
+	}
+	for i, text := range texts {
+		if found[i] == "" {
+			r.t.Fatalf("no line with %q in the output:\n%s", text, strings.Join(read, "\n"))
+		}
+	}
+	return found
+}
+
+// waitForMetis waits until metis run has started in the workspace and returns
+// its marker file and the arguments it got after the workspace.
+func waitForMetis(t *testing.T, workspace string) (running, args string) {
 	t.Helper()
-	running = filepath.Join(dir, "shop", "running")
+	running = filepath.Join(workspace, "running")
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if content, err := os.ReadFile(running); err == nil && len(content) > 0 {
 			return running, string(content)
@@ -240,7 +264,7 @@ func checkMetisEnded(t *testing.T, running string) {
 }
 
 // The tasks run with the metis on the PATH, and a cancelled context stops them.
-func TestRunWorkspace(t *testing.T) {
+func TestRunOneWorkspace(t *testing.T) {
 	bin := t.TempDir()
 	copyTestBinary(t, bin, "metis")
 	t.Setenv("PATH", bin)
@@ -250,26 +274,27 @@ func TestRunWorkspace(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	output, stdout := io.Pipe()
-	ended := make(chan error, 1)
+	var stderr bytes.Buffer
+	ended := make(chan bool, 1)
 	go func() {
-		err := runWorkspace(ctx, dir, stdout)
+		started := runWorkspaces(ctx, dir, stdout, &stderr)
 		_ = stdout.Close()
-		ended <- err
+		ended <- started
 	}()
 	reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
-	reader.waitFor(`workspace "shop": 1 task(s), run with ` + bin)
-	planned := reader.waitFor("load: first run at ")
-	reader.waitFor("load: started")
-	running, args := waitForMetis(t, dir)
+	reader.waitFor(" shop: 1 task(s), run with " + bin)
+	planned := reader.waitFor(" shop: load: first run at ")
+	reader.waitFor(" shop: load: started")
+	running, args := waitForMetis(t, filepath.Join(dir, "shop"))
 	if want := "-env prod -- scripts/10_load.sql"; args != want {
 		t.Errorf("metis run got %q after the workspace, want %q", args, want)
 	}
 	stop()
-	if line := reader.waitFor("load: stopped after"); !strings.HasSuffix(line, "last line: asked to end") {
+	if line := reader.waitFor(" shop: load: stopped after"); !strings.HasSuffix(line, "last line: asked to end") {
 		t.Errorf("result line %q does not end with the last line of metis run", line)
 	}
-	if err := <-ended; err != nil {
-		t.Errorf("runWorkspace: %v", err)
+	if started := <-ended; !started || stderr.Len() > 0 {
+		t.Errorf("runWorkspaces = %t, stderr %q, want true and nothing", started, stderr.String())
 	}
 	checkMetisEnded(t, running)
 	checkHistory(t, filepath.Join(dir, "shop"), planned)
@@ -321,7 +346,7 @@ func startAutomation(t *testing.T, launcher ...string) *automationProcess {
 	automation := startProcess(t, command)
 	automation.dir = dir
 	automation.reader.waitFor("load: started")
-	automation.running, _ = waitForMetis(t, dir)
+	automation.running, _ = waitForMetis(t, filepath.Join(dir, "shop"))
 	return automation
 }
 
@@ -359,7 +384,7 @@ func (p *automationProcess) checkStopped(t *testing.T) {
 // when nobody reads the output any more, as after CTRL+C in "... | tee log".
 func TestRunSignals(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("Windows has no signals to send; TestRunWorkspace covers the stop")
+		t.Skip("Windows has no signals to send; TestRunOneWorkspace covers the stop")
 	}
 	tests := map[string]struct {
 		signal      syscall.Signal
@@ -488,7 +513,7 @@ func TestRunTakenWorkspace(t *testing.T) {
 	second.Stdout, second.Stderr = &stdout, &stderr
 	_ = second.Run() // the exit code says it all
 
-	want := fmt.Sprintf("error: workspace \"shop\" is taken: another metis-automation runs the tasks of %s\n", filepath.Join(first.dir, "shop"))
+	want := fmt.Sprintf("error: workspace \"shop\": taken: a metis-automation already runs the tasks of %s\n", filepath.Join(first.dir, "shop"))
 	if code := second.ProcessState.ExitCode(); code != exitFailed || stdout.Len() > 0 || stderr.String() != want {
 		t.Errorf("code %d, stdout %q, stderr %q, want code %d and %q", code, stdout.String(), stderr.String(), exitFailed, want)
 	}
@@ -523,28 +548,174 @@ func TestRunAfterKill(t *testing.T) {
 	second.reader.waitFor("load: first run at ")
 }
 
+// workspaceEntries returns automation.toml with one workspace per path. Each is
+// named after its folder.
+func workspaceEntries(paths ...string) string {
+	config := "version = 1\n"
+	for _, path := range paths {
+		config += fmt.Sprintf("\n[[workspace]]\nname = %q\npath = %q\n", filepath.Base(path), filepath.ToSlash(path))
+	}
+	return config
+}
+
+// frequentTasks is a tasks.toml with one task that is due soon.
+var frequentTasks = strings.Replace(validTasks, "15s", "5s", 1) + "exclusive = \"work.duckdb\"\n"
+
+// The workspaces that can start run side by side, also with the same exclusive
+// name. Each of the others is one warning. A stop ends the tasks of all.
+func TestRunSeveralWorkspaces(t *testing.T) {
+	t.Parallel()
+	first := startAutomation(t)
+	taken := filepath.Join(first.dir, "shop")
+	config := workspaceEntries("gone", "erp", "broken", taken, "crm", "idle") + "\n[[workspace]]\nname = \"erp-test\"\npath = \"./erp\"\n"
+	dir := newAutomation(t, config, map[string]string{
+		"erp":    frequentTasks,
+		"crm":    frequentTasks,
+		"broken": validTasks + "retries = 3\n",
+		"idle":   "version = 1\n",
+	})
+	second := startProcess(t, []string{first.cmd.Args[0], "run", "-dir", dir})
+
+	var read bytes.Buffer
+	second.reader.scanner = bufio.NewScanner(io.TeeReader(second.output, &read))
+	second.reader.waitForAll(
+		" gone: warning: not started: workspace folder "+filepath.Join(dir, "gone")+" does not exist",
+		" broken: warning: not started: "+filepath.Join(dir, "broken", "tasks.toml")+`: task "load": unknown key "retries"`,
+		" shop: warning: not started: taken: a metis-automation already runs the tasks of "+taken,
+		" idle: warning: not started: tasks.toml has no tasks",
+		` erp-test: warning: not started: workspace "erp" has the same folder `+filepath.Join(dir, "erp"),
+		" erp: load: started",
+		" crm: load: started",
+	)
+	erpRunning, _ := waitForMetis(t, filepath.Join(dir, "erp"))
+	crmRunning, _ := waitForMetis(t, filepath.Join(dir, "crm"))
+	if _, err := os.Stat(erpRunning); err != nil {
+		t.Errorf("the tasks of the two workspaces do not run side by side: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		return // no signal to send; TestRunOneWorkspace covers the stop
+	}
+	if err := os.WriteFile(filepath.Join(dir, "crm", "slow"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	second.reader.waitFor(" erp: load: stopped after")
+	time.Sleep(time.Second) // erp has nothing left to do after its last line
+	if lock, err := automation.LockWorkspace(automation.Workspace{Path: filepath.Join(dir, "erp")}); err == nil {
+		_ = lock.Unlock()
+		t.Error("erp is free while the task of crm is still stopping")
+	}
+	second.reader.waitFor(" crm: load: stopped after")
+	second.running = erpRunning
+	second.checkStopped(t)
+	checkMetisEnded(t, crmRunning)
+
+	everyLine := regexp.MustCompile(`^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (gone|erp|erp-test|broken|shop|crm|idle): `)
+	planned := map[string]string{}
+	for line := range strings.Lines(read.String()) {
+		line = strings.TrimSuffix(line, "\n")
+		if !everyLine.MatchString(line) {
+			t.Errorf("line %q does not begin with the time and a workspace", line)
+		}
+		for _, name := range []string{"erp", "crm"} {
+			if strings.Contains(line, " "+name+": load: first run at ") {
+				planned[name] = line
+			}
+		}
+	}
+	for _, name := range []string{"erp", "crm"} {
+		checkHistory(t, filepath.Join(dir, name), planned[name])
+	}
+	if _, err := os.Stat(first.running); err != nil {
+		t.Errorf("the task of the other process is gone: %v", err)
+	}
+}
+
+// A FIFO that nobody writes to plays a disk that hangs. The other workspace runs
+// all the same, the tasks start once the disk answers, and a stop does not wait
+// for a disk that never does.
+func TestRunHangingWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no FIFO in a folder")
+	}
+	t.Parallel()
+	dir := newAutomation(t, workspaceEntries("late", "never", "shop"), map[string]string{
+		"late": "", "never": "", "shop": frequentTasks,
+	})
+	lateTasks := filepath.Join(dir, "late", "tasks.toml")
+	for _, path := range []string{lateTasks, filepath.Join(dir, "never", "tasks.toml")} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.Command("mkfifo", path).CombinedOutput(); err != nil {
+			t.Fatalf("mkfifo: %v: %s", err, output)
+		}
+	}
+	bin := t.TempDir()
+	copyTestBinary(t, bin, "metis")
+	automation := startProcess(t, []string{copyTestBinary(t, bin, "metis-automation"), "run", "-dir", dir})
+	automation.reader.waitForAll(
+		" shop: load: started",
+		" late: warning: not started yet, the disk did not answer within 5s",
+		" never: warning: not started yet, the disk did not answer within 5s",
+	)
+	shopRunning, _ := waitForMetis(t, filepath.Join(dir, "shop"))
+
+	if err := os.WriteFile(lateTasks, []byte(frequentTasks), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	automation.reader.waitFor(" late: load: started")
+	automation.running, _ = waitForMetis(t, filepath.Join(dir, "late"))
+
+	stopped := time.Now()
+	if err := automation.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	automation.reader.waitForAll(" shop: load: stopped after", " late: load: stopped after")
+	automation.checkStopped(t)
+	checkMetisEnded(t, shopRunning)
+	if took := time.Since(stopped); took > 8*time.Second {
+		t.Errorf("the stop took %s, so it waited for the disk that hangs", took)
+	}
+}
+
 // Each of these is an error on stderr before any task starts.
 func TestRunStartErrors(t *testing.T) {
-	noMetis := t.TempDir()
-	t.Setenv("PATH", noMetis)
+	bin := t.TempDir()
+	copyTestBinary(t, bin, "metis")
 	tests := map[string]struct {
 		config string
 		tasks  map[string]string
-		want   string
+		path   string
+		want   []string // one part of each line on stderr
 	}{
-		"invalid automation.toml": {oneWorkspace + "ports = 1\n", map[string]string{"shop": validTasks}, `unknown key "ports"`},
-		"invalid tasks.toml":      {oneWorkspace, map[string]string{"shop": validTasks + "retries = 3\n"}, `task "load": unknown key "retries"`},
-		"two workspaces":          {twoWorkspaces, map[string]string{"shop": validTasks, "erp": validTasks}, "has 2 workspaces, only one workspace is supported so far"},
-		"no workspace":            {"version = 1\n", nil, "has 0 workspaces"},
-		"no tasks":                {oneWorkspace, map[string]string{"shop": "version = 1\n"}, `workspace "shop" has no tasks`},
-		"no metis":                {oneWorkspace, map[string]string{"shop": validTasks}, "nor on the PATH"},
+		"invalid automation.toml": {oneWorkspace + "ports = 1\n", map[string]string{"shop": validTasks}, bin, []string{`unknown key "ports"`}},
+		"no workspace":            {"version = 1\n", nil, bin, []string{"automation.toml has no workspace"}},
+		"no metis":                {twoWorkspaces, map[string]string{"shop": validTasks, "erp": validTasks}, "", []string{"nor on the PATH"}},
+		"no tasks":                {oneWorkspace, map[string]string{"shop": "version = 1\n"}, bin, []string{`workspace "shop": tasks.toml has no tasks`}},
+		"no workspace can start": {
+			twoWorkspaces, map[string]string{"shop": validTasks + "retries = 3\nretry_delay = 1\n"}, bin,
+			[]string{`workspace "shop": `, `workspace "shop": `, `workspace "erp": workspace folder `},
+		},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv("PATH", test.path)
 			var stdout, stderr bytes.Buffer
 			code := run([]string{"run", "-dir", newAutomation(t, test.config, test.tasks)}, &stdout, &stderr)
-			if code != exitFailed || stdout.Len() > 0 || !strings.HasPrefix(stderr.String(), "error: ") || !strings.Contains(stderr.String(), test.want) {
-				t.Errorf("code %d, stdout %q, stderr %q, want code %d and an error with %q", code, stdout.String(), stderr.String(), exitFailed, test.want)
+			if code != exitFailed || stdout.Len() > 0 {
+				t.Errorf("code %d, stdout %q, want code %d and nothing", code, stdout.String(), exitFailed)
+			}
+			lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
+			if len(lines) != len(test.want) {
+				t.Fatalf("stderr %q, want %d line(s)", stderr.String(), len(test.want))
+			}
+			for i, line := range lines {
+				if !strings.HasPrefix(line, "error: ") || !strings.Contains(line, test.want[i]) {
+					t.Errorf("line %q, want an error with %q", line, test.want[i])
+				}
 			}
 		})
 	}

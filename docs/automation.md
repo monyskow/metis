@@ -1,10 +1,10 @@
 # Metis automation: concept
 
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
-`metis-automation run` runs the tasks of one workspace on time, without a screen.
+`metis-automation run` runs the tasks on time, without a screen.
 Step 3 is built: the run history, the notes of running runs and the deletion of
-old logs. Of step 4 the lock of a workspace and the end of runs that are left from
-a killed metis-automation are built.
+old logs. Of step 4 only `max_running` is missing: it is read and checked, but has
+no effect yet.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -100,9 +100,11 @@ retry = { count = 3, delay = "5m", max_delay = "15m" }
 - Reading and checking the file is a package of its own, so a later GUI uses
   the same rules.
 - An unknown key is an error, so a typing mistake does not pass silently.
-- A changed file is read again without a restart. When it is not valid, metis-automation
-  keeps the last valid version and shows the error on the screen.
-  When there is no valid version yet, only that workspace stays stopped.
+- A changed file is read again without a restart (not built yet). When it is not
+  valid, metis-automation keeps the last valid version and shows the error on the screen.
+  When there is no valid version yet, only that workspace stays stopped. Until
+  this is built, such a workspace needs a restart, see
+  [Several workspaces](architecture.md#several-workspaces).
 
 ## When a task runs
 
@@ -188,9 +190,11 @@ run does a full load.
 - A note that cannot be written is a warning and does not stop the tasks. A run
   waits for its note at most 1 second.
 - One instance per workspace: it holds a lock in `.automation/`, see
-  [Lock of a workspace](architecture.md#lock-of-a-workspace). A second one ends with
-  an error. With the screen it will show the workspace as taken instead (not built
-  yet).
+  [Lock of a workspace](architecture.md#lock-of-a-workspace). A second one
+  warns that the workspace is taken and runs its other workspaces. When it has no
+  other, it ends with an error. The screen will show the workspace as taken (not
+  built yet).
+- A workspace whose disk hangs does not delay the tasks of the others.
 - Disabling a task is stored in `.automation/`, survives a restart and is clearly
   visible on the screen, because `tasks.toml` does not show it.
 
@@ -395,7 +399,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
 3. State, history and deletion of old logs. Built, see
    [State in .automation/](architecture.md#state-in-automation).
-4. Many workspaces, `max_running` and the lock (built). With the lock held, and before the
+4. Many workspaces (built), `max_running` (not built) and the lock (built). With the lock held, and before the
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL (built), see
    [Cleanup at the start](architecture.md#cleanup-at-the-start).

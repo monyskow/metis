@@ -22,14 +22,14 @@ type WorkspaceLock struct {
 }
 
 // LockWorkspace takes the lock of a workspace. When another metis-automation
-// holds it, the error names the workspace and nothing in StateDir has changed.
+// holds it, that is an error and nothing in StateDir has changed.
 func LockWorkspace(ws Workspace) (*WorkspaceLock, error) {
 	file, err := openLocked(filepath.Join(ws.Path, StateDir))
 	if errors.Is(err, errLocked) {
-		return nil, fmt.Errorf("workspace %q is taken: another metis-automation runs the tasks of %s", ws.Name, ws.Path)
+		return nil, fmt.Errorf("taken: a metis-automation already runs the tasks of %s", ws.Path)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("lock the workspace %q: %w", ws.Name, err)
+		return nil, fmt.Errorf("lock the workspace: %w", err)
 	}
 	return &WorkspaceLock{file: file}, nil
 }
