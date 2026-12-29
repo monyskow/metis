@@ -32,7 +32,7 @@ file server, workspace conventions and logging. All data work is DuckDB.
 | `httpserver` extension | HTTP API for the UI | Query.Farm repository build (the community repository has only a stub for 2.x), MIT, repo Query-farm/httpserver; links OpenSSL statically |
 | `mssql` extension | SQL Server over native TDS | Community extension, v0.3.x, hugr-lab |
 | workspace | User's scripts and data | Plain folder, see below |
-| `metis-automation` | Optional second program, Go; starts `metis run` at planned times, so far for one workspace | Not in the release zip yet, see [metis-automation](#metis-automation) |
+| `metis-automation` | Optional second program, Go; starts `metis run` at planned times, for one or more workspaces | Not in the release zip yet, see [metis-automation](#metis-automation) |
 
 ## Distribution layout
 
@@ -1364,10 +1364,10 @@ Recommendation:
 The optional second program (`cmd/metis-automation`) that starts tasks
 through `metis run` at planned times. The concept, with the parts that are
 not built, is [automation.md](automation.md). Built so far: reading and
-checking its two files (#176), running the tasks of one workspace (#184),
+checking its two files (#176), running the tasks of a workspace (#184),
 keeping their run history (#188), noting each running run (#192), deleting
-old logs (#189), locking the workspace (#190) and ending the runs that a killed
-metis-automation left (#198).
+old logs (#189), locking the workspace (#190), ending the runs that a killed
+metis-automation left (#198) and running several workspaces (#202).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1377,7 +1377,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces (`workspaces.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
 
 ### metis-automation check
@@ -1400,31 +1400,33 @@ error: workspace "erp": /srv/etl/erp/tasks.toml: task "load": every is 1s, the s
 
 ### metis-automation run
 
-`run` runs the tasks of the workspace until CTRL+C or SIGTERM. It then starts
-nothing more, stops the running tasks and exits when they have ended.
+`run` runs the tasks of every workspace in `automation.toml` until CTRL+C or
+SIGTERM. It then starts nothing more, stops the running tasks of all workspaces
+and exits when they have ended.
 
 | Code | When |
 |---|---|
 | 0 | stopped by a signal, whatever the results of the tasks were |
-| 1 | an error at the start: an invalid or missing file, no workspace or more than one (only one is supported so far), a workspace without tasks, no metis found, or a workspace that another metis-automation runs or that cannot be locked |
+| 1 | an error at the start: an invalid or missing `automation.toml`, no workspace in it, no metis found, or none of the workspaces can start, see [Several workspaces](#several-workspaces) |
 | 2 | unknown flag or argument |
 
 An error at the start is one or more `error:` lines on stderr, and no task has
 started then. The files are read once; a change needs a restart.
 
-Every start and every result is one line on stdout with the local time:
+Every start and every result is one line on stdout with the local time and the
+name of the workspace:
 
 ```
-2026-12-24 20:33:39 workspace "shop": 2 task(s), run with /opt/metis/metis
-2026-12-24 20:33:39 load: first run at 2026-12-24 20:33:44
-2026-12-24 20:33:39 report: first run at 2026-12-25 04:00:00
-2026-12-24 20:33:44 load: started
-2026-12-24 20:34:01 load: ok after 17.157s, 3 planned run(s) skipped
-2026-12-24 20:34:04 load: started
-2026-12-24 20:34:05 load: failed after 98ms (exit code 1), retry 1 of 2 in 2s, last line: 20:34:05 metis: run run-20261224-203405 failed in 26ms, report logs/run-20261224-203405.json
-2026-12-24 20:34:07 load: started, retry 1 of 2
-2026-12-24 20:34:08 stopping 1 running task(s)
-2026-12-24 20:34:08 load: stopped after 1.02s, last line: 20:34:08 metis: run run-20261224-203407 cancelled in 960ms, report logs/run-20261224-203407.json
+2026-12-24 20:33:39 shop: 2 task(s), run with /opt/metis/metis
+2026-12-24 20:33:39 shop: load: first run at 2026-12-24 20:33:44
+2026-12-24 20:33:39 shop: report: first run at 2026-12-25 04:00:00
+2026-12-24 20:33:44 shop: load: started
+2026-12-24 20:34:01 shop: load: ok after 17.157s, 3 planned run(s) skipped
+2026-12-24 20:34:04 shop: load: started
+2026-12-24 20:34:05 shop: load: failed after 98ms (exit code 1), retry 1 of 2 in 2s, last line: 20:34:05 metis: run run-20261224-203405 failed in 26ms, report logs/run-20261224-203405.json
+2026-12-24 20:34:07 shop: load: started, retry 1 of 2
+2026-12-24 20:34:08 shop: stopping 1 running task(s)
+2026-12-24 20:34:08 shop: load: stopped after 1.02s, last line: 20:34:08 metis: run run-20261224-203407 cancelled in 960ms, report logs/run-20261224-203407.json
 ```
 
 - The results are `ok`, `failed`, `timed out` and `stopped`. For all but `ok`
@@ -1439,7 +1441,8 @@ Every start and every result is one line on stdout with the local time:
   that CTRL+C reaches only the program in the foreground. A second CTRL+C does nothing: a task
   that does not end is killed after 10 seconds anyway.
 
-`RunWorkspace` in `scheduler.go` is one loop that owns the state of all tasks.
+`RunWorkspace` in `scheduler.go` is one loop that owns the state of all tasks of
+a workspace.
 Each run is a goroutine that reports back when it has ended.
 
 - A planned time puts the task into a queue, first in, first out. When the task
@@ -1459,8 +1462,42 @@ Each run is a goroutine that reports back when it has ended.
 
 - Lines are written by a goroutine of its own, so the tasks go on when stdout is
   blocked, for example by a selection in a Windows terminal or by `less`. Up to
-  1000 lines wait. More are dropped, and a line in their place says how many. At
-  a stop the program waits at most 2 seconds for the output.
+  1000 lines per workspace wait. More are dropped, and a line in their place says
+  how many. At a stop the program waits at most 2 seconds for the output. After a blocked output
+  the lines of different workspaces can be out of order, the time in them is right.
+
+#### Several workspaces
+
+`RunWorkspaces` in `workspaces.go` opens every workspace in a goroutine of its own:
+it reads `tasks.toml` and takes the lock. Then it calls `RunWorkspace` for each one
+that is open, without waiting for the others. So each workspace has its own loop,
+lock, cleanup, history and log deletion, and an `exclusive` name counts only inside
+its workspace. The workspaces share the output, on which every line is one write.
+
+A workspace that cannot start is a warning, and the others run:
+
+```
+2026-12-24 20:33:39 erp: warning: not started: taken: a metis-automation already runs the tasks of /srv/etl/erp
+```
+
+- The reasons are: the folder is missing, `tasks.toml` is missing, not valid or has
+  no tasks, another metis-automation runs the workspace, it cannot be locked, or an
+  earlier entry has the same folder. The workspace is not tried again before the next start of metis-automation.
+- When none can start, the reasons are `error:` lines on stderr instead, and the exit
+  code is 1.
+- The warnings wait until a workspace has started, because before that it is not
+  known whether any can. They wait at most 5 seconds.
+- A workspace that is not open after 5 seconds gets the warning `not started yet`. Its
+  tasks start when the disk answers. A stop does not wait for it.
+- Of several entries with the same folder only the first one in `automation.toml`
+  runs. `check` does not report the others. The paths are compared as text, on Windows
+  and macOS without letter case. When a link, a junction or a mapped drive leads to the
+  same folder, that is not seen: the lock then decides which entry runs, which can be
+  another one at each start, and the others get the warning `taken`.
+- The locks of all workspaces are held until the tasks of all have ended, so that a
+  metis-automation started during a stop does not get only some of them. They are then
+  freed side by side, and a disk that hangs delays the end by at most 2 seconds.
+- `max_running` has no effect yet: every task that is due starts.
 
 ### State in .automation/
 
@@ -1499,7 +1536,7 @@ A line of the history, here on several lines:
   out lines it cannot read, so only the entry being written is lost.
 - The history is written by a goroutine of its own, so the tasks do not wait for
   the disk. An entry that cannot be written is lost, and a line says so:
-  `load: warning: run is missing in the history: <error>`. When the disk hangs,
+  `shop: load: warning: run is missing in the history: <error>`. When the disk hangs,
   up to 1000 entries wait, and a stop waits for them at most 2 seconds.
 - A run that is going on when metis-automation is killed gets its entry at the
   next start, from its note.
@@ -1508,11 +1545,12 @@ A line of the history, here on several lines:
 
 Only one `metis-automation run` at a time can run a workspace. `LockWorkspace`
 locks the file `lock` (`flock`, on Windows `LockFileEx`) before anything else in
-`.automation/` changes, and holds it until all tasks have ended. A second one
-changes nothing there and exits with code 1:
+`.automation/` changes, and holds it until the tasks of all its workspaces have ended. A second one
+changes nothing there and does not start this workspace, see
+[Several workspaces](#several-workspaces). When it has no other, it exits with code 1:
 
 ```
-error: workspace "shop" is taken: another metis-automation runs the tasks of /srv/etl/shop
+error: workspace "shop": taken: a metis-automation already runs the tasks of /srv/etl/shop
 ```
 
 - Only the lock counts, not the file, which stays there. The system frees the lock
@@ -1522,7 +1560,7 @@ error: workspace "shop" is taken: another metis-automation runs the tasks of /sr
   still go on. The next metis-automation ends them, see
   [Cleanup at the start](#cleanup-at-the-start).
 - When the lock cannot be taken for another reason, for example because
-  `.automation/` is not writable, that is an error at the start too.
+  `.automation/` is not writable, the workspace does not start either.
 - The file must not be deleted while metis-automation runs: a second one would
   make and lock a new file.
 
@@ -1541,7 +1579,7 @@ up to an hour longer.
 - The report goes first and the log last. As long as the log exists, `metis run`
   gives its name to no other run.
 - An entry stays until its files are gone, so the next try is an hour later. All
-  failures of one try are one line: `warning: old logs not deleted, next try in
+  failures of one try are one line: `shop: warning: old logs not deleted, next try in
   1h0m0s: 3 run(s), the first one: logs/run-20261224-203344.log: <error>`. A file
   that is already gone is no error.
 - A line of the history that cannot be read, or that has no `end`, stays as it is.
@@ -1599,7 +1637,7 @@ A run waits for its note, but at most 1 second. Then it starts without one. Whil
 the disk still does not answer, the next runs do not wait at all. Everything
 after the start is written in the background. Whatever fails is a line, at most
 one per run while it goes on, and the tasks go on:
-`load: warning: note of the running run: <error>`.
+`shop: load: warning: note of the running run: <error>`.
 
 - A note that comes too late is removed: its run does not hold the lock, so it
   would look ended.
@@ -1615,8 +1653,8 @@ task, `cleanUpLeftovers` in `leftover.go` goes through the notes that an earlier
 metis-automation left, the oldest first. Each run is one line:
 
 ```
-2026-12-24 20:40:02 load: the run of 2026-12-24 20:33:44, left by an earlier metis-automation, was still going on and is ended now
-2026-12-24 20:40:02 report: cut off, the run of 2026-12-24 20:31:00, left by an earlier metis-automation, had already ended
+2026-12-24 20:40:02 shop: load: the run of 2026-12-24 20:33:44, left by an earlier metis-automation, was still going on and is ended now
+2026-12-24 20:40:02 shop: report: cut off, the run of 2026-12-24 20:31:00, left by an earlier metis-automation, had already ended
 ```
 
 1. A note that is locked is a run that goes on. `metisrun.EndLeftover` ends its
@@ -1693,7 +1731,7 @@ Package `internal/automation` holds the rules, `ReadConfig` for
 |---|---|---|
 | `version` | yes | `1` |
 | `port` | no, 8080 | 1 to 65535 |
-| `max_running` | no, 2 | at least 1 |
+| `max_running` | no, 2 | at least 1; no effect yet |
 | `keep_successful_logs` | no, `"24h"` | a duration, for the logs, reports and history entries of `ok` runs |
 | `keep_other_logs` | no, `"720h"` | the same for all other runs |
 | `[on_failure]` `command` | yes, in the table | list of texts, the program first; the table itself is optional |
