@@ -3,7 +3,8 @@
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks of one workspace on time, without a screen.
 Step 3 is built: the run history, the notes of running runs and the deletion of
-old logs. Of step 4 the lock of a workspace is built.
+old logs. Of step 4 the lock of a workspace and the end of runs that are left from
+a killed metis-automation are built.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -158,7 +159,8 @@ run does a full load.
 - Every run is one `metis run` process. Its exit code, last log line and JSON
   report are a stable interface (see [Stable interface](architecture.md#stable-interface)).
 - The states are: waiting, queued, running, waiting for a retry, ok, failed,
-  timed out, stopped, missed, disabled.
+  timed out, stopped, cut off, missed, disabled. Cut off is a run that a killed
+  metis-automation could not finish.
 - Stop and timeout first ask `metis run` to end (SIGTERM, on Windows
   CTRL+BREAK), so that it still writes its report, and kill it when it does not
   end within 10 seconds.
@@ -176,9 +178,12 @@ run does a full load.
   SIGKILL, see [Killing metis-automation](#killing-metis-automation). So it notes
   the process group of each run in `.automation/`, see
   [Notes of running runs](architecture.md#notes-of-running-runs). After a restart it
-  ends the runs that are left before it starts tasks (decided in #184, not built yet).
+  ends the runs that are left before it starts tasks, see
+  [Cleanup at the start](architecture.md#cleanup-at-the-start). A run that is not
+  proven to be its own, or that does not end, is a warning, and the tasks start. A
+  possible second copy of that task is accepted.
 - The notes are written on Windows too, without the process group, so that a run
-  lost to a kill can get a history entry on every system.
+  lost to a kill gets a history entry on every system, with the result `cut off`.
 - A note that cannot be written is a warning and does not stop the tasks. A run
   waits for its note at most 1 second.
 - One instance per workspace: it holds a lock in `.automation/`, see
@@ -219,7 +224,7 @@ that is about 250 MB and 11,500 files a day. metis-automation deletes the logs,
 reports and history entries of its own runs: successful ones after 1 day
 (`keep_successful_logs`), all others after 30 days (`keep_other_logs`). Both are
 durations in `automation.toml`, such as `"24h"`, for all tasks together. A failed
-run is needed longer, because somebody may look for the reason days later.
+or cut off run is needed longer, because somebody may look for the reason days later.
 
 It deletes only the files that its history names, so never those of a `metis run`
 started by a person. See
@@ -297,6 +302,9 @@ statement. SIGTERM and CTRL+C are not affected, the tasks then end in order.
   second copy.
 - On Windows the job object ended `metis run` and DuckDB, see
   [Windows service](#windows-service).
+
+Since then the next start of metis-automation ends such runs, see
+[Cleanup at the start](architecture.md#cleanup-at-the-start).
 
 ### Windows service
 
@@ -388,7 +396,8 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    [State in .automation/](architecture.md#state-in-automation).
 4. Many workspaces, `max_running` and the lock (built). With the lock held, and before the
    first task starts, end the runs that are left from a metis-automation that got
-   SIGKILL, see [Killing metis-automation](#killing-metis-automation).
+   SIGKILL (built), see
+   [Cleanup at the start](architecture.md#cleanup-at-the-start).
 5. Screen.
 6. Failure command with an example script.
 7. Windows service and packaging. Check whether a user who logs off makes Windows
