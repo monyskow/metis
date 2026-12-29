@@ -42,9 +42,9 @@ func noteInUse(file *os.File) (bool, error) {
 }
 
 // end ends a run that outlived its metis-automation. note is the path of its
-// note. See metisrun.EndLeftover for the errors.
-func (r runningRun) end(note string) error {
-	return metisrun.EndLeftover(r.Group, r.LeaderStart, note)
+// note. See metisrun.EndLeftover for guard and the errors.
+func (r runningRun) end(note string, guard func(kill func()) bool) error {
+	return metisrun.EndLeftover(r.Group, r.LeaderStart, note, guard)
 }
 
 // addGroup notes the process group of a metis run that has just started.

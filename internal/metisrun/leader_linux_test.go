@@ -45,7 +45,7 @@ func TestLiveMembersWithoutMainThread(t *testing.T) {
 	if members, err := liveMembers(pid); err != nil || !slices.Equal(members, []int{pid}) {
 		t.Errorf("members %v, %v; want %d, which still has threads", members, err, pid)
 	}
-	if err := EndLeftover(pid, leaderStart(t, pid), "unused"); err != nil {
+	if err := endLeftover(pid, leaderStart(t, pid), "unused"); err != nil {
 		t.Error(err)
 	}
 	if members, err := liveMembers(pid); err != nil || len(members) != 0 {

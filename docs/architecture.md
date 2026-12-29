@@ -1622,13 +1622,16 @@ metis-automation left, the oldest first. Each run is one line:
 1. A note that is locked is a run that goes on. `metisrun.EndLeftover` ends its
    process group with SIGKILL, but only when the group is proven to be that run.
    Then the note must be free within 2 seconds, because a process can have left the
-   group. On Windows no run goes on, so nothing is ended there.
+   group. A run that ends by itself in that time counts as ended too, also when it
+   was not proven. On Windows no run goes on, so nothing is ended there.
 2. The run gets a history entry with the result `cut off`. Its `end` is the time of
    the cleanup, because the real end of a run that ended alone is not known. The
    run itself may even have ended well, its `report` then says so.
 3. When the entry is on the disk, the note is removed. After a crash between the
-   two, the next start finds an entry with the same `task`, `planned` and `attempt`,
-   and only removes the note.
+   two, the next start finds an entry with the same `task`, `planned`, `attempt` and
+   `log`, and only removes the note. Without a `log` in one of them the other three
+   decide. The `log` matters when the clock was set back over a `daily_at`: two runs
+   then have the same planned time.
 
 Whatever fails is a warning, and the tasks start:
 
@@ -1638,12 +1641,18 @@ Whatever fails is a warning, and the tasks start:
 | The history cannot be read or written | the note stays until the next start |
 | The note names no run and is not locked | it is removed |
 | The note names no run and is locked | it is left alone |
+| The disk does not answer for 20 seconds | the cleanup is given up, the other notes stay until the next start |
 
 - A run that was killed before its log was noted gets an entry without `log`. Such
   a log is never deleted.
 - A run whose entry could not be written while metis-automation was running is
   `cut off` too, whatever its result was. The note does not have the result.
-- A stop during the cleanup takes effect before the next note.
+- The cleanup is a goroutine of its own, and `RunWorkspace` waits for it. A stop
+  ends that wait at once, also when the disk hangs. A run that already got SIGKILL
+  then gets its entry at the next start.
+- A cleanup that was given up signals nothing any more: `guardKill` checks that
+  under a lock right before each signal. At most the entry it was just writing
+  still gets into the history, under the lock that every change of the history takes.
 
 ### Running one metis run
 

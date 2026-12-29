@@ -52,7 +52,8 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 //
 // The caller holds the WorkspaceLock. Before the first task starts, the runs that
 // an earlier metis-automation left are ended and recorded in the history. One that
-// cannot be ended is a warning, and the tasks start all the same.
+// cannot be ended is a warning, and the tasks start all the same, as they do when
+// the disk does not answer within cleanupLimit.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, out io.Writer) {
 	lines := newLineWriter(out, time.Now, time.Local)
 	defer lines.close()
@@ -60,9 +61,13 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 	notes := newNoteKeeper(func(run runningRun, warn func(err error)) (*runNote, error) {
 		return createNote(ws.Path, run, warn)
 	})
-	// Before the deletion starts, because both change the history.
-	cleanUpLeftovers(ctx, ws.Path, notes, lines.print)
 	deletion := newLogDeletion(ws, time.Now)
+	record := func(run recordedRun) error {
+		deletion.historyLock.Lock()
+		defer deletion.historyLock.Unlock()
+		return notes.recordRun(ws.Path, run)
+	}
+	cleanUpLeftovers(ctx, ws.Path, record, cleanupLimit, lines.print)
 	deletion.start(ctx)
 	defer deletion.wait()
 	s := &scheduler{
@@ -73,15 +78,11 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 				Inherit: note.inherited(), Started: note.started,
 			})
 		},
-		now:   time.Now,
-		zone:  time.Local,
-		lines: lines,
-		notes: notes,
-		history: newHistoryWriter(func(run recordedRun) error {
-			deletion.historyLock.Lock()
-			defer deletion.historyLock.Unlock()
-			return notes.recordRun(ws.Path, run)
-		}),
+		now:              time.Now,
+		zone:             time.Local,
+		lines:            lines,
+		notes:            notes,
+		history:          newHistoryWriter(record),
 		deletionWarnings: deletion.warnings,
 		ended:            make(chan endedRun),
 	}

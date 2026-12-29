@@ -32,7 +32,7 @@ func lockExclusive(file *os.File) error {
 func noteInUse(*os.File) (bool, error) { return false, nil }
 
 // end has nothing to do, for the same reason as lockFile.
-func (r runningRun) end(string) error { return nil }
+func (r runningRun) end(string, func(kill func()) bool) error { return nil }
 
 // addGroup does nothing, for the same reason as lockFile.
 func (n *runningRun) addGroup(int) error { return nil }

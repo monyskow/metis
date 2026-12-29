@@ -181,7 +181,8 @@ run does a full load.
   ends the runs that are left before it starts tasks, see
   [Cleanup at the start](architecture.md#cleanup-at-the-start). A run that is not
   proven to be its own, or that does not end, is a warning, and the tasks start. A
-  possible second copy of that task is accepted.
+  possible second copy of that task is accepted. The tasks also start when the disk
+  does not answer for 20 seconds.
 - The notes are written on Windows too, without the process group, so that a run
   lost to a kill gets a history entry on every system, with the result `cut off`.
 - A note that cannot be written is a warning and does not stop the tasks. A run

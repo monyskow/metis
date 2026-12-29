@@ -2,6 +2,7 @@ package automation
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,7 +37,8 @@ func cleanUp(t *testing.T, workspaceDir string) string {
 	t.Helper()
 	var lines strings.Builder
 	keeper := newNoteKeeper(nil)
-	cleanUpLeftovers(t.Context(), workspaceDir, keeper, func(text string) { fmt.Fprintln(&lines, text) })
+	record := func(run recordedRun) error { return keeper.recordRun(workspaceDir, run) }
+	cleanUpLeftovers(t.Context(), workspaceDir, record, cleanupLimit, func(text string) { fmt.Fprintln(&lines, text) })
 	select {
 	case warning := <-keeper.warnings:
 		t.Errorf("unexpected warning %q", warning)
@@ -345,6 +347,178 @@ func TestLeftNoteWithoutRun(t *testing.T) {
 		t.Errorf("output %q, want a warning that the note is left alone", got)
 	}
 	checkNotes(t, dir, 2)
+}
+
+// A run can end by itself while it cannot be proven any more: DuckDB closes its
+// files before it is gone. It is not left for the next start then.
+func TestLeftRunEndsDuringCleanup(t *testing.T) {
+	skipWithoutLeftRuns(t)
+	dir := t.TempDir()
+	path, _ := leftNote(t, dir, 1) // without a group, so it is never proven
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile(file); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(noteFreeLimit/4, func() { _ = file.Close() })
+	if got := cleanUp(t, dir); !strings.HasPrefix(got, "load: cut off, the run of ") || strings.Count(got, "\n") != 1 {
+		t.Errorf("output %q, want one line about a run that ended by itself", got)
+	}
+	checkResults(t, dir, "1 cut off")
+	checkNotes(t, dir, 0)
+}
+
+// After the clock was set back a daily task has the same planned time again. The
+// log tells that the second run is another one.
+func TestCutOffSamePlannedTime(t *testing.T) {
+	dir := t.TempDir()
+	path, run := leftNote(t, dir, 1)
+	entry := HistoryEntry{
+		Task: run.Task, Planned: run.Planned, Start: run.Start, End: time.Now(),
+		Attempt: run.Attempt, Result: metisrun.StateOK, Log: run.Log,
+	}
+	if err := appendHistory(dir, entry); err != nil {
+		t.Fatal(err)
+	}
+	second := run
+	second.Log = "logs/" + standInRunID + "-2.log"
+	writeFile(t, filepath.Join(dir, filepath.FromSlash(second.Log)), "log")
+	line, err := json.Marshal(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second time is the crash between the entry and the removal.
+	for range 2 {
+		writeFile(t, path, string(line)+"\n")
+		cleanUp(t, dir)
+		entries := checkResults(t, dir, "1 ok", "1 cut off")
+		if entries[1].Log != second.Log {
+			t.Errorf("log %q, want %q", entries[1].Log, second.Log)
+		}
+		checkNotes(t, dir, 0)
+	}
+}
+
+// hangHistory makes every read of the history hang, as on a disk that does not
+// answer, until release is called.
+func hangHistory(t *testing.T, workspaceDir string) (release func()) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no named pipes in a folder")
+	}
+	// Opening a named pipe waits for the other side.
+	if out, err := exec.Command("mkfifo", historyPath(workspaceDir)).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v: %s", err, out)
+	}
+	return func() {
+		pipe, err := os.OpenFile(historyPath(workspaceDir), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The reader has it open by then and sees the end of the file.
+		time.Sleep(100 * time.Millisecond)
+		_ = pipe.Close()
+	}
+}
+
+// A disk that hangs holds neither the tasks nor a stop, and the cleanup does
+// nothing more when the disk answers again.
+func TestCleanupHangingDisk(t *testing.T) {
+	tests := map[string]struct {
+		stop  bool
+		limit time.Duration
+		want  string
+	}{
+		"limit": {false, 100 * time.Millisecond, "the disk did not answer within 100ms"},
+		"stop":  {true, time.Hour, ""},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			leftNote(t, dir, 1)
+			release := hangHistory(t, dir)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if test.stop {
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}
+			record := func(recordedRun) error {
+				t.Error("a run was recorded after the end of the cleanup")
+				return nil
+			}
+			var lines strings.Builder
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				cleanUpLeftovers(ctx, dir, record, test.limit, func(text string) { lines.WriteString(text) })
+			}()
+			select {
+			case <-returned:
+			case <-time.After(10 * time.Second):
+				t.Error("the cleanup still waits for the disk")
+				release()
+				<-returned
+				return
+			}
+			if got := lines.String(); !strings.Contains(got, test.want) || (test.want == "") != (got == "") {
+				t.Errorf("output %q, want %q", got, test.want)
+			}
+			release()
+			// Long enough for the rest of the cleanup to show.
+			time.Sleep(200 * time.Millisecond)
+			checkNotes(t, dir, 1)
+		})
+	}
+}
+
+// A stop reaches RunWorkspace while the cleanup hangs on the disk.
+func TestRunWorkspaceStopDuringCleanup(t *testing.T) {
+	dir := t.TempDir()
+	leftNote(t, dir, 1)
+	release := hangHistory(t, dir)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	var out safeBuffer
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		runStandIns(ctx, dir, &out)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	stop()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Error("the stop has no effect while the disk hangs")
+	}
+	release()
+	<-ended
+	if output := out.take(); strings.Contains(output, "load: started") {
+		t.Errorf("a task started after the stop:\n%s", output)
+	}
+}
+
+// A cleanup that nobody waits for any more must not signal a run, although it is
+// proven, because the tasks have started.
+func TestGivenUpCleanupKillsNothing(t *testing.T) {
+	skipWithoutLeftRuns(t)
+	dir := t.TempDir()
+	notePath, alive := startLeftRun(t, dir, func(*runningRun) {})
+	file, err := os.OpenFile(notePath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	cleanup := newLeftoverCleanup(dir, nil)
+	cleanup.giveUp()
+	if ended, err := cleanup.endLeftRun(readNote(t, notePath), file); ended || err == nil {
+		t.Errorf("ended %t, error %v, want an error", ended, err)
+	}
+	if !alive() {
+		t.Error("the run was ended")
+	}
 }
 
 // A cut off run and its log are kept as long as a failed one.
