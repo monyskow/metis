@@ -1,5 +1,6 @@
 // Package metisrun runs one `metis run` process for metis-automation, limits
-// its time and ends it together with its DuckDB processes.
+// its time and ends it together with its DuckDB processes. RunCommand does the
+// same for another program.
 package metisrun
 
 import (
@@ -128,30 +129,73 @@ func Run(ctx context.Context, opt Options) (Result, error) {
 		// metis run without scripts runs all of the workspace.
 		return Result{}, errors.New("no scripts to run")
 	}
+	out := &outputWriter{target: opt.Output}
+	result, err := runProcess(ctx, command(opt, out), out, opt.Timeout, opt.Started)
+	if err != nil {
+		err = fmt.Errorf("metis run: %w", err)
+	}
+	return result, err
+}
+
+// CommandOptions describe one run of a program that is not metis.
+type CommandOptions struct {
+	// Command is the program and its arguments. A program without a slash is
+	// looked up on the PATH, a relative path starts at Dir. There is no shell.
+	Command []string
+	Dir     string        // the folder it runs in
+	Env     []string      // NAME=value, added to the environment of this process
+	Timeout time.Duration // 0 = no limit
+	Output  io.Writer     // as in Options
+}
+
+// RunCommand runs a program to its end, with the results and errors of Run. A
+// stop and a timeout end it as they end metis run: with a request, and after
+// stopGrace with a kill. What it started and left running is killed when it has
+// ended, also after a success.
+func RunCommand(ctx context.Context, opt CommandOptions) (Result, error) {
+	if len(opt.Command) == 0 {
+		return Result{}, errors.New("no command to run")
+	}
+	out := &outputWriter{target: opt.Output}
+	cmd := exec.Command(opt.Command[0], opt.Command[1:]...)
+	cmd.Dir = opt.Dir
+	cmd.Env = append(cmd.Environ(), opt.Env...)
+	prepare(cmd, out)
+	return runProcess(ctx, cmd, out, opt.Timeout, nil)
+}
+
+// prepare sets what every process of this package needs.
+func prepare(cmd *exec.Cmd, out *outputWriter) {
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.WaitDelay = outputDelay
+	isolate(cmd)
+}
+
+// runProcess is Run for a prepared cmd, whose output goes to out. started may be
+// nil.
+func runProcess(ctx context.Context, cmd *exec.Cmd, out *outputWriter, timeout time.Duration, started func(pid int)) (Result, error) {
 	if err := setUpOnce(); err != nil {
-		return Result{}, fmt.Errorf("prepare for metis run: %w", err)
+		return Result{}, fmt.Errorf("prepare for a process: %w", err)
 	}
 	result := Result{Start: time.Now()}
 	if ctx.Err() != nil {
 		result.State, result.ExitCode, result.End = StateStopped, -1, result.Start
 		return result, nil
 	}
-	out := &outputWriter{target: opt.Output}
-	cmd := command(opt, out)
 	if err := cmd.Start(); err != nil {
-		return Result{}, fmt.Errorf("start metis run: %w", err)
+		return Result{}, fmt.Errorf("start: %w", err)
 	}
 	tree, err := trackProcesses(cmd.Process)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return Result{}, fmt.Errorf("track the processes of metis run: %w", err)
+		return Result{}, fmt.Errorf("track the processes: %w", err)
 	}
-	if opt.Started != nil {
-		opt.Started(cmd.Process.Pid)
+	if started != nil {
+		started(cmd.Process.Pid)
 	}
 
-	state, runErr := supervise(ctx, cmd, tree, opt.Timeout)
+	state, runErr := supervise(ctx, cmd, tree, timeout)
 	leftoverErr := tree.killLeftovers()
 	result.State = state
 	result.End = time.Now()
@@ -168,9 +212,7 @@ func command(opt Options, out *outputWriter) *exec.Cmd {
 	args = append(args, opt.Scripts...)
 
 	cmd := exec.Command(opt.Metis, args...)
-	cmd.Stdout, cmd.Stderr = out, out
-	cmd.WaitDelay = outputDelay
-	isolate(cmd)
+	prepare(cmd, out)
 	if opt.Inherit != nil {
 		inherit(cmd, opt.Inherit)
 	}
@@ -205,12 +247,12 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 
 func (w *outputWriter) writeError() error {
 	if err := w.failed.Load(); err != nil {
-		return fmt.Errorf("pass on the output of metis run: %w", *err)
+		return fmt.Errorf("pass on the output: %w", *err)
 	}
 	return nil
 }
 
-// supervise waits until metis run has ended, by itself or because of ctx or
+// supervise waits until the process of cmd, usually metis run, has ended, by itself or because of ctx or
 // the timeout, and returns how it ended.
 func supervise(ctx context.Context, cmd *exec.Cmd, tree *processTree, timeout time.Duration) (State, error) {
 	exited := make(chan error, 1)
@@ -246,7 +288,7 @@ func waitFor(cmd *exec.Cmd) error {
 	if err == nil || errors.As(err, &exitErr) {
 		return nil
 	}
-	return fmt.Errorf("wait for metis run: %w", err)
+	return fmt.Errorf("wait for the end: %w", err)
 }
 
 // end asks metis run to end and kills it when it is still there after
@@ -265,7 +307,7 @@ func end(cmd *exec.Cmd, tree *processTree, exited <-chan error, requested State)
 		case <-time.After(stopGrace):
 		}
 	} else {
-		askErr = fmt.Errorf("ask metis run to end: %w", askErr)
+		askErr = fmt.Errorf("ask to end: %w", askErr)
 	}
 	// This ends metis run only; killLeftovers ends its DuckDB processes.
 	killErr := cmd.Process.Kill()
@@ -273,7 +315,7 @@ func end(cmd *exec.Cmd, tree *processTree, exited <-chan error, requested State)
 		killErr = nil
 	}
 	if killErr != nil {
-		killErr = fmt.Errorf("kill metis run: %w", killErr)
+		killErr = fmt.Errorf("kill: %w", killErr)
 	}
 	return requested, errors.Join(askErr, killErr, <-exited)
 }

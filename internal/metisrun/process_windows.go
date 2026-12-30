@@ -93,7 +93,8 @@ type processTree struct {
 
 // trackProcesses puts metis run, which has just started, into the job object.
 // It takes metis run far longer to start its first DuckDB, so no process is
-// missed. metis must not have been waited for, so that its id is still its own.
+// missed. A program of RunCommand could be faster: what it started before that
+// ends with the job of this process. metis must not have been waited for, so that its id is still its own.
 func trackProcesses(metis *os.Process) (*processTree, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -145,10 +146,10 @@ func (t *processTree) askToEnd() error {
 func (t *processTree) killLeftovers() error {
 	defer t.close()
 	if err := windows.TerminateJobObject(t.job, 1); err != nil {
-		return fmt.Errorf("kill what metis run left behind: %w", err)
+		return fmt.Errorf("kill what it left behind: %w", err)
 	}
 	if err := t.waitUntilGone(); err != nil {
-		return fmt.Errorf("wait for what metis run left behind: %w", err)
+		return fmt.Errorf("wait for what it left behind: %w", err)
 	}
 	return nil
 }
