@@ -31,14 +31,45 @@ const playEnv = "METIS_AUTOMATION_TEST_PLAY"
 
 const slowStop = 4 * time.Second
 
+// The copies of the test binary that the tests run, both in binDir.
+var binDir, automationProgram string
+
 func TestMain(m *testing.M) {
 	if os.Getenv(playEnv) == "" {
-		os.Exit(m.Run())
+		os.Exit(runTests(m))
 	}
 	if strings.HasPrefix(filepath.Base(os.Args[0]), "metis-automation") {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
 	os.Exit(standInMetis(os.Args[1:]))
+}
+
+// runTests makes the copies of the test binary, runs the tests and returns the
+// exit code. The copies are made before any test can start a process: a process
+// forked while a copy is written holds it open for writing, and Linux then
+// refuses to execute it (golang/go#22315).
+func runTests(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "metis-automation-test")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() {
+		// Only a warning: Windows can hold a program for a moment after its process ended.
+		if err := os.RemoveAll(dir); err != nil {
+			fmt.Fprintln(os.Stderr, "warning:", err)
+		}
+	}()
+	binDir = dir
+	if _, err := copyTestBinary(dir, "metis"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if automationProgram, err = copyTestBinary(dir, "metis-automation"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return m.Run()
 }
 
 // standInMetis runs until it is asked to end. args is what metis run gets,
@@ -189,20 +220,16 @@ env = "prod"
 `
 
 // copyTestBinary copies the test binary into dir under the given program name.
-func copyTestBinary(t *testing.T, dir, name string) string {
-	t.Helper()
+func copyTestBinary(dir, name string) (string, error) {
 	content, err := os.ReadFile(os.Args[0])
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, content, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return path
+	return path, os.WriteFile(path, content, 0o755)
 }
 
 // lineReader reads the output of metis-automation line by line.
@@ -265,9 +292,7 @@ func checkMetisEnded(t *testing.T, running string) {
 
 // The tasks run with the metis on the PATH, and a cancelled context stops them.
 func TestRunOneWorkspace(t *testing.T) {
-	bin := t.TempDir()
-	copyTestBinary(t, bin, "metis")
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", binDir)
 	t.Setenv(playEnv, "1")
 	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": strings.Replace(validTasks, "15s", "5s", 1)})
 
@@ -282,7 +307,7 @@ func TestRunOneWorkspace(t *testing.T) {
 		ended <- started
 	}()
 	reader := &lineReader{t: t, scanner: bufio.NewScanner(output)}
-	reader.waitFor(" shop: 1 task(s), run with " + bin)
+	reader.waitFor(" shop: 1 task(s), run with " + binDir)
 	planned := reader.waitFor(" shop: load: first run at ")
 	reader.waitFor(" shop: load: started")
 	running, args := waitForMetis(t, filepath.Join(dir, "shop"))
@@ -339,10 +364,8 @@ type automationProcess struct {
 // one is given, and returns when its task is running.
 func startAutomation(t *testing.T, launcher ...string) *automationProcess {
 	t.Helper()
-	bin := t.TempDir()
-	copyTestBinary(t, bin, "metis")
 	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": strings.Replace(validTasks, "15s", "5s", 1)})
-	command := append(launcher, copyTestBinary(t, bin, "metis-automation"), "run", "-dir", dir)
+	command := append(launcher, automationProgram, "run", "-dir", dir)
 	automation := startProcess(t, command)
 	automation.dir = dir
 	automation.reader.waitFor("load: started")
@@ -660,9 +683,7 @@ func TestRunHangingWorkspace(t *testing.T) {
 			t.Fatalf("mkfifo: %v: %s", err, output)
 		}
 	}
-	bin := t.TempDir()
-	copyTestBinary(t, bin, "metis")
-	automation := startProcess(t, []string{copyTestBinary(t, bin, "metis-automation"), "run", "-dir", dir})
+	automation := startProcess(t, []string{automationProgram, "run", "-dir", dir})
 	automation.reader.waitForAll(
 		" shop: load: started",
 		" late: warning: not started yet, the disk did not answer within 5s",
@@ -690,20 +711,18 @@ func TestRunHangingWorkspace(t *testing.T) {
 
 // Each of these is an error on stderr before any task starts.
 func TestRunStartErrors(t *testing.T) {
-	bin := t.TempDir()
-	copyTestBinary(t, bin, "metis")
 	tests := map[string]struct {
 		config string
 		tasks  map[string]string
 		path   string
 		want   []string // one part of each line on stderr
 	}{
-		"invalid automation.toml": {oneWorkspace + "ports = 1\n", map[string]string{"shop": validTasks}, bin, []string{`unknown key "ports"`}},
-		"no workspace":            {"version = 1\n", nil, bin, []string{"automation.toml has no workspace"}},
+		"invalid automation.toml": {oneWorkspace + "ports = 1\n", map[string]string{"shop": validTasks}, binDir, []string{`unknown key "ports"`}},
+		"no workspace":            {"version = 1\n", nil, binDir, []string{"automation.toml has no workspace"}},
 		"no metis":                {twoWorkspaces, map[string]string{"shop": validTasks, "erp": validTasks}, "", []string{"nor on the PATH"}},
-		"no tasks":                {oneWorkspace, map[string]string{"shop": "version = 1\n"}, bin, []string{`workspace "shop": tasks.toml has no tasks`}},
+		"no tasks":                {oneWorkspace, map[string]string{"shop": "version = 1\n"}, binDir, []string{`workspace "shop": tasks.toml has no tasks`}},
 		"no workspace can start": {
-			twoWorkspaces, map[string]string{"shop": validTasks + "retries = 3\nretry_delay = 1\n"}, bin,
+			twoWorkspaces, map[string]string{"shop": validTasks + "retries = 3\nretry_delay = 1\n"}, binDir,
 			[]string{`workspace "shop": `, `workspace "shop": `, `workspace "erp": workspace folder `},
 		},
 	}
