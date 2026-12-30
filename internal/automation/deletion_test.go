@@ -376,7 +376,7 @@ func TestRunWorkspaceDeletesOld(t *testing.T) {
 	go func() {
 		defer close(ended)
 		task := Task{Name: "load", Scripts: []string{"scripts/10_load.sql"}, Every: time.Hour, Timeout: time.Minute}
-		RunWorkspace(ctx, os.Args[0], d.ws, []Task{task}, stdout)
+		RunWorkspace(ctx, os.Args[0], d.ws, []Task{task}, NewRunLimit(1), stdout)
 		_ = stdout.Close()
 	}()
 	var printed bytes.Buffer

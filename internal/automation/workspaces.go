@@ -28,15 +28,18 @@ type StartFailure struct {
 	Err       error
 }
 
-// RunWorkspaces runs the tasks of all workspaces with the given metis program
-// until ctx is cancelled, and returns when they have ended. Each workspace runs
-// for itself, see RunWorkspace: one whose disk hangs does not delay the others,
-// also while it is being opened.
+// RunWorkspaces runs the tasks of all workspaces of config with the given metis
+// program until ctx is cancelled, and returns when they have ended. Each
+// workspace runs for itself, see RunWorkspace: one whose disk hangs does not
+// delay the others, also while it is being opened. They share only the output and
+// the config.MaxRunning places for running tasks.
 //
 // A workspace that cannot start is a warning on out, and the others run. Only
 // when none can start, RunWorkspaces returns at once with all the reasons, in
 // the order of workspaces.
-func RunWorkspaces(ctx context.Context, metis string, workspaces []Workspace, out io.Writer) []StartFailure {
+func RunWorkspaces(ctx context.Context, metis string, config *Config, out io.Writer) []StartFailure {
+	workspaces := config.Workspaces
+	limit := NewRunLimit(config.MaxRunning)
 	out = &lockedWriter{target: out}
 	// With room for all, so that one opened after a stop does not block.
 	opened := make(chan openedWorkspace, len(workspaces))
@@ -59,7 +62,7 @@ func RunWorkspaces(ctx context.Context, metis string, workspaces []Workspace, ou
 	var locks []*WorkspaceLock
 	failures := startOpened(ctx, workspaces, opened, out, func(open openedWorkspace) {
 		locks = append(locks, open.lock)
-		running.Go(func() { RunWorkspace(ctx, metis, open.ws, open.tasks, out) })
+		running.Go(func() { RunWorkspace(ctx, metis, open.ws, open.tasks, limit, out) })
 	})
 	running.Wait()
 	// Not earlier for a workspace that ends first: when its disk is slow, a change
@@ -204,4 +207,124 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.target.Write(p)
+}
+
+// RunLimit limits the tasks running at once in all workspaces that share it. It
+// is also their common queue: a free place goes to the task that has waited
+// longest and whose exclusive name is not in use.
+type RunLimit struct {
+	mu        sync.Mutex
+	free      int
+	waiting   []waitingTask // the one that has waited longest is first
+	exclusive map[exclusiveName]bool
+}
+
+// waitingTask is a task that is due and has no place yet.
+type waitingTask struct {
+	workspace *workspaceQueue
+	task      *scheduledTask
+}
+
+// exclusiveName is a name in use. It counts only inside its workspace.
+type exclusiveName struct {
+	workspace *workspaceQueue
+	name      string
+}
+
+// NewRunLimit returns a limit of maxRunning tasks, at least 1.
+func NewRunLimit(maxRunning int) *RunLimit {
+	return &RunLimit{free: maxRunning, exclusive: map[exclusiveName]bool{}}
+}
+
+// join returns the part of the queue for one more workspace.
+func (l *RunLimit) join() *workspaceQueue {
+	return &workspaceQueue{limit: l, wake: make(chan struct{}, 1)}
+}
+
+// handOut gives the free places to waiting tasks. A task gets its place and its
+// exclusive name together, so that one waiting for the name holds no place. The
+// caller holds the lock.
+func (l *RunLimit) handOut() {
+	var waiting []waitingTask
+	for _, next := range l.waiting {
+		name := exclusiveName{next.workspace, next.task.Exclusive}
+		if l.free == 0 || l.exclusive[name] {
+			waiting = append(waiting, next)
+			continue
+		}
+		l.free--
+		if name.name != "" {
+			l.exclusive[name] = true
+		}
+		next.workspace.giveReady(next.task)
+	}
+	l.waiting = waiting
+}
+
+// takeBack frees the place and the exclusive name of a task. The caller holds
+// the lock.
+func (l *RunLimit) takeBack(workspace *workspaceQueue, task *scheduledTask) {
+	l.free++
+	delete(l.exclusive, exclusiveName{workspace, task.Exclusive})
+}
+
+// workspaceQueue is the part of one workspace in the queue of a RunLimit. It
+// reads only the Task of a scheduledTask, which never changes: the rest belongs
+// to the scheduler of the workspace.
+type workspaceQueue struct {
+	limit *RunLimit
+	// ready are the tasks that have a place and are not started yet. The lock of
+	// limit guards it.
+	ready []*scheduledTask
+	// wake gets a value when a task becomes ready, because the place can come from
+	// another workspace.
+	wake chan struct{}
+}
+
+// giveReady is called with the lock of the limit held.
+func (q *workspaceQueue) giveReady(task *scheduledTask) {
+	q.ready = append(q.ready, task)
+	select {
+	case q.wake <- struct{}{}:
+	default: // a value that was not read yet is enough
+	}
+}
+
+// enqueue makes the task wait for a place. It must not wait already.
+func (q *workspaceQueue) enqueue(task *scheduledTask) {
+	q.limit.mu.Lock()
+	defer q.limit.mu.Unlock()
+	q.limit.waiting = append(q.limit.waiting, waitingTask{q, task})
+	q.limit.handOut()
+}
+
+// takeReady returns the tasks that have got a place since the last call. The
+// caller starts each of them and calls release when its run has ended.
+func (q *workspaceQueue) takeReady() []*scheduledTask {
+	q.limit.mu.Lock()
+	defer q.limit.mu.Unlock()
+	ready := q.ready
+	q.ready = nil
+	return ready
+}
+
+// release gives back the place of a task from takeReady, also after leave.
+func (q *workspaceQueue) release(task *scheduledTask) {
+	q.limit.mu.Lock()
+	defer q.limit.mu.Unlock()
+	q.limit.takeBack(q, task)
+	q.limit.handOut()
+}
+
+// leave ends the waiting of all tasks of the workspace, which starts nothing any
+// more. Places that it got and did not use go to the other workspaces.
+func (q *workspaceQueue) leave() {
+	q.limit.mu.Lock()
+	defer q.limit.mu.Unlock()
+	q.limit.waiting = slices.DeleteFunc(q.limit.waiting, func(waiting waitingTask) bool { return waiting.workspace == q })
+	for _, task := range q.ready {
+		q.limit.takeBack(q, task)
+	}
+	q.ready = nil
+	q.limit.handOut()
 }
