@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -65,13 +67,13 @@ func (b *safeBuffer) take() string {
 	return b.buffer.String()
 }
 
-// schedulerTest is a scheduler that runs in the fake time of testing/synctest,
-// with fake runs instead of metis run.
+// schedulerTest is one scheduler per workspace, which run in the fake time of
+// testing/synctest, with fake runs instead of metis run.
 type schedulerTest struct {
 	t         *testing.T
 	out       safeBuffer
 	stop      context.CancelFunc
-	done      chan struct{} // closed when the scheduler has returned
+	done      chan struct{} // closed when all schedulers have returned
 	clockMove atomic.Int64  // how far the clock of the server was set, in nanoseconds
 
 	mu          sync.Mutex
@@ -81,13 +83,33 @@ type schedulerTest struct {
 	notesIn     string        // when set, the notes are real ones in this workspace
 	noteError   error         // when set, no run gets a note
 
-	runs   map[string][]fakeRun // the next runs of each task; when used up, a run is ok after 1 second
-	active []Task
+	runs       map[string][]fakeRun // the next runs of each task; when used up, a run is ok after 1 second
+	active     []activeRun
+	maxRunning int
 }
 
-// testScheduler runs test next to a scheduler with the tasks. The clock of the
-// server shows the time clock at the start, in Europe/Warsaw.
+type activeRun struct {
+	workspace string
+	task      Task
+}
+
+// testWorkspace is a workspace of schedulerTest. The names of the tasks must
+// differ also between workspaces.
+type testWorkspace struct {
+	name  string // begins its lines, unless it is empty
+	tasks []Task
+}
+
+// testScheduler is testWorkspaces with one workspace and a place for every task.
 func testScheduler(t *testing.T, clock string, tasks []Task, runs map[string][]fakeRun, test func(s *schedulerTest)) {
+	t.Helper()
+	testWorkspaces(t, clock, len(tasks), []testWorkspace{{tasks: tasks}}, runs, test)
+}
+
+// testWorkspaces runs test next to the schedulers of the workspaces, which share
+// a limit of maxRunning. The clock of the server shows the time clock at the
+// start, in Europe/Warsaw. At the end every place must be free again.
+func testWorkspaces(t *testing.T, clock string, maxRunning int, workspaces []testWorkspace, runs map[string][]fakeRun, test func(s *schedulerTest)) {
 	t.Helper()
 	zone := loadZone(t, "Europe/Warsaw")
 	clockStart, err := time.ParseInLocation(timeLayout, clock, zone)
@@ -97,26 +119,42 @@ func testScheduler(t *testing.T, clock string, tasks []Task, runs map[string][]f
 	synctest.Test(t, func(t *testing.T) {
 		begin := time.Now()
 		ctx, stop := context.WithCancel(t.Context())
-		s := &schedulerTest{t: t, stop: stop, done: make(chan struct{}), runs: runs}
+		s := &schedulerTest{t: t, stop: stop, done: make(chan struct{}), runs: runs, maxRunning: maxRunning}
 		now := func() time.Time {
 			return clockStart.Add(time.Since(begin) + time.Duration(s.clockMove.Load()))
 		}
+		limit := NewRunLimit(maxRunning)
+		var running sync.WaitGroup
+		for _, ws := range workspaces {
+			run := func(ctx context.Context, task Task, _ *runNote, output io.Writer) (metisrun.Result, error) {
+				return s.run(ctx, activeRun{ws.name, task}, output)
+			}
+			running.Go(func() {
+				lines := newLineWriter(&s.out, now, zone)
+				if ws.name != "" {
+					lines.prefix = ws.name + ": "
+				}
+				defer lines.close()
+				scheduler := &scheduler{run: run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), queue: limit.join(), ended: make(chan endedRun)}
+				scheduler.runTasks(ctx, ws.tasks)
+			})
+		}
 		go func() {
-			defer close(s.done)
-			lines := newLineWriter(&s.out, now, zone)
-			defer lines.close()
-			scheduler := &scheduler{run: s.run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), ended: make(chan endedRun)}
-			scheduler.runTasks(ctx, tasks)
+			running.Wait()
+			close(s.done)
 		}()
 		test(s)
 		stop()
 		<-s.done
+		if limit.free != maxRunning || len(limit.waiting) > 0 || len(limit.exclusive) > 0 {
+			t.Errorf("after the stop %d of %d places are free, waiting %v, exclusive names in use %v", limit.free, maxRunning, limit.waiting, limit.exclusive)
+		}
 	})
 }
 
-func (s *schedulerTest) run(ctx context.Context, task Task, _ *runNote, output io.Writer) (metisrun.Result, error) {
-	run := s.begin(task)
-	defer s.end(task)
+func (s *schedulerTest) run(ctx context.Context, active activeRun, output io.Writer) (metisrun.Result, error) {
+	run := s.begin(active)
+	defer s.end(active.task)
 	if run.state == "" {
 		return metisrun.Result{}, run.err
 	}
@@ -131,7 +169,7 @@ func (s *schedulerTest) run(ctx context.Context, task Task, _ *runNote, output i
 		result.State = metisrun.StateStopped
 	}
 	result.End = time.Now()
-	fmt.Fprintf(output, "some output\nreport of %s\n", task.Name)
+	fmt.Fprintf(output, "some output\nreport of %s\n", active.task.Name)
 	return result, run.err
 }
 
@@ -197,31 +235,35 @@ func (s *schedulerTest) history() []string {
 }
 
 // begin takes the next fake run of the task and checks that it may run now.
-func (s *schedulerTest) begin(task Task) fakeRun {
+func (s *schedulerTest) begin(run activeRun) fakeRun {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	task := run.task
 	for _, other := range s.active {
-		if other.Name == task.Name {
+		if other.task.Name == task.Name {
 			s.t.Errorf("task %s overlaps itself", task.Name)
 		}
-		if task.Exclusive != "" && other.Exclusive == task.Exclusive {
-			s.t.Errorf("tasks %s and %s run at the same time with exclusive %s", other.Name, task.Name, task.Exclusive)
+		if task.Exclusive != "" && other.task.Exclusive == task.Exclusive && other.workspace == run.workspace {
+			s.t.Errorf("tasks %s and %s run at the same time with exclusive %s", other.task.Name, task.Name, task.Exclusive)
 		}
 	}
-	s.active = append(s.active, task)
+	s.active = append(s.active, run)
+	if len(s.active) > s.maxRunning {
+		s.t.Errorf("%d tasks run at the same time, want at most %d", len(s.active), s.maxRunning)
+	}
 	if len(s.runs[task.Name]) == 0 {
 		return fakeRun{takes: time.Second, state: metisrun.StateOK}
 	}
-	run := s.runs[task.Name][0]
+	next := s.runs[task.Name][0]
 	s.runs[task.Name] = s.runs[task.Name][1:]
-	return run
+	return next
 }
 
 func (s *schedulerTest) end(task Task) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, other := range s.active {
-		if other.Name == task.Name {
+		if other.task.Name == task.Name {
 			s.active = append(s.active[:i], s.active[i+1:]...)
 			return
 		}
@@ -246,6 +288,21 @@ func (s *schedulerTest) checkOutput(want string) {
 	synctest.Wait()
 	got := s.out.take()
 	if want = strings.TrimPrefix(want, "\n"); got != want {
+		s.t.Errorf("output is:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// checkSortedOutput is checkOutput for several workspaces: the order of their
+// lines at the same moment is not fixed, so all lines are sorted.
+func (s *schedulerTest) checkSortedOutput(want string) {
+	s.t.Helper()
+	synctest.Wait()
+	sorted := func(text string) string {
+		lines := strings.Split(strings.TrimSpace(text), "\n")
+		slices.Sort(lines)
+		return strings.Join(lines, "\n")
+	}
+	if got, want := sorted(s.out.take()), sorted(want); got != want {
 		s.t.Errorf("output is:\n%s\nwant:\n%s", got, want)
 	}
 }
@@ -523,10 +580,219 @@ func TestSchedulerStop(t *testing.T) {
 	})
 }
 
+// The places are shared by all workspaces and go to the tasks in the order in
+// which they began to wait, not first to the workspace that frees one. A task
+// that waits is queued once, and its other planned times are counted.
+func TestLimitAcrossWorkspaces(t *testing.T) {
+	runs := map[string][]fakeRun{
+		"a": {{takes: 30 * time.Second, state: metisrun.StateOK}},
+		"b": {{takes: 30 * time.Second, state: metisrun.StateOK}},
+		"c": {{takes: 5 * time.Second, state: metisrun.StateOK}},
+	}
+	workspaces := []testWorkspace{
+		{"shop", []Task{everyTask("a", 10*time.Second, "", nil), everyTask("d", 13*time.Second, "", nil)}},
+		{"erp", []Task{everyTask("b", 11*time.Second, "", nil)}},
+		{"crm", []Task{everyTask("c", 12*time.Second, "", nil)}},
+	}
+	testWorkspaces(t, "2026-01-10 12:00:00", 2, workspaces, runs, func(s *schedulerTest) {
+		s.wait(500 * time.Millisecond)
+		s.out.take()
+		s.wait(46 * time.Second)
+		s.checkSortedOutput(`
+2026-01-10 12:00:10 shop: a: started
+2026-01-10 12:00:11 erp: b: started
+2026-01-10 12:00:40 shop: a: ok after 30s, 3 planned run(s) skipped
+2026-01-10 12:00:40 crm: c: started
+2026-01-10 12:00:41 erp: b: ok after 30s, 2 planned run(s) skipped
+2026-01-10 12:00:41 shop: d: started
+2026-01-10 12:00:42 shop: d: ok after 1s, 2 planned run(s) skipped
+2026-01-10 12:00:44 erp: b: started
+2026-01-10 12:00:45 crm: c: ok after 5s, 2 planned run(s) skipped
+2026-01-10 12:00:45 erp: b: ok after 1s
+`)
+	})
+}
+
+// Task b waits for exclusive. It holds no place, so the tasks behind it start,
+// also one with the same exclusive name in another workspace. It keeps its turn:
+// it starts before e, which began to wait later, when both can start.
+func TestLimitPassesOverExclusive(t *testing.T) {
+	runs := map[string][]fakeRun{
+		"a": {{takes: 21 * time.Second, state: metisrun.StateOK}},
+		"d": {{takes: 20 * time.Second, state: metisrun.StateOK}},
+	}
+	workspaces := []testWorkspace{
+		{"shop", []Task{everyTask("a", 10*time.Second, "work.duckdb", nil), everyTask("b", 11*time.Second, "work.duckdb", nil)}},
+		{"erp", []Task{everyTask("c", 12*time.Second, "work.duckdb", nil), everyTask("d", 14*time.Second, "", nil), everyTask("e", 16*time.Second, "", nil)}},
+	}
+	testWorkspaces(t, "2026-01-10 12:00:00", 2, workspaces, runs, func(s *schedulerTest) {
+		s.wait(500 * time.Millisecond)
+		s.out.take()
+		s.wait(32 * time.Second)
+		s.checkSortedOutput(`
+2026-01-10 12:00:10 shop: a: started
+2026-01-10 12:00:12 erp: c: started
+2026-01-10 12:00:13 erp: c: ok after 1s
+2026-01-10 12:00:14 erp: d: started
+2026-01-10 12:00:31 shop: a: ok after 21s, 2 planned run(s) skipped
+2026-01-10 12:00:31 shop: b: started
+2026-01-10 12:00:32 shop: b: ok after 1s, 1 planned run(s) skipped
+2026-01-10 12:00:32 erp: e: started
+`)
+	})
+}
+
+// Another task gets the only place while a retry waits. The retry then waits for
+// a place in the queue, before a task that began to wait after it.
+func TestLimitWaitingRetryHoldsNoPlace(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 12 * time.Second, MaxDelay: time.Minute}
+	runs := map[string][]fakeRun{
+		"load":  {{takes: time.Second, state: metisrun.StateFailed}},
+		"other": {{takes: 10 * time.Second, state: metisrun.StateOK}},
+	}
+	workspaces := []testWorkspace{
+		{"shop", []Task{everyTask("load", 50*time.Second, "", retry)}},
+		{"erp", []Task{everyTask("other", time.Minute, "", nil), everyTask("later", 65*time.Second, "", nil)}},
+	}
+	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+		s.wait(500 * time.Millisecond)
+		s.out.take()
+		s.wait(72 * time.Second)
+		s.checkSortedOutput(`
+2026-01-10 12:00:50 shop: load: started
+2026-01-10 12:00:51 shop: load: failed after 1s (exit code 1), retry 1 of 1 in 12s, last line: report of load
+2026-01-10 12:01:00 erp: other: started
+2026-01-10 12:01:10 erp: other: ok after 10s
+2026-01-10 12:01:10 shop: load: started, retry 1 of 1
+2026-01-10 12:01:11 shop: load: ok after 1s
+2026-01-10 12:01:11 erp: later: started
+2026-01-10 12:01:12 erp: later: ok after 1s
+`)
+	})
+}
+
+// A task that waits for a place does not start when the stop frees one.
+func TestLimitStopWhileQueued(t *testing.T) {
+	runs := map[string][]fakeRun{"busy": {{takes: time.Hour, state: metisrun.StateOK}}}
+	workspaces := []testWorkspace{
+		{"shop", []Task{everyTask("busy", 10*time.Second, "", nil), everyTask("queued", 11*time.Second, "", nil)}},
+		{"erp", []Task{everyTask("waiting", 12*time.Second, "", nil)}},
+	}
+	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+		s.wait(500 * time.Millisecond)
+		s.out.take()
+		s.wait(15 * time.Second)
+		stopped := time.Now()
+		s.stop()
+		<-s.done
+		if took := time.Since(stopped); took != stopTakes {
+			t.Errorf("returned %s after the stop, want %s, when the run has ended", took, stopTakes)
+		}
+		s.checkSortedOutput(`
+2026-01-10 12:00:10 shop: busy: started
+2026-01-10 12:00:15 shop: stopping 1 running task(s)
+2026-01-10 12:00:18 shop: busy: stopped after 8.5s, last line: report of busy
+`)
+	})
+}
+
+// A workspace that leaves passes on the place it got but did not use, and still
+// gives back the place of its running task.
+func TestLimitLeave(t *testing.T) {
+	limit := NewRunLimit(2)
+	leaving, staying := limit.join(), limit.join()
+	newTask := func(name string) *scheduledTask {
+		return &scheduledTask{Task: everyTask(name, time.Minute, "", nil)}
+	}
+	checkReady := func(when string, want ...string) {
+		t.Helper()
+		var got []string
+		for _, task := range staying.takeReady() {
+			got = append(got, task.Name)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s the other workspace may start %q, want %q", when, got, want)
+		}
+	}
+
+	running := newTask("running")
+	leaving.enqueue(running)
+	leaving.takeReady()
+	leaving.enqueue(newTask("not started"))
+	leaving.enqueue(newTask("waiting"))
+	for _, name := range []string{"first", "second", "third"} {
+		staying.enqueue(newTask(name))
+	}
+	checkReady("before")
+	leaving.leave()
+	checkReady("after leave", "first")
+	leaving.release(running)
+	checkReady("after release", "second")
+}
+
+// RunWorkspaces applies max_running of automation.toml to the processes of all
+// workspaces together.
+func TestRunWorkspacesLimit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const tasks = "version = 1\n[tasks.load]\nscripts = [\"scripts/10_load.sql\"]\nevery = \"5s\"\ntimeout = \"1s\"\n"
+	config := "version = 1\nmax_running = 1\n"
+	names := []string{"shop", "erp", "crm"}
+	files := map[string]string{}
+	for _, name := range names {
+		config += fmt.Sprintf("[[workspace]]\nname = %q\npath = %q\n", name, name)
+		files[name+"/tasks.toml"] = tasks
+		files[name+"/scripts/10_load.sql"] = "SELECT 1;\n"
+	}
+	files[ConfigFile] = config
+	for name, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read, err := ReadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	var out safeBuffer
+	ended := make(chan []StartFailure, 1)
+	go func() { ended <- RunWorkspaces(ctx, os.Args[0], read, &out) }()
+	var entries []HistoryEntry
+	waitUntil(t, "run of every workspace in the history", func() bool {
+		entries = nil
+		for _, name := range names {
+			history, err := ReadHistory(filepath.Join(dir, name))
+			if err != nil || len(history) == 0 {
+				return false
+			}
+			entries = append(entries, history...)
+		}
+		return true
+	})
+	stop()
+	if failures := <-ended; len(failures) > 0 {
+		t.Errorf("failures %v, want none", failures)
+	}
+
+	slices.SortFunc(entries, func(a, b HistoryEntry) int { return a.Start.Compare(b.Start) })
+	for i, entry := range entries[1:] {
+		if previous := entries[i]; entry.Start.Before(previous.End) {
+			t.Errorf("a run started at %s, before the end of the last one at %s\noutput:\n%s", entry.Start, previous.End, out.take())
+		}
+	}
+}
+
 func TestSchedulerStopPromisesNoRetry(t *testing.T) {
 	var out bytes.Buffer
 	lines := newLineWriter(&out, time.Now, time.UTC)
-	s := &scheduler{now: time.Now, zone: time.UTC, lines: lines, notes: newNoteKeeper(nil), history: newHistoryWriter(func(recordedRun) error { return nil }), running: 1}
+	s := &scheduler{now: time.Now, zone: time.UTC, lines: lines, notes: newNoteKeeper(nil), history: newHistoryWriter(func(recordedRun) error { return nil }), queue: NewRunLimit(1).join(), running: 1}
 	task := &scheduledTask{Task: everyTask("load", time.Minute, "", &Retry{Count: 1, Delay: time.Second, MaxDelay: time.Second})}
 	s.finish(endedRun{task: task, result: metisrun.Result{State: metisrun.StateFailed}}, true)
 	s.history.close(lines.print)

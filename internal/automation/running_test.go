@@ -37,7 +37,7 @@ func TestMain(m *testing.M) {
 // runStandIns runs one task of the workspace with the stand-in for metis.
 func runStandIns(ctx context.Context, workspaceDir string, out io.Writer) {
 	task := Task{Name: "load", Scripts: []string{"scripts/10_load.sql"}, Every: time.Second, Timeout: time.Minute}
-	RunWorkspace(ctx, os.Args[0], Workspace{Name: "shop", Path: workspaceDir}, []Task{task}, out)
+	RunWorkspace(ctx, os.Args[0], Workspace{Name: "shop", Path: workspaceDir}, []Task{task}, NewRunLimit(1), out)
 }
 
 // checkNotes checks how many notes there are and returns their paths.

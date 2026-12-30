@@ -3,8 +3,7 @@
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks on time, without a screen.
 Step 3 is built: the run history, the notes of running runs and the deletion of
-old logs. Of step 4 only `max_running` is missing: it is read and checked, but has
-no effect yet.
+old logs. Step 4 is built: several workspaces, the lock and `max_running`.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -118,7 +117,11 @@ retry = { count = 3, delay = "5m", max_delay = "15m" }
   is needed because only one process can write to a DuckDB file.
 - `max_running` limits the tasks running at once in all workspaces together.
 - A task that has to wait for `exclusive` or `max_running` waits in a queue, at
-  most once per task.
+  most once per task. Its later planned times are skipped and counted.
+- The queue is one for all workspaces. A free place goes to the task that has waited
+  longest, except those whose `exclusive` name is in use. A task that waits for
+  `exclusive` holds no place. See
+  [Limit of running tasks](architecture.md#limit-of-running-tasks).
 - When the clock of the server is set by more than one interval, or by more than
   12 hours for `daily_at`, the task is planned again from the new time, as after a
   restart. A smaller change keeps the plan. A computer that was asleep sees the
@@ -194,7 +197,8 @@ run does a full load.
   warns that the workspace is taken and runs its other workspaces. When it has no
   other, it ends with an error. The screen will show the workspace as taken (not
   built yet).
-- A workspace whose disk hangs does not delay the tasks of the others.
+- A workspace whose disk hangs does not delay the tasks of the others, except that
+  its running tasks hold their places in `max_running` until they end.
 - Disabling a task is stored in `.automation/`, survives a restart and is clearly
   visible on the screen, because `tasks.toml` does not show it.
 
@@ -399,7 +403,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    `exclusive`, without a screen. Includes the test that kills a publish in the middle.
 3. State, history and deletion of old logs. Built, see
    [State in .automation/](architecture.md#state-in-automation).
-4. Many workspaces (built), `max_running` (not built) and the lock (built). With the lock held, and before the
+4. Many workspaces, `max_running` and the lock (built). With the lock held, and before the
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL (built), see
    [Cleanup at the start](architecture.md#cleanup-at-the-start).

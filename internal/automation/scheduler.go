@@ -51,11 +51,13 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 // but only for noteLimit, and then starts without one and with a warning. Old
 // runs are deleted in the background, as the keep times of the workspace say.
 //
+// A task starts only with a place in limit, which other workspaces can share.
+//
 // The caller holds the WorkspaceLock. Before the first task starts, the runs that
 // an earlier metis-automation left are ended and recorded in the history. One that
 // cannot be ended is a warning, and the tasks start all the same, as they do when
 // the disk does not answer within cleanupLimit.
-func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, out io.Writer) {
+func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, limit *RunLimit, out io.Writer) {
 	lines := newLineWriter(out, time.Now, time.Local)
 	lines.prefix = ws.Name + ": "
 	defer lines.close()
@@ -86,13 +88,15 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		notes:            notes,
 		history:          newHistoryWriter(record),
 		deletionWarnings: deletion.warnings,
+		queue:            limit.join(),
 		ended:            make(chan endedRun),
 	}
 	s.runTasks(ctx, tasks)
 }
 
-// scheduler decides when the tasks of one workspace start. All its state
-// belongs to the goroutine of runTasks; the runs only send to ended.
+// scheduler decides when the tasks of one workspace are due, and starts them when
+// its queue gives them a place. All its state belongs to the goroutine of
+// runTasks; the runs only send to ended.
 type scheduler struct {
 	run func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error)
 	// now is the clock of the server, which can be set at any moment. Waits
@@ -106,7 +110,7 @@ type scheduler struct {
 	deletionWarnings <-chan string
 
 	tasks   []*scheduledTask
-	queue   []*scheduledTask // first in, first out
+	queue   *workspaceQueue
 	running int
 	ended   chan endedRun
 }
@@ -162,11 +166,12 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 	for ctx.Err() == nil {
 		s.lines.reportDropped()
 		s.queueDue()
-		s.startQueued(ctx)
+		s.startReady(ctx)
 		timer := time.NewTimer(s.untilNextCheck())
 		select {
 		case <-ctx.Done():
 		case <-timer.C:
+		case <-s.queue.wake:
 		case warning := <-s.history.warnings:
 			s.lines.print(warning)
 		case warning := <-s.notes.warnings:
@@ -181,6 +186,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		}
 		timer.Stop()
 	}
+	s.queue.leave()
 	if s.running > 0 {
 		s.lines.print(fmt.Sprintf("stopping %d running task(s)", s.running))
 	}
@@ -246,32 +252,14 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 
 func (s *scheduler) enqueue(task *scheduledTask) {
 	task.phase = phaseQueued
-	s.queue = append(s.queue, task)
+	s.queue.enqueue(task)
 }
 
-// startQueued starts every queued task whose exclusive name is free.
-func (s *scheduler) startQueued(ctx context.Context) {
-	var waiting []*scheduledTask
-	for _, task := range s.queue {
-		if s.exclusiveInUse(task.Exclusive) {
-			waiting = append(waiting, task)
-			continue
-		}
+// startReady starts every queued task that has got its place.
+func (s *scheduler) startReady(ctx context.Context) {
+	for _, task := range s.queue.takeReady() {
 		s.start(ctx, task)
 	}
-	s.queue = waiting
-}
-
-func (s *scheduler) exclusiveInUse(name string) bool {
-	if name == "" {
-		return false
-	}
-	for _, task := range s.tasks {
-		if task.phase == phaseRunning && task.Exclusive == name {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
@@ -297,6 +285,7 @@ func (s *scheduler) finish(run endedRun, stopping bool) {
 	task := run.task
 	task.phase = phaseIdle
 	s.running--
+	s.queue.release(task)
 	recordErr := s.history.add(recordedRun{entry: s.historyEntry(run), runID: run.runID, note: run.note})
 
 	text := run.describe()

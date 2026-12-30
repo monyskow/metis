@@ -1367,7 +1367,8 @@ not built, is [automation.md](automation.md). Built so far: reading and
 checking its two files (#176), running the tasks of a workspace (#184),
 keeping their run history (#188), noting each running run (#192), deleting
 old logs (#189), locking the workspace (#190), ending the runs that a killed
-metis-automation left (#198) and running several workspaces (#202).
+metis-automation left (#198), running several workspaces (#202) and limiting the
+tasks that run at once (#203).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1377,7 +1378,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces (`workspaces.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
 
 ### metis-automation check
@@ -1445,11 +1446,12 @@ name of the workspace:
 a workspace.
 Each run is a goroutine that reports back when it has ended.
 
-- A planned time puts the task into a queue, first in, first out. When the task
-  is running or already in the queue, the planned time is only counted, and the
-  next result line names the count.
-- A task leaves the queue when no other task with its `exclusive` name is
-  running.
+- A planned time puts the task into the queue of all workspaces, see
+  [Limit of running tasks](#limit-of-running-tasks). When the task is running or
+  already in the queue, the planned time is only counted, and the next result line
+  names the count.
+- A task leaves the queue when it gets a place and no other task with its
+  `exclusive` name is running in its workspace.
 - A failed or timed out task waits for its retry outside the queue, so it holds
   nothing. The next planned run replaces a retry that has not started, also one
   in the queue.
@@ -1472,7 +1474,8 @@ Each run is a goroutine that reports back when it has ended.
 it reads `tasks.toml` and takes the lock. Then it calls `RunWorkspace` for each one
 that is open, without waiting for the others. So each workspace has its own loop,
 lock, cleanup, history and log deletion, and an `exclusive` name counts only inside
-its workspace. The workspaces share the output, on which every line is one write.
+its workspace. The workspaces share the output, on which every line is one write,
+and the [limit of running tasks](#limit-of-running-tasks).
 
 A workspace that cannot start is a warning, and the others run:
 
@@ -1497,7 +1500,27 @@ A workspace that cannot start is a warning, and the others run:
 - The locks of all workspaces are held until the tasks of all have ended, so that a
   metis-automation started during a stop does not get only some of them. They are then
   freed side by side, and a disk that hangs delays the end by at most 2 seconds.
-- `max_running` has no effect yet: every task that is due starts.
+
+#### Limit of running tasks
+
+At most `max_running` tasks run at once in all workspaces together. `RunLimit` in
+`workspaces.go` has the free places and one queue for all workspaces. Each loop puts
+its due tasks into it and starts those that got a place. A place that becomes free
+wakes the loop of the workspace whose task gets it.
+
+- A free place goes to the task that has waited longest, whatever its workspace is.
+  A task whose `exclusive` name is in use is passed over and keeps its turn.
+- A task gets its place and its `exclusive` name together, so one that waits for the
+  name holds no place.
+- A task is in the queue at most once. Its other planned times are only counted. A
+  planned run that replaces a retry in the queue keeps the turn of the retry.
+- A run holds its place until no process of it is left, whatever its result is. So a
+  run that hangs keeps other tasks waiting, also those of other workspaces, until its
+  `timeout` ends it. A process that the system cannot kill, for example because its
+  disk hangs, holds the place until it is gone.
+- At a stop a workspace takes its tasks out of the queue. A place that one of them
+  got and did not use goes to the next task.
+- No line says that a task waits: the time of `started` shows it.
 
 ### State in .automation/
 
@@ -1731,7 +1754,7 @@ Package `internal/automation` holds the rules, `ReadConfig` for
 |---|---|---|
 | `version` | yes | `1` |
 | `port` | no, 8080 | 1 to 65535 |
-| `max_running` | no, 2 | at least 1; no effect yet |
+| `max_running` | no, 2 | at least 1; see [Limit of running tasks](#limit-of-running-tasks) |
 | `keep_successful_logs` | no, `"24h"` | a duration, for the logs, reports and history entries of `ok` runs |
 | `keep_other_logs` | no, `"720h"` | the same for all other runs |
 | `[on_failure]` `command` | yes, in the table | list of texts, the program first; the table itself is optional |
