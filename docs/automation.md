@@ -241,7 +241,8 @@ can be added later.
   | `METIS_LOG` | `D:\etl\mal-dashboards\logs\run-20261224-043512.log`, or empty when the run did not get as far as its log |
 
 - A command that fails, does not exist or takes longer than 60 seconds is a warning
-  in the output, and is not tried again. No task waits for the command. See
+  in the output, and is not tried again. No task waits for the command to end. The 60
+  seconds begin when it has started, see
   [Failure command](architecture.md#failure-command).
 - [examples/automation/notify.ps1](../examples/automation/notify.ps1) is an example
   that posts a message to a webhook. Copy it next to `automation.toml` and set

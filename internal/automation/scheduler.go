@@ -55,8 +55,8 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 //
 // When a task has failed and no retry is left, the failure command of the
 // workspace runs in the background, and then not again for that task until a run
-// of it was ok. A stop ends the command like a task. What goes wrong with it is a
-// warning.
+// of it was ok. A stop ends the command like a task, but does not wait longer than
+// failureStopLimit for it. What goes wrong with it is a warning.
 //
 // The caller holds the WorkspaceLock. Before the first task starts, the runs that
 // an earlier metis-automation left are ended and recorded in the history. One that

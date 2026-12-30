@@ -1541,10 +1541,13 @@ and which variables the command gets is in [Failures](automation.md#failures).
   [Running one metis run](#running-one-metis-run). After 60 seconds it is asked to
   end, and killed 10 seconds later. What it left running in the background is killed
   too, also after a success.
-- A stop asks a running command to end at the same time as the tasks and waits for it,
-  so it makes a stop no longer than a task can. A message that was not sent by then is
-  lost, and a warning says so. A stop starts no command, also not for a run that fails
-  during it.
+- A stop asks a running command to end at the same time as the tasks and waits for it.
+  A message that was not sent by then is lost, and a warning says so. A stop starts no
+  command, also not for a run that fails during it.
+- The time limit and the stop work only once the command has started. When the disk of
+  the automation folder or of the program hangs, the start hangs too. A stop then waits
+  at most 20 seconds after the last task has ended and gives up with a warning. On
+  macOS and Linux the command can still start later, when the disk answers.
 - After SIGKILL of metis-automation on macOS and Linux a running command goes on
   without a time limit. There is no note of it, so the next start does not end it.
 

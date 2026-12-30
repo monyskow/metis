@@ -227,6 +227,34 @@ func TestFailureCommandHoldsNoTask(t *testing.T) {
 	})
 }
 
+// A command whose start never returns, as on a disk that hangs, does not hold the
+// stop for good. When it comes back later, its warning blocks nothing: a goroutine
+// that is left fails the test at its end.
+func TestFailureCommandThatNeverStarts(t *testing.T) {
+	runs := map[string][]fakeRun{"load": {{takes: time.Second, state: metisrun.StateFailed}}}
+	hanging := func(context.Context, recordedRun) error {
+		time.Sleep(time.Hour)
+		return errors.New("too late")
+	}
+	workspaces := []testWorkspace{{tasks: []Task{everyTask("load", 10*time.Second, "", nil)}, onFailure: hanging}}
+	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+		takeAfterStart(s)
+		s.wait(12 * time.Second)
+		stopped := time.Now()
+		s.stop()
+		<-s.done
+		if took := time.Since(stopped); took != failureStopLimit {
+			t.Errorf("returned %s after the stop, want %s", took, failureStopLimit)
+		}
+		s.checkOutput(`
+2026-01-10 12:00:10 load: started
+2026-01-10 12:00:11 load: failed after 1s (exit code 1), next run at 2026-01-10 12:00:20, last line: report of load
+2026-01-10 12:00:32 warning: a failure command did not end within 20s and is left alone, it may still start or run
+`)
+		s.wait(time.Hour)
+	})
+}
+
 // notifyingWorkspace is a workspace whose failure command is standInNotify. The
 // folders of the workspace and of automation.toml are different.
 func notifyingWorkspace(t *testing.T, mode string) Workspace {

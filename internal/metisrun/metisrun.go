@@ -144,7 +144,7 @@ type CommandOptions struct {
 	Command []string
 	Dir     string        // the folder it runs in
 	Env     []string      // NAME=value, added to the environment of this process
-	Timeout time.Duration // 0 = no limit
+	Timeout time.Duration // counted from the start; 0 = no limit
 	Output  io.Writer     // as in Options
 }
 
@@ -152,6 +152,9 @@ type CommandOptions struct {
 // stop and a timeout end it as they end metis run: with a request, and after
 // stopGrace with a kill. What it started and left running is killed when it has
 // ended, also after a success.
+//
+// Both work only once the program has started. The start itself has no limit: it
+// hangs as long as the disk of Dir or of the program does not answer.
 func RunCommand(ctx context.Context, opt CommandOptions) (Result, error) {
 	if len(opt.Command) == 0 {
 		return Result{}, errors.New("no command to run")
