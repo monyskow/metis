@@ -326,7 +326,8 @@ func TestRunFailureCommand(t *testing.T) {
 		{mode: "ok", limit: time.Minute},
 		{mode: "fail", limit: time.Minute, want: []string{"failed after ", "(exit code 4), last line: no connection"}},
 		{mode: "hang", limit: hangLimit, want: []string{"timed out after "}},
-		{mode: "does not exist", command: []string{missing}, limit: time.Minute, want: []string{"start: ", missing}},
+		// Only the name: on Windows the error quotes the path, which doubles its backslashes.
+		{mode: "does not exist", command: []string{missing}, limit: time.Minute, want: []string{"start: ", filepath.Base(missing)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.mode, func(t *testing.T) {
