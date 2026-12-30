@@ -46,6 +46,8 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case "stand-in-automation":
 			os.Exit(standInAutomation(os.Args[2:]))
+		case "stand-in-command":
+			os.Exit(standInCommand(os.Args[2]))
 		}
 	}
 	os.Exit(m.Run())
@@ -551,4 +553,124 @@ func TestOutputError(t *testing.T) {
 			}
 		}
 	})
+}
+
+// standInCommand plays a program of RunCommand. It prints its folder and a
+// variable, and then does what mode says.
+func standInCommand(mode string) int {
+	dir, err := os.Getwd()
+	if err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	fmt.Printf("in %s with %s\n", filepath.Base(dir), os.Getenv("STAND_IN_VALUE"))
+	if mode == "fail" {
+		return 3
+	}
+	if mode == "ok" {
+		return 0
+	}
+	// Like a script that starts a program in the background.
+	child := exec.Command(os.Args[0], "stand-in-duckdb")
+	if err := child.Start(); err != nil {
+		fmt.Println(err)
+		return 1
+	}
+	fmt.Printf("child %d\n", child.Process.Pid)
+	if mode == "leave a child" {
+		return 0
+	}
+	time.Sleep(5 * time.Minute)
+	return 0
+}
+
+var childLine = regexp.MustCompile(`child (\d+)\r?\n`)
+
+// checkChildEnded checks that the child of standInCommand is gone.
+func checkChildEnded(t *testing.T, out *output) {
+	t.Helper()
+	match := childLine.FindStringSubmatch(out.String())
+	if match == nil {
+		t.Fatalf("no child in the output:\n%s", out)
+	}
+	pid, err := strconv.Atoi(match[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isRunning(t, pid) {
+		t.Errorf("child %d is still running", pid)
+	}
+}
+
+func TestRunCommand(t *testing.T) {
+	tests := []struct {
+		mode     string
+		timeout  time.Duration
+		state    State
+		exitCode int
+	}{
+		{"ok", time.Minute, StateOK, 0},
+		{"fail", time.Minute, StateFailed, 3},
+		{"leave a child", time.Minute, StateOK, 0},
+		{"hang", 5 * time.Second, StateTimedOut, -1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.mode, func(t *testing.T) {
+			t.Parallel()
+			dir := filepath.Join(t.TempDir(), "folder of the command")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var out output
+			result, err := RunCommand(context.Background(), CommandOptions{
+				Command: []string{os.Args[0], "stand-in-command", tt.mode}, Dir: dir,
+				Env: []string{"STAND_IN_VALUE=a \"value\" & more"}, Timeout: tt.timeout, Output: &out,
+			})
+			if err != nil || result.State != tt.state {
+				t.Errorf("%+v, error %v; want state %q", result, err, tt.state)
+			}
+			// On Windows CTRL+BREAK ends the stand-in with a code of its own.
+			if tt.exitCode >= 0 && result.ExitCode != tt.exitCode {
+				t.Errorf("exit code %d, want %d", result.ExitCode, tt.exitCode)
+			}
+			if want := "in folder of the command with a \"value\" & more\n"; !strings.HasPrefix(out.String(), want) {
+				t.Errorf("output %q, want it to begin with %q", out.String(), want)
+			}
+			if tt.mode == "hang" || tt.mode == "leave a child" {
+				checkChildEnded(t, &out)
+			}
+		})
+	}
+}
+
+func TestRunCommandStop(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	var out output
+	go func() {
+		for ctx.Err() == nil && !childLine.MatchString(out.String()) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		stop()
+	}()
+	result, err := RunCommand(ctx, CommandOptions{
+		Command: []string{os.Args[0], "stand-in-command", "hang"}, Dir: t.TempDir(), Timeout: time.Minute, Output: &out,
+	})
+	if err != nil || result.State != StateStopped {
+		t.Errorf("%+v, %v; want state %q", result, err, StateStopped)
+	}
+	checkChildEnded(t, &out)
+}
+
+func TestRunCommandDoesNotStart(t *testing.T) {
+	for name, command := range map[string][]string{
+		"empty":       nil,
+		"not on PATH": {"no-such-program-of-metis"},
+		"no file":     {filepath.Join(t.TempDir(), "missing")},
+	} {
+		result, err := RunCommand(context.Background(), CommandOptions{Command: command, Dir: t.TempDir()})
+		if err == nil || result != (Result{}) {
+			t.Errorf("%s: %+v, %v; want no result and an error", name, result, err)
+		}
+	}
 }

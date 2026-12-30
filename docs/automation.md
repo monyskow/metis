@@ -4,6 +4,7 @@ Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks on time, without a screen.
 Step 3 is built: the run history, the notes of running runs and the deletion of
 old logs. Step 4 is built: several workspaces, the lock and `max_running`.
+Step 6 is built before step 5: the failure command.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -65,7 +66,7 @@ keep_successful_logs = "48h"
 keep_other_logs = "720h"
 
 [on_failure]
-command = ["powershell", "-File", "notify.ps1"]
+command = ["powershell", "-ExecutionPolicy", "Bypass", "-File", "notify.ps1"]
 
 [[workspace]]
 name = "mal-dashboards"
@@ -216,14 +217,37 @@ can be added later.
 
 ## Failures
 
-- `on_failure` runs once when a task starts failing and once when it works again,
-  not on every failed run. A timeout is a failure; a stop by a person is not.
-  A task with `retry` counts as failing only after its last attempt failed. When
+- `on_failure` runs once when a task starts failing, not on every failed run. It
+  then stays silent for that task until a run of it was `ok`. No message says that
+  a task works again. A timeout is a failure; a stop by a person or by the end of
+  metis-automation and a `cut off` run are not.
+- A task with `retry` counts as failing only after its last attempt failed. When
   a planned run replaces the retries, the replaced run counts as failed.
-- The command gets the workspace, task, state, time, error and log path in
-  environment variables. Values of secrets are never passed.
-- A failed command is written to its own log and shown on the screen.
-- An example script ships with metis-automation.
+- metis-automation does not remember over a restart what it has reported, so a
+  task that still fails is reported once more.
+- There is one command for all workspaces. It is a list of texts, the program first,
+  and runs without a shell in the folder of `automation.toml`, so it can name a
+  script next to that file.
+- The command gets these environment variables, besides those of metis-automation.
+  Values of secrets are not among them.
+
+  | Variable | Example |
+  |---|---|
+  | `METIS_WORKSPACE` | `mal-dashboards`, the `name` in `automation.toml` |
+  | `METIS_TASK` | `machine_times` |
+  | `METIS_RESULT` | `failed` or `timed out` |
+  | `METIS_PLANNED` | `2026-12-24T04:00:00+01:00`, the planned time; a retry has that of the run it repeats |
+  | `METIS_ATTEMPT` | `4`; 1 is the planned run, each retry is one more |
+  | `METIS_LOG` | `D:\etl\mal-dashboards\logs\run-20261224-043512.log`, or empty when the run did not get as far as its log |
+
+- A command that fails, does not exist or takes longer than 60 seconds is a warning
+  in the output, and is not tried again. No task waits for the command to end. The 60
+  seconds begin when it has started, see
+  [Failure command](architecture.md#failure-command).
+- [examples/automation/notify.ps1](../examples/automation/notify.ps1) is an example
+  that posts a message to a webhook. Copy it next to `automation.toml` and set
+  `NOTIFY_URL` for the account that runs metis-automation. `-ExecutionPolicy Bypass`
+  is in the example above because Windows 11 refuses to run script files by default.
 - metis-automation cannot report its own death. Something outside has to watch it.
 
 ## Logs
@@ -408,7 +432,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    SIGKILL (built), see
    [Cleanup at the start](architecture.md#cleanup-at-the-start).
 5. Screen.
-6. Failure command with an example script.
+6. Failure command with an example script (built).
 7. Windows service and packaging. Check whether a user who logs off makes Windows
    send `CTRL_LOGOFF_EVENT` to a `metis run` under the service and so cancels it.
    This is only a suspicion, nobody has seen it.

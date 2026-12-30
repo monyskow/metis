@@ -98,6 +98,8 @@ type activeRun struct {
 type testWorkspace struct {
 	name  string // begins its lines, unless it is empty
 	tasks []Task
+	// onFailure plays the failure command, or is nil when there is none.
+	onFailure func(ctx context.Context, failed recordedRun) error
 }
 
 // testScheduler is testWorkspaces with one workspace and a place for every task.
@@ -135,7 +137,11 @@ func testWorkspaces(t *testing.T, clock string, maxRunning int, workspaces []tes
 					lines.prefix = ws.name + ": "
 				}
 				defer lines.close()
-				scheduler := &scheduler{run: run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), queue: limit.join(), ended: make(chan endedRun)}
+				var failures *failureReporter
+				if ws.onFailure != nil {
+					failures = newFailureReporter(func(failed recordedRun) error { return ws.onFailure(ctx, failed) })
+				}
+				scheduler := &scheduler{failures: failures, run: run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), queue: limit.join(), ended: make(chan endedRun)}
 				scheduler.runTasks(ctx, ws.tasks)
 			})
 		}
@@ -590,9 +596,9 @@ func TestLimitAcrossWorkspaces(t *testing.T) {
 		"c": {{takes: 5 * time.Second, state: metisrun.StateOK}},
 	}
 	workspaces := []testWorkspace{
-		{"shop", []Task{everyTask("a", 10*time.Second, "", nil), everyTask("d", 13*time.Second, "", nil)}},
-		{"erp", []Task{everyTask("b", 11*time.Second, "", nil)}},
-		{"crm", []Task{everyTask("c", 12*time.Second, "", nil)}},
+		{name: "shop", tasks: []Task{everyTask("a", 10*time.Second, "", nil), everyTask("d", 13*time.Second, "", nil)}},
+		{name: "erp", tasks: []Task{everyTask("b", 11*time.Second, "", nil)}},
+		{name: "crm", tasks: []Task{everyTask("c", 12*time.Second, "", nil)}},
 	}
 	testWorkspaces(t, "2026-01-10 12:00:00", 2, workspaces, runs, func(s *schedulerTest) {
 		s.wait(500 * time.Millisecond)
@@ -622,8 +628,8 @@ func TestLimitPassesOverExclusive(t *testing.T) {
 		"d": {{takes: 20 * time.Second, state: metisrun.StateOK}},
 	}
 	workspaces := []testWorkspace{
-		{"shop", []Task{everyTask("a", 10*time.Second, "work.duckdb", nil), everyTask("b", 11*time.Second, "work.duckdb", nil)}},
-		{"erp", []Task{everyTask("c", 12*time.Second, "work.duckdb", nil), everyTask("d", 14*time.Second, "", nil), everyTask("e", 16*time.Second, "", nil)}},
+		{name: "shop", tasks: []Task{everyTask("a", 10*time.Second, "work.duckdb", nil), everyTask("b", 11*time.Second, "work.duckdb", nil)}},
+		{name: "erp", tasks: []Task{everyTask("c", 12*time.Second, "work.duckdb", nil), everyTask("d", 14*time.Second, "", nil), everyTask("e", 16*time.Second, "", nil)}},
 	}
 	testWorkspaces(t, "2026-01-10 12:00:00", 2, workspaces, runs, func(s *schedulerTest) {
 		s.wait(500 * time.Millisecond)
@@ -651,8 +657,8 @@ func TestLimitWaitingRetryHoldsNoPlace(t *testing.T) {
 		"other": {{takes: 10 * time.Second, state: metisrun.StateOK}},
 	}
 	workspaces := []testWorkspace{
-		{"shop", []Task{everyTask("load", 50*time.Second, "", retry)}},
-		{"erp", []Task{everyTask("other", time.Minute, "", nil), everyTask("later", 65*time.Second, "", nil)}},
+		{name: "shop", tasks: []Task{everyTask("load", 50*time.Second, "", retry)}},
+		{name: "erp", tasks: []Task{everyTask("other", time.Minute, "", nil), everyTask("later", 65*time.Second, "", nil)}},
 	}
 	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
 		s.wait(500 * time.Millisecond)
@@ -675,8 +681,8 @@ func TestLimitWaitingRetryHoldsNoPlace(t *testing.T) {
 func TestLimitStopWhileQueued(t *testing.T) {
 	runs := map[string][]fakeRun{"busy": {{takes: time.Hour, state: metisrun.StateOK}}}
 	workspaces := []testWorkspace{
-		{"shop", []Task{everyTask("busy", 10*time.Second, "", nil), everyTask("queued", 11*time.Second, "", nil)}},
-		{"erp", []Task{everyTask("waiting", 12*time.Second, "", nil)}},
+		{name: "shop", tasks: []Task{everyTask("busy", 10*time.Second, "", nil), everyTask("queued", 11*time.Second, "", nil)}},
+		{name: "erp", tasks: []Task{everyTask("waiting", 12*time.Second, "", nil)}},
 	}
 	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
 		s.wait(500 * time.Millisecond)
