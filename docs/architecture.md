@@ -1367,8 +1367,8 @@ not built, is [automation.md](automation.md). Built so far: reading and
 checking its two files (#176), running the tasks of a workspace (#184),
 keeping their run history (#188), noting each running run (#192), deleting
 old logs (#189), locking the workspace (#190), ending the runs that a killed
-metis-automation left (#198), running several workspaces (#202) and limiting the
-tasks that run at once (#203).
+metis-automation left (#198), running several workspaces (#202), limiting the
+tasks that run at once (#203) and running a command when a task fails (#204).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1378,8 +1378,8 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
-| `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
+| `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
 
 ### metis-automation check
 
@@ -1521,6 +1521,38 @@ wakes the loop of the workspace whose task gets it.
 - At a stop a workspace takes its tasks out of the queue. A place that one of them
   got and did not use goes to the next task.
 - No line says that a task waits: the time of `started` shows it.
+
+#### Failure command
+
+`failureReporter` in `failure.go` runs the `[on_failure]` command of `automation.toml`
+when a task has failed or timed out and no retry is left. What it means for a user
+and which variables the command gets is in [Failures](automation.md#failures).
+
+- The loop of a workspace decides it in two places: `finish`, when there is no retry,
+  and `queuePlanned`, when a planned run replaces a retry that has not started. In the
+  second case the command starts at that planned time, with the values of the run that
+  failed.
+- Each task has a flag that it was reported, which an `ok` run clears. It is only in
+  memory. The command itself is the same for all workspaces.
+- The command runs in a goroutine of its own, after the run has given back its place,
+  so it holds no place of `max_running` and no `exclusive` name. When a task becomes
+  `ok` and fails again within a minute, two commands can run at once.
+- `metisrun.RunCommand` starts and ends it like a `metis run`, see
+  [Running one metis run](#running-one-metis-run). After 60 seconds it is asked to
+  end, and killed 10 seconds later. What it left running in the background is killed
+  too, also after a success.
+- A stop asks a running command to end at the same time as the tasks and waits for it,
+  so it makes a stop no longer than a task can. A message that was not sent by then is
+  lost, and a warning says so. A stop starts no command, also not for a run that fails
+  during it.
+- After SIGKILL of metis-automation on macOS and Linux a running command goes on
+  without a time limit. There is no note of it, so the next start does not end it.
+
+When anything goes wrong, a line says so, with the last line the command printed:
+
+```
+2026-12-24 20:34:09 shop: load: warning: failure command: failed after 1.204s (exit code 1), last line: message not sent: Unable to connect to the remote server
+```
 
 ### State in .automation/
 
@@ -1757,7 +1789,7 @@ Package `internal/automation` holds the rules, `ReadConfig` for
 | `max_running` | no, 2 | at least 1; see [Limit of running tasks](#limit-of-running-tasks) |
 | `keep_successful_logs` | no, `"24h"` | a duration, for the logs, reports and history entries of `ok` runs |
 | `keep_other_logs` | no, `"720h"` | the same for all other runs |
-| `[on_failure]` `command` | yes, in the table | list of texts, the program first; the table itself is optional |
+| `[on_failure]` `command` | yes, in the table | list of texts, the program first; the table itself is optional. `check` does not look for the program. See [Failure command](#failure-command) |
 | `[[workspace]]` `name` | yes | different for every workspace |
 | `[[workspace]]` `path` | yes | a relative path starts at the automation folder |
 | `[[workspace]]` `env` | no | the `-env` of `metis run`, with the same characters refused; `check` does not look for `sources.<env>.sql` |

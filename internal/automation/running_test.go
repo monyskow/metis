@@ -18,7 +18,7 @@ import (
 const standInRunID = "run-20260110-120001"
 
 // TestMain lets the test binary also play metis ("run ...", as metisrun starts
-// it) and metis-automation.
+// it), metis-automation and the failure command.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -29,6 +29,8 @@ func TestMain(m *testing.M) {
 		case "stand-in-automation":
 			runStandIns(context.Background(), os.Args[2], os.Stdout)
 			os.Exit(0)
+		case "stand-in-notify":
+			os.Exit(standInNotify(os.Args[2]))
 		}
 	}
 	os.Exit(m.Run())

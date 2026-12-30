@@ -49,6 +49,11 @@ type Workspace struct {
 	// runs. The file has them once, for all workspaces. Zero keeps them forever.
 	KeepSuccessfulLogs time.Duration
 	KeepOtherLogs      time.Duration
+	// OnFailure is Config.OnFailure, which the file has once, for all workspaces.
+	// It runs in AutomationDir, the absolute path of the automation folder, so
+	// that it can name a script next to the file.
+	OnFailure     []string
+	AutomationDir string
 }
 
 // ReadConfig reads automation.toml in the folder dir. The error joins every
@@ -83,6 +88,8 @@ func ReadConfig(dir string) (*Config, error) {
 	for i := range config.Workspaces {
 		config.Workspaces[i].KeepSuccessfulLogs = keepSuccessful
 		config.Workspaces[i].KeepOtherLogs = keepOther
+		config.Workspaces[i].OnFailure = config.OnFailure
+		config.Workspaces[i].AutomationDir = dir
 	}
 	return config, top.problems.err()
 }

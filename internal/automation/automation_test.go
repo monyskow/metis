@@ -85,13 +85,15 @@ func TestReadConfigDocExample(t *testing.T) {
 	if !filepath.IsAbs(path) { // a drive letter means nothing outside Windows
 		path = filepath.Join(dir, path)
 	}
+	notify := []string{"powershell", "-ExecutionPolicy", "Bypass", "-File", "notify.ps1"}
 	want := &Config{
 		Port:       8080,
 		MaxRunning: 2,
-		OnFailure:  []string{"powershell", "-File", "notify.ps1"},
+		OnFailure:  notify,
 		Workspaces: []Workspace{{
 			Name: "mal-dashboards", Path: path, Env: "prod",
 			KeepSuccessfulLogs: 48 * time.Hour, KeepOtherLogs: 30 * 24 * time.Hour,
+			OnFailure: notify, AutomationDir: dir,
 		}},
 	}
 	if !reflect.DeepEqual(config, want) {
@@ -141,6 +143,7 @@ func TestReadConfigDefaults(t *testing.T) {
 		Workspaces: []Workspace{{
 			Name: "shop", Path: filepath.Join(filepath.Dir(dir), "shop"),
 			KeepSuccessfulLogs: 24 * time.Hour, KeepOtherLogs: 30 * 24 * time.Hour,
+			AutomationDir: dir,
 		}},
 	}
 	if !reflect.DeepEqual(config, want) {

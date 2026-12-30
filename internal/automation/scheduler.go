@@ -53,6 +53,11 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 //
 // A task starts only with a place in limit, which other workspaces can share.
 //
+// When a task has failed and no retry is left, the failure command of the
+// workspace runs in the background, and then not again for that task until a run
+// of it was ok. A stop ends the command like a task. What goes wrong with it is a
+// warning.
+//
 // The caller holds the WorkspaceLock. Before the first task starts, the runs that
 // an earlier metis-automation left are ended and recorded in the history. One that
 // cannot be ended is a warning, and the tasks start all the same, as they do when
@@ -74,6 +79,12 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 	cleanUpLeftovers(ctx, ws.Path, record, cleanupLimit, lines.print)
 	deletion.start(ctx)
 	defer deletion.wait()
+	var failures *failureReporter
+	if len(ws.OnFailure) > 0 {
+		failures = newFailureReporter(func(failed recordedRun) error {
+			return runFailureCommand(ctx, ws, failureCommandLimit, failed)
+		})
+	}
 	s := &scheduler{
 		run: func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error) {
 			return metisrun.Run(ctx, metisrun.Options{
@@ -88,6 +99,7 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		notes:            notes,
 		history:          newHistoryWriter(record),
 		deletionWarnings: deletion.warnings,
+		failures:         failures,
 		queue:            limit.join(),
 		ended:            make(chan endedRun),
 	}
@@ -108,6 +120,8 @@ type scheduler struct {
 	history *historyWriter
 	// deletionWarnings is nil when no old runs are deleted.
 	deletionWarnings <-chan string
+	// failures is nil without a failure command.
+	failures *failureReporter
 
 	tasks   []*scheduledTask
 	queue   *workspaceQueue
@@ -140,6 +154,11 @@ type scheduledTask struct {
 	retryAt time.Time
 	// skipped counts the planned times without a run since the last result.
 	skipped int
+	// lastFailure is the last failed run, for the failure command.
+	lastFailure recordedRun
+	// failureReported is true from the start of the failure command until a run
+	// is ok.
+	failureReported bool
 }
 
 // endedRun is what a run reports when it has ended.
@@ -178,6 +197,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 			s.lines.print(warning)
 		case warning := <-s.deletionWarnings:
 			s.lines.print(warning)
+		case warning := <-s.failures.nextWarning():
+			s.lines.print(warning)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -193,6 +214,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 	for s.running > 0 {
 		s.finish(<-s.ended, true)
 	}
+	s.failures.close(s.lines.print)
 	s.history.close(s.lines.print)
 	s.printNoteWarnings()
 }
@@ -243,8 +265,12 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 			task.skipped++
 			return
 		}
+		s.reportFailure(task)
 		task.planned, task.retry = task.plannedFrom, 0
 	default:
+		if task.phase == phaseWaitingForRetry {
+			s.reportFailure(task)
+		}
 		task.planned, task.retry = task.plannedFrom, 0
 		s.enqueue(task)
 	}
@@ -280,21 +306,31 @@ func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
 }
 
 // finish prints the result of a run, records it in the history and plans its
-// retry. When stopping is true, nothing starts any more, so there is no retry.
+// retry, or reports the failure when there is none. When stopping is true, nothing
+// starts any more, neither a retry nor the failure command.
 func (s *scheduler) finish(run endedRun, stopping bool) {
 	task := run.task
 	task.phase = phaseIdle
 	s.running--
 	s.queue.release(task)
-	recordErr := s.history.add(recordedRun{entry: s.historyEntry(run), runID: run.runID, note: run.note})
+	recorded := recordedRun{entry: s.historyEntry(run), runID: run.runID, note: run.note}
+	recordErr := s.history.add(recorded)
 
 	text := run.describe()
 	if task.skipped > 0 {
 		text += fmt.Sprintf(", %d planned run(s) skipped", task.skipped)
 		task.skipped = 0
 	}
+	if run.result.State == metisrun.StateOK {
+		task.failureReported = false
+	}
 	if run.failed() && !stopping {
+		task.lastFailure = recorded
 		text += ", " + s.planRetry(task)
+		// A retry that waits can still be replaced, see queuePlanned.
+		if task.phase != phaseWaitingForRetry {
+			s.reportFailure(task)
+		}
 	}
 	if run.err != nil {
 		text += ", error: " + run.err.Error()
@@ -308,6 +344,16 @@ func (s *scheduler) finish(run endedRun, stopping bool) {
 		go func() { _ = run.note.close() }()
 		s.lines.print(notInHistory(task.Name, recordErr))
 	}
+}
+
+// reportFailure runs the failure command for the last failed run of a task that
+// has no retry left, unless the task was reported since its last ok run.
+func (s *scheduler) reportFailure(task *scheduledTask) {
+	if task.failureReported {
+		return
+	}
+	task.failureReported = true
+	s.failures.report(task.lastFailure)
 }
 
 // historyEntry must be called before the next retry is planned.
