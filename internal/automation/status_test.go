@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,10 +172,10 @@ func TestReadEarlierRuns(t *testing.T) {
 	if earlier.err != nil {
 		t.Fatal(earlier.err)
 	}
-	if last := earlier.last["load"]; last.Result != metisrun.StateOK || lastDuration(last) != time.Hour {
+	if last := earlier.last["load"]; last.Result != metisrun.StateOK || last.Duration() != time.Hour {
 		t.Errorf("last run %+v, want the one that started last before the start", last)
 	}
-	if took := lastDuration(HistoryEntry{Start: start, End: start.Add(time.Hour), Result: ResultCutOff}); took != 0 {
+	if took := (HistoryEntry{Start: start, End: start.Add(time.Hour), Result: ResultCutOff}).Duration(); took != 0 {
 		t.Errorf("a run that was cut off took %s, want 0 for unknown", took)
 	}
 }
@@ -246,6 +248,108 @@ func TestStatusAfterRestart(t *testing.T) {
 		erp := s.status.Workspaces()[1]
 		return erp.Name == "erp" && !erp.Started && erp.Err != nil
 	})
+}
+
+// The log of a run that is going on is named at once, and can be read while it
+// grows. When the run has ended, only the history names it.
+func TestStatusRunningLog(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const log = "logs/" + standInRunID + ".log"
+	writeFile(t, filepath.Join(dir, log), "first\n")
+	s := startStatusTest(t, dir, `every = "5s"`)
+	if path := s.status.Workspaces()[0].Path; path != dir {
+		t.Errorf("path %q, want %q", path, dir)
+	}
+	s.waitForTask("log of the running task", func(task TaskState) bool {
+		if task.RunningLog != "" && task.Phase != PhaseRunning {
+			t.Errorf("a task that does not run has a running log: %+v", task)
+		}
+		return task.RunningLog == log
+	})
+	writing, err := os.OpenFile(filepath.Join(dir, log), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writing.Close() }()
+	if _, err := writing.WriteString("second\n"); err != nil {
+		t.Fatal(err)
+	}
+	if content, err := readRunLog(dir, log); content != "first\nsecond\n" || err != nil {
+		t.Errorf("log %q, %v, want both lines", content, err)
+	}
+	s.stop()
+	s.waitForTask("stopped task without a running log", func(task TaskState) bool {
+		return task.LastResult == metisrun.StateStopped && task.RunningLog == ""
+	})
+}
+
+// readRunLog returns the content of a log opened with OpenRunLog.
+func readRunLog(workspaceDir, file string) (string, error) {
+	log, err := OpenRunLog(workspaceDir, file)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = log.Close() }()
+	content, err := io.ReadAll(log)
+	return string(content), err
+}
+
+// Whatever the history says, only a log of metis run is opened.
+func TestOpenRunLog(t *testing.T) {
+	dir := t.TempDir()
+	const log = "logs/run-20260110-120001-2.log"
+	for _, file := range []string{log, "logs/run-20260110-120001.json", "logs/other.log", "logs/sub/run-20260110-120001.log", "secret.txt", "run-20260110-120001.log"} {
+		writeFile(t, filepath.Join(dir, filepath.FromSlash(file)), "content of "+file)
+	}
+	if content, err := readRunLog(dir, log); content != "content of "+log || err != nil {
+		t.Errorf("%s: %q, %v", log, content, err)
+	}
+	refused := []string{
+		"", "logs", "logs/", "logs/..", "secret.txt", "logs/../secret.txt", "../secret.txt", filepath.Join(dir, "secret.txt"), filepath.Join(dir, log),
+		"logs/run-20260110-120001.json", "logs/other.log", "run-20260110-120001.log", "logs/../run-20260110-120001.log", "./" + log, "/" + log,
+		"logs/sub/run-20260110-120001.log", `logs\run-20260110-120001-2.log`, `logs/..\run-20260110-120001.log`, `logs/sub\run-20260110-120001.log`,
+		log + "\n", log + "\x00", log + "/", log + ":stream", "logs/run-20260110-120001-2.LOG",
+	}
+	for _, file := range refused {
+		if content, err := readRunLog(dir, file); err == nil || errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%q: %q, %v, want it refused", file, content, err)
+		}
+	}
+	if _, err := readRunLog(dir, "logs/run-20260110-120002.log"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("deleted log: %v, want fs.ErrNotExist", err)
+	}
+}
+
+// A file with the name of a log can still be something else.
+func TestOpenRunLogNotAFile(t *testing.T) {
+	dir := t.TempDir()
+	const folder, inside, outside = "logs/run-20260110-120001.log", "logs/run-20260110-120002.log", "logs/run-20260110-120003.log"
+	if err := os.MkdirAll(filepath.Join(dir, folder), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRunLog(dir, folder); err == nil {
+		t.Error("a folder was opened")
+	}
+	writeFile(t, filepath.Join(dir, "logs", "other.txt"), "secret")
+	writeFile(t, filepath.Join(dir, "secret.txt"), "secret")
+	for link, target := range map[string]string{inside: "other.txt", outside: filepath.Join(dir, "secret.txt")} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Skipf("no symbolic links: %v", err)
+		}
+		if content, err := readRunLog(dir, link); err == nil {
+			t.Errorf("the link to %s was opened: %q", target, content)
+		}
+	}
+
+	// The logs are on a disk that is not mounted, so they are not deleted.
+	elsewhere := t.TempDir()
+	if err := os.Symlink(filepath.Join(elsewhere, "unmounted"), filepath.Join(elsewhere, "logs")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRunLog(elsewhere, folder); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("logs out of reach: %v, want an error that does not say they are gone", err)
+	}
 }
 
 // Readers that change what they got disturb neither the tasks nor each other. The

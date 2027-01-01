@@ -1,11 +1,17 @@
 package automation
 
 import (
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/monyskow/metis/internal/metisrun"
+	"github.com/monyskow/metis/internal/workspace"
 )
 
 // Status is the state of all tasks of RunWorkspaces, for other goroutines to
@@ -24,6 +30,7 @@ type Status struct {
 // like that while its disk hangs.
 type WorkspaceState struct {
 	Name string // the name in automation.toml
+	Path string // the absolute path of its folder
 	// Started is true once the tasks are planned, also during and after a stop.
 	Started bool
 	// Err is the reason why the tasks did not start.
@@ -41,6 +48,9 @@ type TaskState struct {
 	Phase Phase
 	// RunningSince is the start of the run that is going on, or zero.
 	RunningSince time.Time
+	// RunningLog is the log of that run, relative to the workspace, with forward
+	// slashes. It is empty until metis run has named it.
+	RunningLog string
 	// LastStart, LastDuration and LastResult are those of the last run that has
 	// ended, also before a restart. All three are zero when the history knows none,
 	// and until it has been read. LastDuration is also zero when LastResult is
@@ -70,7 +80,9 @@ type publishedState struct {
 func NewStatus(config *Config) *Status {
 	status := &Status{}
 	for _, ws := range config.Workspaces {
-		status.workspaces = append(status.workspaces, newPublishedState(ws.Name))
+		published := newPublishedState(ws.Name)
+		published.state.Store(&WorkspaceState{Name: ws.Name, Path: ws.Path})
+		status.workspaces = append(status.workspaces, published)
 	}
 	return status
 }
@@ -107,13 +119,15 @@ func newPublishedState(name string) *publishedState {
 
 // notStarted publishes why the tasks of the workspace did not start.
 func (p *publishedState) notStarted(err error) {
-	p.state.Store(&WorkspaceState{Name: p.state.Load().Name, Err: err})
+	before := p.state.Load()
+	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Err: err})
 }
 
 // started publishes the tasks of the workspace, which the caller must not change
 // any more.
 func (p *publishedState) started(tasks []TaskState, historyErr error) {
-	p.state.Store(&WorkspaceState{Name: p.state.Load().Name, Started: true, HistoryErr: historyErr, Tasks: tasks})
+	before := p.state.Load()
+	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Started: true, HistoryErr: historyErr, Tasks: tasks})
 }
 
 // earlierRuns is what the history says about the time before the start.
@@ -167,11 +181,38 @@ func (t Task) missedSince(last HistoryEntry, start time.Time, zone *time.Locatio
 	return !next.After(start)
 }
 
-// lastDuration returns how long a run took, or 0 when that is not known.
-func lastDuration(run HistoryEntry) time.Duration {
-	if run.Result == ResultCutOff {
+// Duration returns how long the run took, or 0 when that is not known.
+func (e HistoryEntry) Duration() time.Duration {
+	if e.Result == ResultCutOff {
 		return 0
 	}
 	// Negative when the clock was set back during a run of an earlier process.
-	return max(0, run.End.Sub(run.Start))
+	return max(0, e.End.Sub(e.Start))
+}
+
+// OpenRunLog opens a log that HistoryEntry.Log or TaskState.RunningLog names, also
+// while metis run still writes it. Anybody may have changed the history file, so
+// any name that metis run does not give to a log is refused, and so is a link.
+// The error is fs.ErrNotExist when the log is gone.
+func OpenRunLog(workspaceDir, file string) (*os.File, error) {
+	name, inLogs := strings.CutPrefix(file, workspace.LogsDir+"/")
+	if !inLogs || !runFile.MatchString(name) || path.Ext(name) != ".log" {
+		return nil, fmt.Errorf("%q is not a log of metis run", file)
+	}
+	logs, err := os.OpenRoot(filepath.Join(workspaceDir, workspace.LogsDir))
+	if err != nil {
+		// Not wrapped: logs/ can be a link to a disk that is not mounted, and then
+		// the log is not gone.
+		return nil, fmt.Errorf("the folder of the logs cannot be opened: %v", err)
+	}
+	defer func() { _ = logs.Close() }()
+	info, err := logs.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	// Checked before the file is opened, because opening a named pipe would wait.
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", file)
+	}
+	return logs.Open(name)
 }

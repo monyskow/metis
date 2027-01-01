@@ -1369,8 +1369,8 @@ keeping their run history (#188), noting each running run (#192), deleting
 old logs (#189), locking the workspace (#190), ending the runs that a killed
 metis-automation left (#198), running several workspaces (#202), limiting the
 tasks that run at once (#203), running a command when a task fails (#204),
-the state of all tasks for other code in the process (#211) and the page that
-shows it (#212).
+the state of all tasks for other code in the process (#211), the page that
+shows it (#212) and a page per task with its run history and logs (#213).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1382,7 +1382,7 @@ metis-automation run   [-dir <automation folder>]
 |---|---|
 | `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
-| `internal/screen` | serves the page with the state of all tasks, see [Screen](#screen) |
+| `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, see [Screen](#screen) |
 
 ### metis-automation check
 
@@ -1584,12 +1584,15 @@ A workspace (`WorkspaceState`) is in one of three situations:
 | false | the reason | it cannot start, for example `taken: ...` or the errors of `tasks.toml` |
 | true | none | `Tasks` has all its tasks |
 
+`Path` is the folder of the workspace, for `ReadHistory` and `OpenRunLog`.
+
 What a task (`TaskState`) has:
 
 | Field | Meaning |
 |---|---|
 | `Phase` | `waiting`, `queued`, `running` or `waiting for a retry`. A retry that the next planned run will replace is not waited for, so the phase is `waiting` |
 | `RunningSince` | the start of the run that is going on |
+| `RunningLog` | the log of that run, as `log` in the history. It is empty until `metis run` has printed its first line |
 | `LastStart`, `LastDuration`, `LastResult` | the last run that has ended. The results are those of the history |
 | `Next` | the next planned start, without retries |
 | `Skipped` | the planned runs skipped since the start of metis-automation. The count in a result line is only that since the last result |
@@ -1615,9 +1618,9 @@ What a task (`TaskState`) has:
 
 #### Screen
 
-`screen.Start` in `internal/screen` serves one page on `127.0.0.1`, at `port` of
-`automation.toml`. `run` calls it before it opens a workspace and stops it after the
-last task has ended, so the page also shows the tasks that are still stopping.
+`screen.Start` in `internal/screen` serves the page of all tasks and a page per task on
+`127.0.0.1`, at `port` of `automation.toml`. `run` calls it before it opens a workspace and stops it after the
+last task has ended, so the page of all tasks also shows the tasks that are still stopping.
 
 When the port is taken, no task starts and the exit code is 1:
 
@@ -1631,13 +1634,16 @@ would then lose its local clients.
 
 | Path | Answer |
 |---|---|
-| `/` | the page, with its style and script in it (`page.html`), so it needs no other file |
+| `/` | the page of all tasks, with its style and script in it (`page.html`), so it needs no other file |
 | `/tasks` | only the part with the tables, for the refresh |
+| `/task?workspace=<name>&name=<task>` | the page of one task, see [Page of a task](#page-of-a-task) |
+| `/log?workspace=<name>&task=<task>&file=<log>` | the text of one log, see [Logs on the screen](#logs-on-the-screen) |
 
 - Each workspace has a heading and a table with the columns task, state, last start,
   last duration, next start and skipped runs. One that did not start has the reason
   instead of the table. The values are those of
-  [Reading the state of the tasks](#reading-the-state-of-the-tasks).
+  [Reading the state of the tasks](#reading-the-state-of-the-tasks). The name of a task
+  is a link to its page.
 - Under the phase of a task its state has the result of the last run and whether a
   planned run was missed. Last start and last duration are those of the last run that
   has ended; the start of a run that is going on is in the state.
@@ -1651,10 +1657,56 @@ would then lose its local clients.
   [Security model](#security-model)), and sets the headers that keep other web pages
   from reading or framing the page.
 - There is no login and no token: every person logged in to the server can read the
-  names, the times and the reasons. Names and reasons are escaped by `html/template`,
+  names, the times, the reasons and the logs. Names and reasons are escaped by `html/template`,
   and the Content-Security-Policy runs only the script with the nonce of the response.
 - When the screen ends by itself, a `warning:` line on stderr says so and the tasks run
   on.
+
+##### Page of a task
+
+The page has the ended runs of the task from `history.jsonl`, the one that started last
+first: planned time, start, duration, attempt, result and a link to the log. Above them
+is the start of the run that is going on, with a link to its log.
+
+- The history is read for each request. When that fails, the page says why instead of
+  the table. A line that `ReadHistory` cannot read is left out.
+- All entries of the history are shown. How many there are depends on the keep times, see
+  [Deletion of old runs](#deletion-of-old-runs).
+- The duration of a `cut off` run is `unknown`, because its end is not known.
+- A run that has just ended is on the page when its entry is in the history, usually
+  within a second.
+- The page does not refresh itself.
+- The names are in the query and not in the path, because a task name can have any
+  character, also `/` and `..`.
+- Reading the disk of a workspace is given up after 5 seconds (`readDisk`), and the page
+  says so. The tasks never wait for a page.
+- At most 8 requests read the disk of one workspace at once, others wait for their turn
+  within the 5 seconds. While a read still hangs, the next requests for that workspace
+  get the message at once. Without this each request would leave a thread that hangs,
+  and Go ends the process at 10,000 threads. Logs are read under the same rule, piece
+  by piece, and a browser that is slow to take a piece holds no place.
+- Each piece of 32 KiB of an answer has 10 seconds, so a long history and a large log also
+  get through a slow SSH tunnel.
+
+##### Logs on the screen
+
+A log opens only when all of this is so:
+
+1. `file` is exactly the `log` of an entry of this task in the history, or the
+   `RunningLog` of the task. A request cannot name another file.
+2. It is `logs/run-<ts>.log`, the name that `metis run` gives (`OpenRunLog`). Anybody
+   who can write into the workspace can change the history, so its names are not
+   trusted either.
+3. It is a regular file in `logs`. A link with such a name is refused. `logs` itself may
+   be a link, as in the deletion of old runs.
+
+- The answer is `text/plain` with `nosniff`, so a browser never renders a log as HTML.
+- The log is copied in pieces and never as a whole in memory. When the disk hangs in the
+  middle, the answer ends there and the browser sees that it is not complete.
+- The log of a run that is going on is shown up to the moment of the request.
+- Otherwise a page has the reason: the log has been deleted, no run of the task has it
+  (also when its old entry was deleted with it), the history cannot be read, or the log
+  cannot be opened.
 
 ### State in .automation/
 
@@ -1748,6 +1800,12 @@ up to an hour longer.
   `history.jsonl` by a rename. A crash or a full disk leaves the old file or the new
   one. Entries appended in the meantime are copied under a lock that also every
   append takes, so an append waits only for that copy and the rename.
+- A page of the [screen](#screen) can read the history or a log at that moment. It takes
+  no lock, because its disk can hang. Windows replaces or deletes an open file only
+  when it was opened with `FILE_SHARE_DELETE`, and only with POSIX semantics. `os.Root`
+  does both and `os.Open` and `os.Rename` do not, so `openHistory`, `OpenRunLog` and
+  `renameHistory` use it. On a file system without POSIX semantics, such as FAT, the
+  rename fails then, and the entries go an hour later.
 - A stop ends the deletion before the next file and waits at most 2 seconds for a
   disk that hangs. Entries whose files are already gone go at the next start.
 

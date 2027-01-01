@@ -4,7 +4,7 @@ Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks on time.
 Step 3 is built: the run history, the notes of running runs and the deletion of
 old logs. Step 4 is built: several workspaces, the lock and `max_running`.
-Of step 5 the page with all tasks is built, without the buttons and the task page.
+Of step 5 the page with all tasks and the task page are built, without the buttons.
 Step 6 is built: the failure command.
 `docs/architecture.md` describes only what exists.
 
@@ -207,16 +207,16 @@ run does a full load.
 
 One page for all workspaces, grouped by workspace: task, state, last start, last
 duration, next start, skipped runs, and the buttons. A task page shows its run
-history and the log of each run. The buttons and the task page are not built yet.
+history and the log of each run. The buttons are not built yet.
 
 While `metis-automation run` runs, the page is at `http://127.0.0.1:8080/`. `port` in
 `automation.toml` sets another port. Two metis-automation on one server need different
 ports: when the port is taken, `run` starts no task and ends with an error. The page
-refreshes itself every 2 seconds and says so when metis-automation does not answer. See
+of all tasks refreshes itself every 2 seconds and says so when metis-automation does not answer. See
 [Screen](architecture.md#screen).
 
 The server listens on the loopback address only. Every person logged in to the
-server can open it, not only administrators. A web page open in the same browser
+server can open it, not only administrators, and read the logs of all tasks. A web page open in the same browser
 must not be able to press the buttons, so every changing request is checked for
 its origin and a token. This check is in one place in the code, so that a login
 can be added later.
@@ -437,7 +437,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL (built), see
    [Cleanup at the start](architecture.md#cleanup-at-the-start).
-5. Screen. The page with all tasks is built, see [Screen](architecture.md#screen).
+5. Screen. The page with all tasks and the task page are built, see [Screen](architecture.md#screen).
 6. Failure command with an example script (built).
 7. Windows service and packaging. Check whether a user who logs off makes Windows
    send `CTRL_LOGOFF_EVENT` to a `metis run` under the service and so cancels it.

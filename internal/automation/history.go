@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -50,10 +51,15 @@ type HistoryEntry struct {
 // were written. A line that cannot be read is left out: a crash in the middle
 // of a write leaves one. A workspace without a history has no entries.
 func ReadHistory(workspaceDir string) ([]HistoryEntry, error) {
-	content, err := os.ReadFile(filepath.Join(workspaceDir, StateDir, HistoryFile))
+	file, err := openHistory(workspaceDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("read the run history: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	content, err := io.ReadAll(file)
 	if err != nil {
 		return nil, fmt.Errorf("read the run history: %w", err)
 	}
@@ -66,6 +72,19 @@ func ReadHistory(workspaceDir string) ([]HistoryEntry, error) {
 		entries = append(entries, entry)
 	}
 	return entries, nil
+}
+
+// openHistory opens the history file for reading. A reader takes no lock, because
+// its disk can hang, so replaceHistory must be able to replace the open file. On
+// Windows that needs a file opened with FILE_SHARE_DELETE, which os.Root does and
+// os.Open does not.
+func openHistory(workspaceDir string) (*os.File, error) {
+	stateDir, err := os.OpenRoot(filepath.Join(workspaceDir, StateDir))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = stateDir.Close() }()
+	return stateDir.Open(HistoryFile)
 }
 
 // appendHistory adds an entry to the history file and returns when it is on the
