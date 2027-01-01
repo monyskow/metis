@@ -31,6 +31,9 @@ const playEnv = "METIS_AUTOMATION_TEST_PLAY"
 
 const slowStop = 4 * time.Second
 
+// removeWait bounds the retries of the removal of binDir.
+const removeWait = 2 * time.Second
+
 // The copies of the test binary that the tests run, both in binDir.
 var binDir, automationProgram string
 
@@ -54,12 +57,7 @@ func runTests(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	defer func() {
-		// Only a warning: Windows can hold a program for a moment after its process ended.
-		if err := os.RemoveAll(dir); err != nil {
-			fmt.Fprintln(os.Stderr, "warning:", err)
-		}
-	}()
+	defer removeSharedFolder(dir)
 	binDir = dir
 	if _, err := copyTestBinary(dir, "metis"); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -70,6 +68,22 @@ func runTests(m *testing.M) int {
 		return 1
 	}
 	return m.Run()
+}
+
+// removeSharedFolder removes the folder with the copies of the test binary and
+// tries again for up to removeWait, because Windows can hold a program for a
+// moment after its process ended. A folder that stays is only a warning: the
+// tests have already passed or failed.
+func removeSharedFolder(dir string) {
+	deadline := time.Now().Add(removeWait)
+	err := os.RemoveAll(dir)
+	for err != nil && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		err = os.RemoveAll(dir)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warning:", err)
+	}
 }
 
 // standInMetis runs until it is asked to end. args is what metis run gets,
