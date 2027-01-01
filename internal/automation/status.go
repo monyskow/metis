@@ -1,0 +1,166 @@
+package automation
+
+import (
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/monyskow/metis/internal/metisrun"
+)
+
+// Status is the state of all tasks of RunWorkspaces, for other goroutines to
+// read. The scheduler of each workspace publishes a copy of its state whenever
+// something has changed, and a reader takes the last copy. Neither ever waits for
+// the other, so a slow reader cannot delay a task, and a disk that hangs cannot
+// delay a reader.
+type Status struct {
+	workspaces []*publishedState // in the order of automation.toml
+}
+
+// WorkspaceState is the state of a workspace at one moment.
+//
+// A workspace that is still being opened, or whose runs of an earlier
+// metis-automation are still being ended, is not Started and has no Err. It stays
+// like that while its disk hangs.
+type WorkspaceState struct {
+	Name string // the name in automation.toml
+	// Started is true once the tasks are planned, also during and after a stop.
+	Started bool
+	// Err is the reason why the tasks did not start.
+	Err error
+	// HistoryErr says why the history could not be read at the start. What ran
+	// before the start is not known then.
+	HistoryErr error
+	// Tasks are sorted by name. There are none until Started.
+	Tasks []TaskState
+}
+
+// TaskState is the state of a task at one moment.
+type TaskState struct {
+	Name  string
+	Phase Phase
+	// RunningSince is the start of the run that is going on, or zero.
+	RunningSince time.Time
+	// LastStart, LastDuration and LastResult are those of the last run that has
+	// ended, also before a restart. All three are zero when the history knows none,
+	// and until it has been read. LastDuration is also zero when LastResult is
+	// ResultCutOff, because nobody knows when such a run ended.
+	LastStart    time.Time
+	LastDuration time.Duration
+	LastResult   metisrun.State
+	// Next is the next planned start. A retry can come before it. After a stop
+	// it is the one that will not happen any more.
+	Next time.Time
+	// Skipped counts the planned runs since the start of metis-automation that
+	// were skipped because the task was still running or queued.
+	Skipped int
+	// Missed is true when a planned time passed while metis-automation was down,
+	// until the next run starts.
+	Missed bool
+}
+
+// publishedState holds the last published state of one workspace. What it points
+// to is never changed, only replaced.
+type publishedState struct {
+	state atomic.Pointer[WorkspaceState]
+}
+
+// NewStatus returns the status for RunWorkspaces with the same config. No
+// workspace in it has started.
+func NewStatus(config *Config) *Status {
+	status := &Status{}
+	for _, ws := range config.Workspaces {
+		status.workspaces = append(status.workspaces, newPublishedState(ws.Name))
+	}
+	return status
+}
+
+// Workspaces returns the state of every workspace in the order of automation.toml.
+// The states of the tasks of one workspace are all from the same moment. The
+// caller can change the result.
+func (s *Status) Workspaces() []WorkspaceState {
+	states := make([]WorkspaceState, 0, len(s.workspaces))
+	for _, published := range s.workspaces {
+		state := *published.state.Load()
+		state.Tasks = slices.Clone(state.Tasks)
+		states = append(states, state)
+	}
+	return states
+}
+
+// workspace returns the place for the state of the workspace with the given name.
+func (s *Status) workspace(name string) *publishedState {
+	for _, published := range s.workspaces {
+		if published.state.Load().Name == name {
+			return published
+		}
+	}
+	// Only for a status that was made from another config: nobody reads this one.
+	return newPublishedState(name)
+}
+
+func newPublishedState(name string) *publishedState {
+	published := &publishedState{}
+	published.state.Store(&WorkspaceState{Name: name})
+	return published
+}
+
+// notStarted publishes why the tasks of the workspace did not start.
+func (p *publishedState) notStarted(err error) {
+	p.state.Store(&WorkspaceState{Name: p.state.Load().Name, Err: err})
+}
+
+// started publishes the tasks of the workspace, which the caller must not change
+// any more.
+func (p *publishedState) started(tasks []TaskState, historyErr error) {
+	p.state.Store(&WorkspaceState{Name: p.state.Load().Name, Started: true, HistoryErr: historyErr, Tasks: tasks})
+}
+
+// earlierRuns is what the history says about the time before the start.
+type earlierRuns struct {
+	last map[string]HistoryEntry // the last run of each task, by its name
+	err  error
+}
+
+// readEarlierRuns reads the last run of each task from the history.
+func readEarlierRuns(workspaceDir string) earlierRuns {
+	history, err := ReadHistory(workspaceDir)
+	if err != nil {
+		return earlierRuns{err: err}
+	}
+	last := map[string]HistoryEntry{}
+	for _, entry := range history {
+		if entry.Planned.IsZero() || entry.Start.IsZero() || entry.End.IsZero() {
+			continue // damaged
+		}
+		// Not simply the last line: a run that could not be recorded when it ended
+		// is added as cut off at a later start.
+		if known, ok := last[entry.Task]; !ok || !entry.Start.Before(known.Start) {
+			last[entry.Task] = entry
+		}
+	}
+	return earlierRuns{last: last}
+}
+
+// missedSince reports whether a run of the task was planned after its last run and
+// not later than start, the start of metis-automation. Times that passed while the
+// last run was going on do not count: they were skipped, not missed.
+func (t Task) missedSince(last HistoryEntry, start time.Time, zone *time.Location) bool {
+	alive := last.End
+	if last.Result == ResultCutOff {
+		// The end is the time at which the run was found, after the time without
+		// metis-automation.
+		alive = last.Start
+	}
+	next, _ := t.NextRun(last.Planned, alive, zone)
+	return !next.After(start)
+}
+
+// lastDuration returns how long a run took, or 0 when that is not known.
+func lastDuration(run HistoryEntry) time.Duration {
+	if run.Result == ResultCutOff {
+		return 0
+	}
+	// Negative when the clock was set back during a run of an earlier process.
+	return max(0, run.End.Sub(run.Start))
+}

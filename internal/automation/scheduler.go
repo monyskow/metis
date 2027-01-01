@@ -63,6 +63,12 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 // cannot be ended is a warning, and the tasks start all the same, as they do when
 // the disk does not answer within cleanupLimit.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, limit *RunLimit, out io.Writer) {
+	runWorkspace(ctx, metis, ws, tasks, limit, newPublishedState(ws.Name), out)
+}
+
+// runWorkspace is RunWorkspace with a place where it publishes the state of the
+// tasks.
+func runWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, limit *RunLimit, published *publishedState, out io.Writer) {
 	lines := newLineWriter(out, time.Now, time.Local)
 	lines.prefix = ws.Name + ": "
 	defer lines.close()
@@ -77,7 +83,12 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		return notes.recordRun(ws.Path, run)
 	}
 	cleanUpLeftovers(ctx, ws.Path, record, cleanupLimit, lines.print)
-	deletion.start(ctx)
+	earlier := make(chan earlierRuns, 1)
+	go func() {
+		earlier <- readEarlierRuns(ws.Path)
+		// Not before: it can delete the entry of the last run of a task.
+		deletion.start(ctx)
+	}()
 	defer deletion.wait()
 	var failures *failureReporter
 	if len(ws.OnFailure) > 0 {
@@ -102,13 +113,15 @@ func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		failures:         failures,
 		queue:            limit.join(),
 		ended:            make(chan endedRun),
+		published:        published,
+		earlier:          earlier,
 	}
 	s.runTasks(ctx, tasks)
 }
 
 // scheduler decides when the tasks of one workspace are due, and starts them when
 // its queue gives them a place. All its state belongs to the goroutine of
-// runTasks; the runs only send to ended.
+// runTasks; the runs only send to ended, and others read what is in published.
 type scheduler struct {
 	run func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error)
 	// now is the clock of the server, which can be set at any moment. Waits
@@ -127,22 +140,32 @@ type scheduler struct {
 	queue   *workspaceQueue
 	running int
 	ended   chan endedRun
+
+	published *publishedState
+	// earlier gets one value when the history has been read.
+	earlier    <-chan earlierRuns
+	historyErr error // from earlier
+	startedAt  time.Time
 }
 
-// phase is what a task is doing between two planned times.
-type phase int
+// Phase is what a task is doing at the moment.
+type Phase string
 
 const (
-	phaseIdle phase = iota
-	phaseWaitingForRetry
-	phaseQueued
-	phaseRunning
+	// PhaseWaiting is the time until the next planned run.
+	PhaseWaiting Phase = "waiting"
+	// PhaseWaitingForRetry is the time between a failed run and its retry.
+	PhaseWaitingForRetry Phase = "waiting for a retry"
+	// PhaseQueued is the time without a place in the RunLimit.
+	PhaseQueued Phase = "queued"
+	// PhaseRunning is the time from the start of a run to its end.
+	PhaseRunning Phase = "running"
 )
 
 // scheduledTask is a task with its place in the plan.
 type scheduledTask struct {
 	Task
-	phase phase
+	phase Phase
 	// plannedFrom is the time next was counted from: the last planned time, or
 	// the time at which the task was planned from scratch.
 	plannedFrom time.Time
@@ -154,6 +177,15 @@ type scheduledTask struct {
 	retryAt time.Time
 	// skipped counts the planned times without a run since the last result.
 	skipped int
+	// skippedBefore counts those before the last result.
+	skippedBefore int
+	// runningSince is the start of the current run, zero when there is none.
+	runningSince time.Time
+	// last is the last ended run, also of an earlier process. Its Start is zero
+	// when none is known.
+	last HistoryEntry
+	// missed is TaskState.Missed.
+	missed bool
 	// lastFailure is the last failed run, for the failure command.
 	lastFailure recordedRun
 	// failureReported is true from the start of the failure command until a run
@@ -174,10 +206,10 @@ type endedRun struct {
 // runTasks runs the tasks until ctx is cancelled, and returns when they have
 // ended and the history is written.
 func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
-	start := s.now().Round(0)
+	s.startedAt = s.now().Round(0)
 	for _, task := range tasks {
-		planned := &scheduledTask{Task: task}
-		planned.planFrom(start, s.zone)
+		planned := &scheduledTask{Task: task, phase: PhaseWaiting}
+		planned.planFrom(s.startedAt, s.zone)
 		s.tasks = append(s.tasks, planned)
 		s.print(planned, "first run at "+planned.next.Format(timeLayout))
 	}
@@ -186,6 +218,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		s.lines.reportDropped()
 		s.queueDue()
 		s.startReady(ctx)
+		s.publish()
 		timer := time.NewTimer(s.untilNextCheck())
 		select {
 		case <-ctx.Done():
@@ -199,6 +232,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 			s.lines.print(warning)
 		case warning := <-s.failures.nextWarning():
 			s.lines.print(warning)
+		case earlier := <-s.earlier:
+			s.addEarlierRuns(earlier)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -208,15 +243,49 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		timer.Stop()
 	}
 	s.queue.leave()
+	s.publish()
 	if s.running > 0 {
 		s.lines.print(fmt.Sprintf("stopping %d running task(s)", s.running))
 	}
 	for s.running > 0 {
 		s.finish(<-s.ended, true)
+		s.publish()
 	}
 	s.failures.close(s.lines.print)
 	s.history.close(s.lines.print)
 	s.printNoteWarnings()
+}
+
+// publish lets other goroutines read the state as it is now.
+func (s *scheduler) publish() {
+	tasks := make([]TaskState, 0, len(s.tasks))
+	for _, task := range s.tasks {
+		state := TaskState{
+			Name: task.Name, Phase: task.phase, RunningSince: task.runningSince,
+			LastStart: task.last.Start, LastDuration: lastDuration(task.last), LastResult: task.last.Result,
+			Next: task.next, Skipped: task.skippedBefore + task.skipped, Missed: task.missed,
+		}
+		if task.phase == PhaseWaitingForRetry && !s.retryComesFirst(task) {
+			state.Phase = PhaseWaiting
+		}
+		tasks = append(tasks, state)
+	}
+	s.published.started(tasks, s.historyErr)
+}
+
+// addEarlierRuns takes the last runs of the tasks from the history. They can come
+// late, when the disk is slow, so they replace nothing that happened since the
+// start.
+func (s *scheduler) addEarlierRuns(earlier earlierRuns) {
+	s.historyErr = earlier.err
+	for _, task := range s.tasks {
+		last, found := earlier.last[task.Name]
+		if !found || !task.last.Start.IsZero() {
+			continue
+		}
+		task.last = last
+		task.missed = task.phase != PhaseRunning && task.missedSince(last, s.startedAt, s.zone)
+	}
 }
 
 // printNoteWarnings prints the warnings that came during the stop.
@@ -243,7 +312,7 @@ func (s *scheduler) queueDue() {
 		if !now.Before(task.next) {
 			s.queuePlanned(task, now)
 		}
-		if task.phase == phaseWaitingForRetry && !time.Now().Before(task.retryAt) {
+		if task.phase == PhaseWaitingForRetry && !time.Now().Before(task.retryAt) {
 			s.enqueue(task)
 		}
 	}
@@ -258,9 +327,9 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 	task.skipped += passed
 
 	switch task.phase {
-	case phaseRunning:
+	case PhaseRunning:
 		task.skipped++
-	case phaseQueued:
+	case PhaseQueued:
 		if task.retry == 0 {
 			task.skipped++
 			return
@@ -268,7 +337,7 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 		s.reportFailure(task)
 		task.planned, task.retry = task.plannedFrom, 0
 	default:
-		if task.phase == phaseWaitingForRetry {
+		if task.phase == PhaseWaitingForRetry {
 			s.reportFailure(task)
 		}
 		task.planned, task.retry = task.plannedFrom, 0
@@ -277,7 +346,7 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 }
 
 func (s *scheduler) enqueue(task *scheduledTask) {
-	task.phase = phaseQueued
+	task.phase = PhaseQueued
 	s.queue.enqueue(task)
 }
 
@@ -294,9 +363,11 @@ func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
 		text += fmt.Sprintf(", retry %d of %d", task.retry, task.Retry.Count)
 	}
 	s.print(task, text)
-	task.phase = phaseRunning
+	task.phase = PhaseRunning
+	task.runningSince = s.now()
+	task.missed = false
 	s.running++
-	running := runningRun{Task: task.Name, Planned: task.planned, Start: s.now(), Attempt: task.retry + 1}
+	running := runningRun{Task: task.Name, Planned: task.planned, Start: task.runningSince, Attempt: task.retry + 1}
 	go func() {
 		note := s.notes.begin(running)
 		output := &runOutput{named: note.named}
@@ -310,15 +381,18 @@ func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
 // starts any more, neither a retry nor the failure command.
 func (s *scheduler) finish(run endedRun, stopping bool) {
 	task := run.task
-	task.phase = phaseIdle
+	task.phase = PhaseWaiting
+	task.runningSince = time.Time{}
 	s.running--
 	s.queue.release(task)
 	recorded := recordedRun{entry: s.historyEntry(run), runID: run.runID, note: run.note}
+	task.last = recorded.entry
 	recordErr := s.history.add(recorded)
 
 	text := run.describe()
 	if task.skipped > 0 {
 		text += fmt.Sprintf(", %d planned run(s) skipped", task.skipped)
+		task.skippedBefore += task.skipped
 		task.skipped = 0
 	}
 	if run.result.State == metisrun.StateOK {
@@ -328,7 +402,7 @@ func (s *scheduler) finish(run endedRun, stopping bool) {
 		task.lastFailure = recorded
 		text += ", " + s.planRetry(task)
 		// A retry that waits can still be replaced, see queuePlanned.
-		if task.phase != phaseWaitingForRetry {
+		if task.phase != PhaseWaitingForRetry {
 			s.reportFailure(task)
 		}
 	}
@@ -382,12 +456,17 @@ func (s *scheduler) planRetry(task *scheduledTask) string {
 	}
 	task.retry++
 	task.retryAt = time.Now().Add(wait)
-	task.phase = phaseWaitingForRetry
-	if !s.now().Add(wait).Before(task.next) {
-		// The planned run will come first and replace the retry.
+	task.phase = PhaseWaitingForRetry
+	if !s.retryComesFirst(task) {
 		return nextRun
 	}
 	return fmt.Sprintf("retry %d of %d in %s", task.retry, task.Retry.Count, wait)
+}
+
+// retryComesFirst reports whether the waiting retry of a task comes before its
+// next planned run, which otherwise replaces it.
+func (s *scheduler) retryComesFirst(task *scheduledTask) bool {
+	return s.now().Add(time.Until(task.retryAt)).Before(task.next)
 }
 
 // untilNextCheck returns how long there is nothing to do, unless a run ends.
@@ -396,7 +475,7 @@ func (s *scheduler) untilNextCheck() time.Duration {
 	wait := clockCheck
 	for _, task := range s.tasks {
 		wait = min(wait, task.next.Sub(now))
-		if task.phase == phaseWaitingForRetry {
+		if task.phase == PhaseWaitingForRetry {
 			wait = min(wait, time.Until(task.retryAt))
 		}
 	}
