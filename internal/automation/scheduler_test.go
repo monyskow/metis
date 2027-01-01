@@ -799,6 +799,286 @@ func TestRunWorkspacesLimit(t *testing.T) {
 	}
 }
 
+// runNow asks for a run of the task in the first workspace, as the screen does, and
+// checks the error, where nil means that the task is started or queued.
+func (s *schedulerTest) runNow(task string, want error) {
+	s.t.Helper()
+	synctest.Wait()
+	if err := s.status.Workspaces()[0].RunNow(task); !errors.Is(err, want) {
+		s.t.Errorf("run now of %s: %v, want %v", task, err, want)
+	}
+}
+
+// A run by hand starts at once and gets the retries of the task. It moves no planned
+// time: one that comes during the run is skipped, and the next one is kept.
+func TestRunNow(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 3 * time.Second, MaxDelay: 3 * time.Second}
+	runs := map[string][]fakeRun{"load": {
+		{takes: time.Second, state: metisrun.StateFailed},
+		{takes: 6 * time.Second, state: metisrun.StateOK}, // 12:00:08 to 12:00:14
+	}}
+	daily := dailyTask(4, 0)
+	daily.Name = "report"
+	tasks := []Task{everyTask("load", 10*time.Second, "", retry), daily}
+	testScheduler(t, "2026-01-10 12:00:00", tasks, runs, func(s *schedulerTest) {
+		s.wait(4 * time.Second)
+		s.runNow("load", nil)
+		s.runNow("load", errBusy)
+		s.runNow("report", nil)
+		if err := s.status.Workspaces()[0].RunNow("gone"); err == nil {
+			t.Error("no error for a task that does not exist")
+		}
+		s.checkTasks("load: running since 12:00:04, next 12:00:10", "report: running since 12:00:04, next 04:00:00")
+		s.wait(17500 * time.Millisecond)
+		s.checkSortedOutput(`
+2026-01-10 12:00:00 load: first run at 2026-01-10 12:00:10
+2026-01-10 12:00:00 report: first run at 2026-01-11 04:00:00
+2026-01-10 12:00:04 load: run now was requested
+2026-01-10 12:00:04 load: started
+2026-01-10 12:00:04 report: run now was requested
+2026-01-10 12:00:04 report: started
+2026-01-10 12:00:05 load: failed after 1s (exit code 1), retry 1 of 1 in 3s, last line: report of load
+2026-01-10 12:00:05 report: ok after 1s
+2026-01-10 12:00:08 load: started, retry 1 of 1
+2026-01-10 12:00:14 load: ok after 6s, 1 planned run(s) skipped
+2026-01-10 12:00:20 load: started
+2026-01-10 12:00:21 load: ok after 1s
+`)
+		want := []string{"12:00:04 load 1 failed", "12:00:04 report 1 ok", "12:00:04 load 2 ok", "12:00:20 load 1 ok"}
+		got := s.history()
+		slices.Sort(got[:2]) // they ended at the same moment
+		if !slices.Equal(got, want) {
+			t.Errorf("history %q, want %q", got, want)
+		}
+	})
+}
+
+// Without a free place, or with its exclusive name in use, a run by hand waits for
+// its turn. It is in the queue once, whatever comes meanwhile.
+func TestRunNowQueued(t *testing.T) {
+	for name, test := range map[string]struct {
+		places    int
+		exclusive string
+	}{"max_running": {1, ""}, "exclusive": {3, "work.duckdb"}} {
+		t.Run(name, func(t *testing.T) {
+			runs := map[string][]fakeRun{"busy": {{takes: 30 * time.Second, state: metisrun.StateOK}}}
+			tasks := []Task{
+				everyTask("busy", time.Hour, test.exclusive, nil),
+				everyTask("later", 15*time.Second, test.exclusive, nil),
+				everyTask("load", 20*time.Second, test.exclusive, nil),
+			}
+			testWorkspaces(t, "2026-01-10 12:00:00", test.places, []testWorkspace{{tasks: tasks}}, runs, func(s *schedulerTest) {
+				s.wait(5500 * time.Millisecond)
+				s.out.take()
+				s.runNow("busy", nil)
+				s.wait(time.Second)
+				s.runNow("load", nil)
+				s.runNow("load", errBusy)
+				s.checkTasks("busy: running since 12:00:05, next 13:00:00", "later: waiting, next 12:00:15", "load: queued, next 12:00:20")
+				s.wait(31 * time.Second) // 12:00:37.5
+				s.checkOutput(`
+2026-01-10 12:00:05 busy: run now was requested
+2026-01-10 12:00:05 busy: started
+2026-01-10 12:00:06 load: run now was requested
+2026-01-10 12:00:35 busy: ok after 30s
+2026-01-10 12:00:35 load: started
+2026-01-10 12:00:36 load: ok after 1s, 1 planned run(s) skipped
+2026-01-10 12:00:36 later: started
+2026-01-10 12:00:37 later: ok after 1s, 1 planned run(s) skipped
+`)
+			})
+		})
+	}
+}
+
+// A run by hand takes the place of a waiting retry: it has all retries again, and
+// nothing starts when the old wait would have ended. The replaced run is not
+// reported as a failure, but the run by hand is when its last retry has failed.
+func TestRunNowReplacesWaitingRetry(t *testing.T) {
+	retry := &Retry{Count: 2, Delay: 20 * time.Second, MaxDelay: 20 * time.Second}
+	failed := fakeRun{takes: time.Second, state: metisrun.StateFailed}
+	runs := map[string][]fakeRun{"load": {failed, failed, failed, failed, failed}}
+	command := &fakeCommand{}
+	workspaces := []testWorkspace{{tasks: []Task{everyTask("load", 10*time.Minute, "", retry)}, onFailure: command.run}}
+	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+		s.wait(631500 * time.Millisecond) // the second retry would start at 12:10:42
+		s.out.take()
+		s.runNow("load", nil)
+		s.wait(35 * time.Second) // 12:11:06.5
+		s.checkOutput(`
+2026-01-10 12:10:31 load: run now was requested
+2026-01-10 12:10:31 load: started
+2026-01-10 12:10:32 load: failed after 1s (exit code 1), retry 1 of 2 in 20s, last line: report of load
+2026-01-10 12:10:52 load: started, retry 1 of 2
+2026-01-10 12:10:53 load: failed after 1s (exit code 1), retry 2 of 2 in 20s, last line: report of load
+`)
+		command.check(t)
+		s.wait(10 * time.Second)
+		s.checkOutput(`
+2026-01-10 12:11:13 load: started, retry 2 of 2
+2026-01-10 12:11:14 load: failed after 1s (exit code 1), next run at 2026-01-10 12:20:00, last line: report of load
+`)
+		command.check(t, "12:10:31 load 3 failed")
+	})
+}
+
+// A retry whose wait has just ended can already be in the queue. It becomes the run
+// by hand and is not a second one beside it.
+func TestRunNowReplacesQueuedRetry(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 5 * time.Second, MaxDelay: 5 * time.Second}
+	runs := map[string][]fakeRun{
+		"load":  {{takes: time.Second, state: metisrun.StateFailed}},
+		"other": {{takes: 30 * time.Second, state: metisrun.StateOK}},
+	}
+	tasks := []Task{everyTask("load", time.Minute, "work.duckdb", retry), everyTask("other", 62*time.Second, "work.duckdb", nil)}
+	testScheduler(t, "2026-01-10 12:00:00", tasks, runs, func(s *schedulerTest) {
+		s.wait(70500 * time.Millisecond)
+		s.out.take()
+		s.runNow("load", nil)
+		s.runNow("load", errBusy)
+		s.wait(25 * time.Second)
+		s.checkOutput(`
+2026-01-10 12:01:10 load: run now was requested
+2026-01-10 12:01:32 other: ok after 30s
+2026-01-10 12:01:32 load: started
+2026-01-10 12:01:33 load: ok after 1s
+`)
+	})
+}
+
+// At the very moment of a planned time the planned run starts, and only that one.
+func TestRunNowAtPlannedTime(t *testing.T) {
+	const times = 50
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", 10*time.Second, "", nil)}, nil, func(s *schedulerTest) {
+		for range times {
+			time.Sleep(10 * time.Second)
+			// Without synctest.Wait, so that the scheduler may not have seen the time yet.
+			if err := s.status.Workspaces()[0].RunNow("load"); !errors.Is(err, errBusy) {
+				t.Errorf("run now: %v, want %v", err, errBusy)
+			}
+		}
+		s.wait(1500 * time.Millisecond)
+		output := s.out.take()
+		if started := strings.Count(output, "load: started"); started != times || strings.Contains(output, "skipped") {
+			t.Errorf("%d starts, want %d and nothing skipped:\n%s", started, times, output)
+		}
+	})
+}
+
+// The clock of the server can reach a planned time before the scheduler looks at it.
+// That planned run is not skipped in favor of the one by hand.
+func TestRunNowPlannedTimeNotSeenYet(t *testing.T) {
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", 10*time.Second, "", nil)}, nil, func(s *schedulerTest) {
+		s.wait(9300 * time.Millisecond)
+		s.setClock(time.Second)
+		s.runNow("load", errBusy)
+		s.wait(1500 * time.Millisecond)
+		s.checkOutput(`
+2026-01-10 12:00:00 load: first run at 2026-01-10 12:00:10
+2026-01-10 12:00:10 load: started
+2026-01-10 12:00:11 load: ok after 1s
+`)
+	})
+}
+
+// Whoever asked sees the effect in the status as soon as the answer is there.
+func TestRunNowPublishedBeforeAnswer(t *testing.T) {
+	var tasks []Task
+	for i := range 200 {
+		tasks = append(tasks, everyTask(fmt.Sprintf("load%d", i), time.Hour, "", nil))
+	}
+	testScheduler(t, "2026-01-10 12:00:00", tasks, nil, func(s *schedulerTest) {
+		synctest.Wait()
+		for i, task := range tasks {
+			if err := s.status.Workspaces()[0].RunNow(task.Name); err != nil {
+				t.Fatal(err)
+			}
+			if phase := s.status.Workspaces()[0].Tasks[i].Phase; phase != PhaseRunning {
+				t.Fatalf("%s: phase %q after the answer, want %q", task.Name, phase, PhaseRunning)
+			}
+		}
+	})
+}
+
+// At the very moment at which a wait ends, either the retry or the run by hand
+// starts, and the other one does not follow.
+func TestRunNowAtEndOfRetryWait(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 9 * time.Second, MaxDelay: 9 * time.Second}
+	for range 50 {
+		runs := map[string][]fakeRun{"load": {{takes: time.Second, state: metisrun.StateFailed}}}
+		testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", time.Minute, "", retry)}, runs, func(s *schedulerTest) {
+			time.Sleep(70 * time.Second)
+			err := s.status.Workspaces()[0].RunNow("load")
+			s.wait(20 * time.Second)
+			want := []string{"12:01:00 load 1 failed", "12:01:10 load 1 ok"}
+			if errors.Is(err, errBusy) {
+				want[1] = "12:01:00 load 2 ok"
+			}
+			if got := s.history(); !slices.Equal(got, want) {
+				t.Errorf("run now: %v, history %q, want %q", err, got, want)
+			}
+		})
+	}
+}
+
+// However many people press the button at once, the task starts once.
+func TestRunNowParallel(t *testing.T) {
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", time.Hour, "", nil)}, nil, func(s *schedulerTest) {
+		synctest.Wait()
+		var accepted atomic.Int32
+		var requests sync.WaitGroup
+		for range 100 {
+			requests.Go(func() {
+				if err := s.status.Workspaces()[0].RunNow("load"); err == nil {
+					accepted.Add(1)
+				}
+			})
+		}
+		requests.Wait()
+		s.wait(1500 * time.Millisecond)
+		if got := s.history(); accepted.Load() != 1 || len(got) != 1 {
+			t.Errorf("%d requests accepted, history %q, want one each", accepted.Load(), got)
+		}
+	})
+}
+
+// From the stop on nothing starts, and every request gets an answer, also when it
+// comes together with the stop or after the end.
+func TestRunNowAtStop(t *testing.T) {
+	runs := map[string][]fakeRun{"busy": {{takes: time.Hour, state: metisrun.StateOK}}}
+	tasks := []Task{everyTask("busy", time.Hour, "", nil), everyTask("load", time.Hour, "", nil)}
+	testScheduler(t, "2026-01-10 12:00:00", tasks, runs, func(s *schedulerTest) {
+		s.runNow("busy", nil)
+		var requests sync.WaitGroup
+		for range 20 {
+			requests.Go(func() { _ = s.status.Workspaces()[0].RunNow("load") })
+		}
+		s.stop()
+		requests.Wait()
+		synctest.Wait()
+		s.out.take()
+		s.runNow("load", errStopping) // busy is still ending
+		<-s.done
+		s.runNow("load", errStopping)
+		if output := s.out.take(); strings.Contains(output, "load: started") || strings.Contains(output, "requested") {
+			t.Errorf("something started after the stop:\n%s", output)
+		}
+	})
+}
+
+// The scheduler can take a request at the moment of the stop, before it sees the stop.
+func TestRunNowTakenAtStop(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	task := &scheduledTask{Task: everyTask("load", time.Hour, "", nil), phase: PhaseWaiting}
+	s := &scheduler{tasks: []*scheduledTask{task}}
+	request := runRequest{task: "load", answer: make(chan error, 1)}
+	s.handleRunNow(ctx, request)
+	if err := <-request.answer; !errors.Is(err, errStopping) || task.phase != PhaseWaiting {
+		t.Errorf("%v, phase %q, want %v and a task that waits", err, task.phase, errStopping)
+	}
+}
+
 func TestSchedulerStopPromisesNoRetry(t *testing.T) {
 	var out bytes.Buffer
 	lines := newLineWriter(&out, time.Now, time.UTC)

@@ -1,11 +1,12 @@
 // Package screen serves the screen of metis-automation: a page with the state of
 // all tasks, which refreshes itself, and a page per task with its run history and
-// logs. It only shows, and only to a browser on the same machine.
+// logs. A person can start a task on it. It answers only a browser on the same machine.
 package screen
 
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/subtle"
 	_ "embed" // for page.html
 	"errors"
 	"fmt"
@@ -50,6 +51,9 @@ const (
 	pieceSize = 32 * 1024
 )
 
+// tokenHeader is the header in which the page sends back its token.
+const tokenHeader = "X-Metis-Automation-Token"
+
 // contentPolicy is the Content-Security-Policy of every response. The page adds
 // the nonce of its own style and script, so nothing else can run in it.
 const contentPolicy = "default-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -61,6 +65,8 @@ var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{
 	"clock":       clock,
 	"duration":    duration,
 	"resultClass": resultClass,
+	"busy":        busy,
+	"tokenHeader": func() string { return tokenHeader },
 }).Parse(pageSource))
 
 // errNotNamed says that neither the history nor the running run of a task has the
@@ -72,6 +78,13 @@ type page struct {
 	Nonce   string // of its style and script
 	Title   string
 	Content any
+}
+
+// taskTables is the content of the page of all tasks. The token is in it and not in
+// the page around it, so that an open page gets the new one after a restart.
+type taskTables struct {
+	Token      string
+	Workspaces []automation.WorkspaceState
 }
 
 // taskPage is the content of the page of one task.
@@ -128,11 +141,12 @@ func listen(port int) (net.Listener, error) {
 func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	routes := http.NewServeMux()
 	disks := &workspaceDisks{}
+	token := rand.Text()
 	routes.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		renderPage(w, http.StatusOK, "page", "metis-automation", workspaces())
+		renderPage(w, http.StatusOK, "page", "metis-automation", taskTables{token, workspaces()})
 	})
 	routes.HandleFunc("GET /tasks", func(w http.ResponseWriter, _ *http.Request) {
-		render(w, http.StatusOK, "tasks", workspaces())
+		render(w, http.StatusOK, "tasks", taskTables{token, workspaces()})
 	})
 	// The names are in the query, because a task name can have any character. In a
 	// path, one like "../x" would lead to another address.
@@ -144,12 +158,17 @@ func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 		query := r.URL.Query()
 		serveLog(w, disks, workspaces(), query.Get("workspace"), query.Get("task"), query.Get("file"))
 	})
-	return guard(routes)
+	routes.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		runNow(w, workspaces(), query.Get("workspace"), query.Get("name"))
+	})
+	return guard(routes, token)
 }
 
-// guard refuses requests for another host and sets the headers of every response.
-// It is around all routes, so that one added later is covered too.
-func guard(routes http.Handler) http.Handler {
+// guard refuses requests for another host and changing requests that do not come
+// from the page, and sets the headers of every response. It is around all routes, so
+// that one added later is covered too. A route for GET must not change anything.
+func guard(routes http.Handler, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := w.Header()
 		header.Set("Content-Security-Policy", contentPolicy)
@@ -163,8 +182,28 @@ func guard(routes http.Handler) http.Handler {
 			http.Error(w, "metis-automation: open the page as http://127.0.0.1:<port>/ or http://localhost:<port>/", http.StatusForbidden)
 			return
 		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if err := checkChange(r, token); err != nil {
+				http.Error(w, "metis-automation: "+err.Error(), http.StatusForbidden)
+				return
+			}
+		}
 		routes.ServeHTTP(w, r)
 	})
+}
+
+// checkChange returns why a changing request does not come from the page. Another
+// web page in the same browser can send one, but the browser then names that page as
+// its origin, and the page cannot read the token.
+func checkChange(r *http.Request, token string) error {
+	// The host is that of the browser, so this also fits behind an SSH tunnel.
+	if r.Header.Get("Origin") != "http://"+r.Host {
+		return errors.New("refused, the request does not come from the page of metis-automation")
+	}
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get(tokenHeader)), []byte(token)) != 1 {
+		return errors.New("refused, the token of the page is missing or from an earlier start of metis-automation; try again")
+	}
+	return nil
 }
 
 // isLoopbackHost reports whether a Host header names this machine. The port does
@@ -179,6 +218,20 @@ func isLoopbackHost(hostport string) bool {
 		return true
 	}
 	return false
+}
+
+// runNow starts a task. The answer is empty or says why it was not started.
+func runNow(w http.ResponseWriter, workspaces []automation.WorkspaceState, workspace, name string) {
+	ws, task, problem := findTask(workspaces, workspace, name)
+	if problem != "" {
+		http.Error(w, problem, http.StatusNotFound)
+		return
+	}
+	if err := ws.RunNow(task.Name); err != nil {
+		http.Error(w, fmt.Sprintf("%s was not started: %v", task.Name, err), http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // serveTask answers with the page of a task.
@@ -424,6 +477,11 @@ func duration(start time.Time, took time.Duration, result metisrun.State) string
 		return "unknown"
 	}
 	return took.Round(time.Millisecond).String()
+}
+
+// busy reports whether a task in this phase cannot be started.
+func busy(phase automation.Phase) bool {
+	return phase == automation.PhaseRunning || phase == automation.PhaseQueued
 }
 
 // resultClass returns the CSS class for the color of a result.

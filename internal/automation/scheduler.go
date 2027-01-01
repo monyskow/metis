@@ -2,10 +2,12 @@ package automation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +42,11 @@ const (
 // runLine is the first line of a run that has a log, see "Stable interface" in
 // docs/architecture.md. Lines of a script start with its name instead.
 var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6}(?:-\d+)?) in `)
+
+var (
+	errBusy     = errors.New("the task is already running or queued")
+	errStopping = errors.New("metis-automation is stopping and starts nothing any more")
+)
 
 // RunWorkspace runs the tasks of a workspace at their planned times with the
 // given metis program until ctx is cancelled. It then stops the running tasks
@@ -124,7 +131,8 @@ func runWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 
 // scheduler decides when the tasks of one workspace are due, and starts them when
 // its queue gives them a place. All its state belongs to the goroutine of
-// runTasks; the runs only send to named and ended, and others read what is in published.
+// runTasks; the runs only send to named and ended, and others read what is in
+// published and send requests to it.
 type scheduler struct {
 	run func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error)
 	// now is the clock of the server, which can be set at any moment. Waits
@@ -174,7 +182,8 @@ type scheduledTask struct {
 	// the time at which the task was planned from scratch.
 	plannedFrom time.Time
 	next        time.Time
-	// planned is the planned time of the current or last run and its retries.
+	// planned is the planned time of the current or last run and its retries, or
+	// the time at which a person asked for it.
 	planned time.Time
 	// retry is the number of the current or waiting retry, 0 for a planned run.
 	retry   int
@@ -197,6 +206,12 @@ type scheduledTask struct {
 	// failureReported is true from the start of the failure command until a run
 	// is ok.
 	failureReported bool
+}
+
+// runRequest asks the scheduler to run a task now.
+type runRequest struct {
+	task   string
+	answer chan error // with room for one, so that the scheduler never waits
 }
 
 // namedRun is what a run reports when metis run has printed its id.
@@ -249,6 +264,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 			s.addEarlierRuns(earlier)
 		case run := <-s.named:
 			run.addLog()
+		case request := <-s.published.runRequests:
+			s.handleRunNow(ctx, request)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -257,6 +274,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		}
 		timer.Stop()
 	}
+	close(s.published.stopped)
 	s.queue.leave()
 	s.publish()
 	if s.running > 0 {
@@ -363,6 +381,46 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 		task.planned, task.retry = task.plannedFrom, 0
 		s.enqueue(task)
 	}
+}
+
+// handleRunNow answers a request when the state with its effect is published, so
+// that whoever asked sees it.
+func (s *scheduler) handleRunNow(ctx context.Context, request runRequest) {
+	if ctx.Err() != nil {
+		request.answer <- errStopping
+		return
+	}
+	// A planned time that has come at the same moment goes first. Otherwise it
+	// would be counted as skipped.
+	s.queueDue()
+	err := s.runNow(request.task)
+	s.startReady(ctx)
+	s.publish()
+	request.answer <- err
+}
+
+// runNow queues a task before its planned time, with all its retries. It replaces
+// a retry that has not started yet, like queuePlanned, but that is no failure to
+// report: a person takes care of the task, and its new retries are still to come.
+// The plan of the task stays as it is.
+func (s *scheduler) runNow(name string) error {
+	i := slices.IndexFunc(s.tasks, func(task *scheduledTask) bool { return task.Name == name })
+	if i < 0 {
+		return fmt.Errorf("there is no task %q", name)
+	}
+	task := s.tasks[i]
+	retryQueued := task.phase == PhaseQueued && task.retry > 0
+	if task.phase == PhaseRunning || task.phase == PhaseQueued && !retryQueued {
+		return errBusy
+	}
+	// Not the last planned time: a run is known by its planned time and attempt,
+	// see isRecorded.
+	task.planned, task.retry = s.now().Round(0).In(s.zone), 0
+	s.print(task, "run now was requested")
+	if !retryQueued {
+		s.enqueue(task)
+	}
+	return nil
 }
 
 func (s *scheduler) enqueue(task *scheduledTask) {

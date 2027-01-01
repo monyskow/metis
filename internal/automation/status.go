@@ -18,7 +18,8 @@ import (
 // read. The scheduler of each workspace publishes a copy of its state whenever
 // something has changed, and a reader takes the last copy. Neither ever waits for
 // the other, so a slow reader cannot delay a task, and a disk that hangs cannot
-// delay a reader.
+// delay a reader. WorkspaceState.RunNow is the only way from a reader to a
+// scheduler.
 type Status struct {
 	workspaces []*publishedState // in the order of automation.toml
 }
@@ -40,6 +41,12 @@ type WorkspaceState struct {
 	HistoryErr error
 	// Tasks are sorted by name. There are none until Started.
 	Tasks []TaskState
+	// RunNow starts a task at once, or queues it when it has to wait for a place,
+	// with all its retries. It replaces a waiting retry, and the planned times stay.
+	// A task that is running or queued is an error and is not started again, and so
+	// is any task during a stop. When RunNow returns, Status has the new state. It
+	// can be called from any goroutine, and is nil until Started.
+	RunNow func(task string) error
 }
 
 // TaskState is the state of a task at one moment.
@@ -69,10 +76,12 @@ type TaskState struct {
 	Missed bool
 }
 
-// publishedState holds the last published state of one workspace. What it points
-// to is never changed, only replaced.
+// publishedState holds the last published state of one workspace, and takes the
+// requests to its scheduler. What state points to is never changed, only replaced.
 type publishedState struct {
-	state atomic.Pointer[WorkspaceState]
+	state       atomic.Pointer[WorkspaceState]
+	runRequests chan runRequest
+	stopped     chan struct{} // closed when nobody reads runRequests any more
 }
 
 // NewStatus returns the status for RunWorkspaces with the same config. No
@@ -112,7 +121,7 @@ func (s *Status) workspace(name string) *publishedState {
 }
 
 func newPublishedState(name string) *publishedState {
-	published := &publishedState{}
+	published := &publishedState{runRequests: make(chan runRequest), stopped: make(chan struct{})}
 	published.state.Store(&WorkspaceState{Name: name})
 	return published
 }
@@ -127,7 +136,19 @@ func (p *publishedState) notStarted(err error) {
 // any more.
 func (p *publishedState) started(tasks []TaskState, historyErr error) {
 	before := p.state.Load()
-	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Started: true, HistoryErr: historyErr, Tasks: tasks})
+	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Started: true, HistoryErr: historyErr, Tasks: tasks, RunNow: p.runNow})
+}
+
+// runNow is WorkspaceState.RunNow. The scheduler waits for no disk, so it answers
+// at once.
+func (p *publishedState) runNow(task string) error {
+	request := runRequest{task: task, answer: make(chan error, 1)}
+	select {
+	case p.runRequests <- request:
+		return <-request.answer
+	case <-p.stopped:
+		return errStopping
+	}
 }
 
 // earlierRuns is what the history says about the time before the start.
