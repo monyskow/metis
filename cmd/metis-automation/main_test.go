@@ -887,3 +887,37 @@ func TestRunOutputGone(t *testing.T) {
 	process.running = filepath.Join(dir, "shop", "running")
 	process.checkStopped(t)
 }
+
+// After CTRL+C in "... | tee log" tee is gone and the next line cannot be
+// written. More signals must still not end the program before its slow task.
+func TestRunSignalsAfterOutputGone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no signals to send")
+	}
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if signal.Ignored(sig) {
+			t.Skipf("the tests run with %s ignored, as under nohup", sig)
+		}
+	}
+	t.Parallel()
+	process := startAutomation(t)
+	process.waitForNote(t)
+	workspace := filepath.Join(process.dir, "shop")
+	if err := os.WriteFile(filepath.Join(workspace, "slow"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := process.output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range []os.Signal{os.Interrupt, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		if err := process.cmd.Process.Signal(sig); err != nil {
+			t.Fatalf("%s: %v", sig, err)
+		}
+		time.Sleep(500 * time.Millisecond) // for the line that fails, and less than slowStop in total
+	}
+	process.checkStopped(t)
+	entries, err := automation.ReadHistory(workspace)
+	if err != nil || len(entries) != 1 || entries[0].Result != metisrun.StateStopped {
+		t.Errorf("history %+v, %v, want one stopped run", entries, err)
+	}
+}

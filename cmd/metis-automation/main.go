@@ -76,7 +76,11 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 	// The signals stay caught until the tasks have ended: a second CTRL+C that
 	// ended this process would leave them running on macOS and Linux.
-	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
+	signalled, uncatch := signal.NotifyContext(context.Background(), stopSignals()...)
+	defer uncatch()
+	// The writer below gets a stop of its own, because uncatch would also give the
+	// signals their default effect back while the tasks are still ending.
+	ctx, stop := context.WithCancel(signalled)
 	defer stop()
 	// Caught and dropped, because on Linux it also comes when a browser closes its
 	// connection too early. Without this it would end the process when stdout is
