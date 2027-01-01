@@ -1368,7 +1368,8 @@ checking its two files (#176), running the tasks of a workspace (#184),
 keeping their run history (#188), noting each running run (#192), deleting
 old logs (#189), locking the workspace (#190), ending the runs that a killed
 metis-automation left (#198), running several workspaces (#202), limiting the
-tasks that run at once (#203) and running a command when a task fails (#204).
+tasks that run at once (#203), running a command when a task fails (#204) and
+the state of all tasks for other code in the process (#211).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1378,7 +1379,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
 
 ### metis-automation check
@@ -1557,6 +1558,57 @@ When anything goes wrong, a line says so, with the last line the command printed
 2026-12-24 20:34:09 shop: load: warning: failure command: failed after 1.204s (exit code 1), last line: message not sent: Unable to connect to the remote server
 ```
 
+#### Reading the state of the tasks
+
+`Status` in `status.go` is for code in the same process that shows the tasks, such as
+the planned screen. Nothing reads it yet. The caller makes it with
+`NewStatus(config)` and gives it to `RunWorkspaces`. `Workspaces()` can then be
+called at any time from any goroutine, also before the start and after the end.
+
+- The loop of a workspace publishes a new copy of its state before each wait, and
+  after each run that ends during a stop. It replaces an atomic pointer, and a reader
+  loads that pointer and copies what it finds. So neither waits for the other, and a
+  disk that hangs or a slow reader delays nothing.
+- The tasks of one workspace are all from the same moment. Two workspaces are not,
+  because each has its own loop.
+
+A workspace (`WorkspaceState`) is in one of three situations:
+
+| `Started` | `Err` | Meaning |
+|---|---|---|
+| false | none | it is being opened or cleaned up, or its disk hangs |
+| false | the reason | it cannot start, for example `taken: ...` or the errors of `tasks.toml` |
+| true | none | `Tasks` has all its tasks |
+
+What a task (`TaskState`) has:
+
+| Field | Meaning |
+|---|---|
+| `Phase` | `waiting`, `queued`, `running` or `waiting for a retry`. A retry that the next planned run will replace is not waited for, so the phase is `waiting` |
+| `RunningSince` | the start of the run that is going on |
+| `LastStart`, `LastDuration`, `LastResult` | the last run that has ended. The results are those of the history |
+| `Next` | the next planned start, without retries |
+| `Skipped` | the planned runs skipped since the start of metis-automation. The count in a result line is only that since the last result |
+| `Missed` | a planned time passed while metis-automation was down. It is false again when a run starts |
+
+- After a start the last runs come from `history.jsonl`. It is read in the background,
+  and before the first [deletion of old runs](#deletion-of-old-runs), which can remove
+  the entry. Until it is read, a task has no last run. A run that has ended since the
+  start is not replaced. When the history cannot be read, `HistoryErr` says why.
+- An entry that starts after the start of metis-automation is ignored. It was written
+  while the clock of the server was ahead, and would hide all later runs.
+- A run is missed when the first planned time after the end of the last run is not
+  after the start of metis-automation. This uses the `tasks.toml` of today. A planned
+  time that passed during the last run was skipped, not missed. For a `cut off` run the
+  time after its start counts, because its end is not known. For the same reason it
+  has no duration.
+- The plan of an earlier metis-automation is not stored. With `every`, `Missed` counts on
+  from the last run, although each start plans again from its own time. So it can be
+  true too early: with `every = "1h"`, a last run at 10:00 and a restart at 10:30, the next
+  run is planned for 11:30. After another restart at 11:10 the run of 11:00 counts as missed.
+- A task without an entry in the history has no last run and is never missed. That is
+  also so when its last entry was deleted at an earlier start.
+
 ### State in .automation/
 
 `metis-automation run` keeps its state in `<workspace>/.automation/`. The folder
@@ -1627,7 +1679,7 @@ error: workspace "shop": taken: a metis-automation already runs the tasks of /sr
 `metis-automation run` deletes the log, the report and the history entry of a run
 when its `end` is longer ago than `keep_successful_logs` (result `ok`) or
 `keep_other_logs` (every other result, also `cut off`) of `automation.toml`. It does so right
-after the start and then every hour, in a goroutine of its own. So a file can stay
+after the start, when the last runs have been read from the history, and then every hour, in a goroutine of its own. So a file can stay
 up to an hour longer.
 
 - Only files that the history names are deleted, and only when the name is one

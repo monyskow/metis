@@ -37,7 +37,10 @@ type StartFailure struct {
 // A workspace that cannot start is a warning on out, and the others run. Only
 // when none can start, RunWorkspaces returns at once with all the reasons, in
 // the order of workspaces.
-func RunWorkspaces(ctx context.Context, metis string, config *Config, out io.Writer) []StartFailure {
+//
+// Other goroutines can read the state of all tasks from status, which comes from
+// NewStatus with the same config.
+func RunWorkspaces(ctx context.Context, metis string, config *Config, status *Status, out io.Writer) []StartFailure {
 	workspaces := config.Workspaces
 	limit := NewRunLimit(config.MaxRunning)
 	out = &lockedWriter{target: out}
@@ -60,9 +63,9 @@ func RunWorkspaces(ctx context.Context, metis string, config *Config, out io.Wri
 
 	var running sync.WaitGroup
 	var locks []*WorkspaceLock
-	failures := startOpened(ctx, workspaces, opened, out, func(open openedWorkspace) {
+	failures := startOpened(ctx, workspaces, opened, status, out, func(open openedWorkspace) {
 		locks = append(locks, open.lock)
-		running.Go(func() { RunWorkspace(ctx, metis, open.ws, open.tasks, limit, out) })
+		running.Go(func() { runWorkspace(ctx, metis, open.ws, open.tasks, limit, status.workspace(open.ws.Name), out) })
 	})
 	running.Wait()
 	// Not earlier for a workspace that ends first: when its disk is slow, a change
@@ -101,10 +104,10 @@ func unlockAll(locks []*WorkspaceLock) {
 	}
 }
 
-// startOpened calls start for each workspace as soon as it is open, and prints
-// a warning for each that cannot start. It returns when there is nothing left to
+// startOpened calls start for each workspace as soon as it is open. One that
+// cannot start gets its reason in status and a warning on out. It returns when there is nothing left to
 // open or ctx is cancelled. The result is empty unless all workspaces failed.
-func startOpened(ctx context.Context, workspaces []Workspace, opened <-chan openedWorkspace, out io.Writer, start func(open openedWorkspace)) []StartFailure {
+func startOpened(ctx context.Context, workspaces []Workspace, opened <-chan openedWorkspace, status *Status, out io.Writer, start func(open openedWorkspace)) []StartFailure {
 	lines := newLineWriter(out, time.Now, time.Local)
 	defer lines.close()
 	slow := time.NewTimer(openWarningDelay)
@@ -127,6 +130,7 @@ func startOpened(ctx context.Context, workspaces []Workspace, opened <-chan open
 		case open := <-opened:
 			delete(waitingFor, open.ws.Name)
 			if open.err != nil {
+				status.workspace(open.ws.Name).notStarted(open.err)
 				failures = append(failures, StartFailure{Workspace: open.ws.Name, Err: open.err})
 			} else {
 				start(open)

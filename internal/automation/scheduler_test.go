@@ -75,6 +75,8 @@ type schedulerTest struct {
 	stop      context.CancelFunc
 	done      chan struct{} // closed when all schedulers have returned
 	clockMove atomic.Int64  // how far the clock of the server was set, in nanoseconds
+	status    *Status
+	earlier   chan earlierRuns // gives the schedulers the history from before the start
 
 	mu          sync.Mutex
 	recorded    []recordedRun
@@ -121,13 +123,15 @@ func testWorkspaces(t *testing.T, clock string, maxRunning int, workspaces []tes
 	synctest.Test(t, func(t *testing.T) {
 		begin := time.Now()
 		ctx, stop := context.WithCancel(t.Context())
-		s := &schedulerTest{t: t, stop: stop, done: make(chan struct{}), runs: runs, maxRunning: maxRunning}
+		s := &schedulerTest{t: t, stop: stop, done: make(chan struct{}), runs: runs, maxRunning: maxRunning, status: &Status{}, earlier: make(chan earlierRuns)}
 		now := func() time.Time {
 			return clockStart.Add(time.Since(begin) + time.Duration(s.clockMove.Load()))
 		}
 		limit := NewRunLimit(maxRunning)
 		var running sync.WaitGroup
 		for _, ws := range workspaces {
+			published := newPublishedState(ws.name)
+			s.status.workspaces = append(s.status.workspaces, published)
 			run := func(ctx context.Context, task Task, _ *runNote, output io.Writer) (metisrun.Result, error) {
 				return s.run(ctx, activeRun{ws.name, task}, output)
 			}
@@ -141,7 +145,7 @@ func testWorkspaces(t *testing.T, clock string, maxRunning int, workspaces []tes
 				if ws.onFailure != nil {
 					failures = newFailureReporter(func(failed recordedRun) error { return ws.onFailure(ctx, failed) })
 				}
-				scheduler := &scheduler{failures: failures, run: run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), queue: limit.join(), ended: make(chan endedRun)}
+				scheduler := &scheduler{failures: failures, run: run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), queue: limit.join(), ended: make(chan endedRun), published: published, earlier: s.earlier}
 				scheduler.runTasks(ctx, ws.tasks)
 			})
 		}
@@ -769,7 +773,7 @@ func TestRunWorkspacesLimit(t *testing.T) {
 	defer stop()
 	var out safeBuffer
 	ended := make(chan []StartFailure, 1)
-	go func() { ended <- RunWorkspaces(ctx, os.Args[0], read, &out) }()
+	go func() { ended <- RunWorkspaces(ctx, os.Args[0], read, NewStatus(read), &out) }()
 	var entries []HistoryEntry
 	waitUntil(t, "run of every workspace in the history", func() bool {
 		entries = nil
@@ -803,8 +807,8 @@ func TestSchedulerStopPromisesNoRetry(t *testing.T) {
 	s.finish(endedRun{task: task, result: metisrun.Result{State: metisrun.StateFailed}}, true)
 	s.history.close(lines.print)
 	lines.close()
-	if strings.Contains(out.String(), "retry") || task.phase != phaseIdle {
-		t.Errorf("phase %d, output %q, want no retry", task.phase, out.String())
+	if strings.Contains(out.String(), "retry") || task.phase != PhaseWaiting {
+		t.Errorf("phase %q, output %q, want no retry", task.phase, out.String())
 	}
 }
 

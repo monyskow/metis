@@ -138,7 +138,7 @@ func runWorkspaces(ctx context.Context, dir string, stdout, stderr io.Writer) bo
 		printErrors(stderr, "", err)
 		return false
 	}
-	failures := automation.RunWorkspaces(ctx, metis, config, stdout)
+	failures := automation.RunWorkspaces(ctx, metis, config, automation.NewStatus(config), stdout)
 	for _, failure := range failures {
 		printErrors(stderr, workspaceLabel(failure.Workspace), failure.Err)
 	}
