@@ -1,0 +1,108 @@
+{{define "page"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>metis-automation</title>
+<style nonce="{{.Nonce}}">
+:root {
+  color-scheme: light dark;
+  --muted: light-dark(#5f6368, #a0a4a8);
+  --line: light-dark(#d9dce0, #3c4043);
+  --good: light-dark(#137333, #81c995);
+  --bad: light-dark(#b3261e, #f2b8b5);
+}
+body { font: 15px/1.5 system-ui, sans-serif; max-width: 75rem; margin: 0 auto; padding: 1.5rem; }
+h1 { font-size: 1.4rem; margin: 0; }
+h2 { font-size: 1.1rem; margin: 2rem 0 0.5rem; }
+p { margin: 0.25rem 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border-bottom: 1px solid var(--line); padding: 0.4rem 1rem 0.4rem 0; text-align: left; vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+td { font-variant-numeric: tabular-nums; }
+.note, .neutral { color: var(--muted); }
+.good { color: var(--good); }
+.bad { color: var(--bad); }
+.detail { display: block; }
+.reason { overflow-wrap: anywhere; white-space: pre-line; }
+#no-answer { border: 1px solid; border-radius: 4px; margin: 1rem 0; padding: 0.5rem 1rem; }
+.outdated { opacity: 0.5; }
+</style>
+</head>
+<body>
+<h1>metis-automation</h1>
+<p class="note">All times are the local time of the server.</p>
+<p id="no-answer" class="bad" role="alert" hidden></p>
+<main id="tasks">{{template "tasks" .Workspaces}}</main>
+<script nonce="{{.Nonce}}">
+"use strict";
+const refreshInterval = 2000; // milliseconds, from an answer to the next request
+const answerLimit = 5000;
+const tasks = document.getElementById("tasks");
+const noAnswer = document.getElementById("no-answer");
+let shownTasks = "";
+let lastAnswer = new Date();
+
+function showAnswered(answered) {
+  // Only on a change, because a screen reader reads the text again each time.
+  if (noAnswer.hidden === answered) return;
+  noAnswer.textContent = answered ? "" :
+    "metis-automation does not answer. The page shows the state at " + lastAnswer.toLocaleTimeString() + " (time of this browser).";
+  noAnswer.hidden = answered;
+  tasks.classList.toggle("outdated", !answered);
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/tasks", { signal: AbortSignal.timeout(answerLimit) });
+    if (!response.ok) throw new Error(response.statusText);
+    const newTasks = await response.text();
+    // Without a change the page stays as it is, so that selected text stays selected.
+    if (newTasks !== shownTasks) {
+      tasks.innerHTML = newTasks; // the server has escaped every name and reason
+      shownTasks = newTasks;
+    }
+    lastAnswer = new Date();
+    showAnswered(true);
+  } catch {
+    showAnswered(false);
+  }
+  setTimeout(refresh, refreshInterval);
+}
+setTimeout(refresh, refreshInterval);
+</script>
+</body>
+</html>
+{{end}}
+
+{{define "tasks"}}{{range .}}
+<section>
+<h2>{{.Name}}</h2>
+{{- if .Err}}
+<p class="reason bad">Not started: {{.Err}}</p>
+{{- else if not .Started}}
+<p class="note">Not started yet: the workspace is being opened, or its disk does not answer.</p>
+{{- else}}
+{{- if .HistoryErr}}
+<p class="reason bad">The run history cannot be read, so the last runs before the start are not known: {{.HistoryErr}}</p>
+{{- end}}
+<table>
+<thead><tr><th>Task</th><th>State</th><th>Last start</th><th>Last duration</th><th>Next start</th><th title="since the start of metis-automation">Skipped runs</th></tr></thead>
+<tbody>
+{{- range .Tasks}}
+<tr>
+<td>{{.Name}}</td>
+<td>{{.Phase}}{{if not .RunningSince.IsZero}} since {{clock .RunningSince}}{{end}}
+{{- if .LastResult}}<span class="detail {{resultClass .LastResult}}">last run: {{.LastResult}}</span>{{end}}
+{{- if .Missed}}<span class="detail bad">a planned run was missed</span>{{end}}</td>
+<td>{{clock .LastStart}}</td>
+<td>{{lastDuration .}}</td>
+<td>{{clock .Next}}</td>
+<td>{{.Skipped}}</td>
+</tr>
+{{- end}}
+</tbody>
+</table>
+{{- end}}
+</section>
+{{end}}{{end}}
