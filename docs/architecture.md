@@ -1370,7 +1370,8 @@ old logs (#189), locking the workspace (#190), ending the runs that a killed
 metis-automation left (#198), running several workspaces (#202), limiting the
 tasks that run at once (#203), running a command when a task fails (#204),
 the state of all tasks for other code in the process (#211), the page that
-shows it (#212) and a page per task with its run history and logs (#213).
+shows it (#212), a page per task with its run history and logs (#213) and the button
+that runs a task now (#214).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1382,7 +1383,7 @@ metis-automation run   [-dir <automation folder>]
 |---|---|
 | `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
-| `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, see [Screen](#screen) |
+| `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, and takes "run now" from a person, see [Screen](#screen) |
 
 ### metis-automation check
 
@@ -1472,6 +1473,29 @@ Each run is a goroutine that reports back when it has ended.
   1000 lines per workspace wait. More are dropped, and a line in their place says
   how many. At a stop the program waits at most 2 seconds for the output. After a blocked output
   the lines of different workspaces can be out of order, the time in them is right.
+
+#### Run now
+
+`WorkspaceState.RunNow` starts a task before its planned time, for the button on the
+[screen](#screen). The request goes over a channel to the loop of the workspace, which
+handles it between two other events. So it never meets a planned start, a retry or the
+end of a run halfway. The caller gets its answer when the new state is published.
+
+- The task goes into the queue like a planned run, see
+  [Limit of running tasks](#limit-of-running-tasks). With a free place it starts at once.
+- A task that is running or already in the queue is refused and not started again. A
+  planned time at the very moment of the request goes first, and the request is refused.
+- A waiting retry ends, and the run by hand starts as attempt 1 with all retries of the
+  task. So does a retry that is already in the queue. It keeps its turn there.
+- The failure command does not run for the retry that was replaced, unlike when a planned
+  run replaces it: a person already takes care of the task. It runs when the last retry of the
+  run by hand has failed.
+- The planned times stay. One that comes while the run by hand is going on or in the queue
+  is skipped and counted, and the next planned run replaces its waiting retry.
+- The `planned` time of such a run, in the history and for the failure command, is the
+  moment of the request. Nothing else tells it from a planned run. A line says
+  `load: run now was requested`.
+- From the moment of a stop every request is refused.
 
 #### Several workspaces
 
@@ -1584,7 +1608,8 @@ A workspace (`WorkspaceState`) is in one of three situations:
 | false | the reason | it cannot start, for example `taken: ...` or the errors of `tasks.toml` |
 | true | none | `Tasks` has all its tasks |
 
-`Path` is the folder of the workspace, for `ReadHistory` and `OpenRunLog`.
+`Path` is the folder of the workspace, for `ReadHistory` and `OpenRunLog`. `RunNow`
+starts a task, see [Run now](#run-now). It is nil until `Started`.
 
 What a task (`TaskState`) has:
 
@@ -1613,6 +1638,8 @@ What a task (`TaskState`) has:
   from the last run, although each start plans again from its own time. So it can be
   true too early: with `every = "1h"`, a last run at 10:00 and a restart at 10:30, the next
   run is planned for 11:30. After another restart at 11:10 the run of 11:00 counts as missed.
+  After a run by hand it counts on from the moment of the request, so a run missed soon
+  after that can go unnoticed.
 - A task without an entry in the history has no last run and is never missed. That is
   also so when its last entry was deleted at an earlier start.
 
@@ -1638,9 +1665,10 @@ would then lose its local clients.
 | `/tasks` | only the part with the tables, for the refresh |
 | `/task?workspace=<name>&name=<task>` | the page of one task, see [Page of a task](#page-of-a-task) |
 | `/log?workspace=<name>&task=<task>&file=<log>` | the text of one log, see [Logs on the screen](#logs-on-the-screen) |
+| `POST /run?workspace=<name>&name=<task>` | starts the task, see [Run now](#run-now): 204, or a reason as text with 404 (no such task, or its workspace has not started) or 409 (the task is running or queued, or metis-automation is stopping) |
 
 - Each workspace has a heading and a table with the columns task, state, last start,
-  last duration, next start and skipped runs. One that did not start has the reason
+  last duration, next start, skipped runs and action. One that did not start has the reason
   instead of the table. The values are those of
   [Reading the state of the tasks](#reading-the-state-of-the-tasks). The name of a task
   is a link to its page.
@@ -1651,16 +1679,42 @@ would then lose its local clients.
   they have changed. When there is no answer, an error or nothing for 5 seconds, the
   page says that metis-automation does not answer and how old the tables are, and greys
   them out. It goes on asking, so it recovers by itself after a restart.
-- Nothing on the page changes anything, and only `GET` and `HEAD` are answered.
+- The action of a task is the button "Run now". It is disabled while the task is running or
+  queued. The page refreshes right after the answer, and a refusal is shown above the tables.
+  A refresh keeps the focus on a button, and waits while a button is held down. Otherwise
+  the click would be lost. The answer of an older refresh never replaces that of a newer one.
+- `/run` is the only path that changes something, see
+  [Check of changing requests](#check-of-changing-requests). The others answer only `GET`
+  and `HEAD`.
 - `guard` is around all routes. It answers 403 to a `Host` other than `127.0.0.1`,
   `localhost` or `[::1]`, on any port, as `metis serve` does (see
   [Security model](#security-model)), and sets the headers that keep other web pages
   from reading or framing the page.
-- There is no login and no token: every person logged in to the server can read the
-  names, the times, the reasons and the logs. Names and reasons are escaped by `html/template`,
+- There is no login: every person logged in to the server can read the
+  names, the times, the reasons and the logs, and run a task. Names and reasons are escaped by `html/template`,
   and the Content-Security-Policy runs only the script with the nonce of the response.
 - When the screen ends by itself, a `warning:` line on stderr says so and the tasks run
   on.
+
+##### Check of changing requests
+
+A web page from another site, open in the same browser, can send requests to the screen
+too. So `guard` refuses every request other than `GET` and `HEAD` with 403 unless both of this
+is so (`checkChange`):
+
+1. `Origin` is the address of the page itself, `http://` and the `Host` of the request.
+   Browsers send it with every such request, and a page cannot change it.
+2. The header `X-Metis-Automation-Token` has the token of this start. Another page cannot
+   read it, and the browser does not even send the request with this header without a
+   permission that the screen never gives.
+
+- The check comes before the routes, so a path that is added later has it too. A new
+  change must not be a `GET`.
+- The token is random and new at each start. It is sent with the tables and not with the
+  page around them, so a page that is still open after a restart gets the new one with its
+  next refresh.
+- The check is not a login. A program on the same machine can read the token from the page
+  and send any `Origin`.
 
 ##### Page of a task
 
@@ -1730,7 +1784,7 @@ A line of the history, here on several lines:
  "log":"logs/run-20261224-203344.log","report":"logs/run-20261224-203344.json"}
 ```
 
-- `attempt` is 1 for the planned run and one more for each retry. A retry keeps
+- `attempt` is 1 for the planned run, or a run by hand, and one more for each retry. A retry keeps
   the `planned` time of the run that failed.
 - `result` is `ok`, `failed`, `timed out`, `stopped` or `cut off`. A `metis run`
   that could not be started is `failed`, with the same start and end. `cut off` is

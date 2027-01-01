@@ -73,7 +73,7 @@ func TestTasksByWorkspace(t *testing.T) {
 		t.Fatalf("code %d: %s", response.Code, response.Body)
 	}
 	sections := strings.Split(response.Body.String(), "<section>")[1:]
-	header := []string{"Task", "State", "Last start", "Last duration", "Next start", "Skipped runs"}
+	header := []string{"Task", "State", "Last start", "Last duration", "Next start", "Skipped runs", "Action"}
 	want := []struct {
 		name string
 		text string
@@ -81,14 +81,14 @@ func TestTasksByWorkspace(t *testing.T) {
 	}{
 		{"shop", "", [][]string{
 			header,
-			{"first", "waiting", "-", "-", "2026-12-24 21:00:00", "0"},
-			{"load", "running since 2026-12-24 20:00:00|last run: timed out", "2026-12-24 19:59:00", "17.157s", "2026-12-24 20:01:00", "3"},
+			{"first", "waiting", "-", "-", "2026-12-24 21:00:00", "0", "Run now"},
+			{"load", "running since 2026-12-24 20:00:00|last run: timed out", "2026-12-24 19:59:00", "17.157s", "2026-12-24 20:01:00", "3", "Run now"},
 		}},
 		{"gone", "Not started: the folder is gone", nil},
 		{"slow", "Not started yet", nil},
 		{"erp", "history.jsonl: no access", [][]string{
 			header,
-			{"cut", "waiting|last run: cut off||a planned run was missed", "2026-12-24 20:00:00", "unknown", "2026-12-24 20:00:00", "0"},
+			{"cut", "waiting|last run: cut off||a planned run was missed", "2026-12-24 20:00:00", "unknown", "2026-12-24 20:00:00", "0", "Run now"},
 		}},
 	}
 	if len(sections) != len(want) {
@@ -147,9 +147,152 @@ func TestForeignHostRefused(t *testing.T) {
 	}
 }
 
+// runScreen is a screen whose workspace "shop" has the tasks given and notes which
+// of them are started.
+type runScreen struct {
+	handler http.Handler
+	started []string
+	err     error // what RunNow returns
+}
+
+func newRunScreen(tasks ...automation.TaskState) *runScreen {
+	s := &runScreen{}
+	shop := automation.WorkspaceState{Name: "shop", Started: true, Tasks: tasks, RunNow: func(task string) error {
+		s.started = append(s.started, task)
+		return s.err
+	}}
+	s.handler = newHandler(func() []automation.WorkspaceState { return []automation.WorkspaceState{shop, {Name: "slow"}} })
+	return s
+}
+
+// send sends a request to localhost:8080, with the headers given.
+func (s *runScreen) send(method, path string, headers map[string]string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, path, nil)
+	request.Host = "localhost:8080"
+	for name, value := range headers {
+		if name == "Host" {
+			request.Host = value // not one of the headers for net/http
+			continue
+		}
+		request.Header.Set(name, value)
+	}
+	response := httptest.NewRecorder()
+	s.handler.ServeHTTP(response, request)
+	return response
+}
+
+// pageHeaders returns the headers with which the page sends a changing request.
+func (s *runScreen) pageHeaders(t *testing.T) map[string]string {
+	t.Helper()
+	token := regexp.MustCompile(`data-token="([^"]+)"`).FindStringSubmatch(s.send(http.MethodGet, "/tasks", nil).Body.String())
+	if token == nil {
+		t.Fatal("the tables have no token")
+	}
+	return map[string]string{"Origin": "http://localhost:8080", tokenHeader: token[1]}
+}
+
+// A button starts its own task, whatever characters its name has.
+func TestRunNowButton(t *testing.T) {
+	names := []string{"load", "../log", "a/b", "a&name=b?c#d", `"><img src=x>`, "zażółć +%20", "."}
+	var tasks []automation.TaskState
+	for _, name := range names {
+		tasks = append(tasks, automation.TaskState{Name: name, Phase: automation.PhaseWaiting})
+	}
+	s := newRunScreen(tasks...)
+	for _, button := range regexp.MustCompile(`data-action="([^"]*)"`).FindAllStringSubmatch(s.send(http.MethodGet, "/", nil).Body.String(), -1) {
+		if response := s.send(http.MethodPost, html.UnescapeString(button[1]), s.pageHeaders(t)); response.Code != http.StatusNoContent {
+			t.Errorf("%s: code %d, want %d: %s", button[1], response.Code, http.StatusNoContent, response.Body)
+		}
+	}
+	if !slices.Equal(s.started, names) {
+		t.Errorf("started %q, want %q", s.started, names)
+	}
+}
+
+// A task that is running or queued cannot be started.
+func TestRunNowButtonDisabled(t *testing.T) {
+	for phase, want := range map[automation.Phase]bool{
+		automation.PhaseWaiting: false, automation.PhaseWaitingForRetry: false, automation.PhaseQueued: true, automation.PhaseRunning: true,
+	} {
+		page := newRunScreen(automation.TaskState{Name: "load", Phase: phase}).send(http.MethodGet, "/", nil).Body.String()
+		if got := strings.Contains(page, ` aria-disabled="true">Run now</button>`); got != want {
+			t.Errorf("%s: the button is disabled: %t, want %t", phase, got, want)
+		}
+	}
+}
+
+// The answer says why a task was not started.
+func TestRunNowProblems(t *testing.T) {
+	s := newRunScreen(automation.TaskState{Name: "load"})
+	headers := s.pageHeaders(t)
+	for path, text := range map[string]string{
+		"/run?workspace=shop&name=gone": "There is no task", "/run?workspace=gone&name=load": "There is no task",
+		"/run": "There is no task", "/run?workspace=slow&name=load": "have not started",
+	} {
+		if response := s.send(http.MethodPost, path, headers); response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), text) {
+			t.Errorf("%s: code %d, want %d with %q: %s", path, response.Code, http.StatusNotFound, text, response.Body)
+		}
+	}
+	if len(s.started) > 0 {
+		t.Errorf("started %q, want nothing", s.started)
+	}
+	s.err = errors.New("it is running")
+	response := s.send(http.MethodPost, "/run?workspace=shop&name=load", headers)
+	if want := "load was not started: it is running\n"; response.Code != http.StatusConflict || response.Body.String() != want {
+		t.Errorf("code %d, %q, want %d, %q", response.Code, response.Body, http.StatusConflict, want)
+	}
+}
+
+// Only the page itself can change something. The check does not depend on the
+// route, so it also covers one that is added later.
+func TestForeignChangeRefused(t *testing.T) {
+	s := newRunScreen(automation.TaskState{Name: "load"})
+	valid := s.pageHeaders(t)
+	otherStart := newRunScreen().pageHeaders(t)
+	requests := map[string]map[string]string{
+		"nothing":                 {},
+		"no origin":               {tokenHeader: valid[tokenHeader]},
+		"no token":                {"Origin": valid["Origin"]},
+		"wrong token":             {"Origin": valid["Origin"], tokenHeader: "wrong"},
+		"token of an old start":   otherStart,
+		"foreign origin":          {"Origin": "https://evil.example", tokenHeader: valid[tokenHeader]},
+		"similar origin":          {"Origin": "http://localhost:8080.evil.example", tokenHeader: valid[tokenHeader]},
+		"opaque origin":           {"Origin": "null", tokenHeader: valid[tokenHeader]},
+		"page on another port":    {"Origin": "http://localhost:9000", tokenHeader: valid[tokenHeader]},
+		"page with another name":  {"Origin": "http://127.0.0.1:8080", tokenHeader: valid[tokenHeader]},
+		"foreign host and origin": {"Origin": "http://evil.example:8080", "Host": "evil.example:8080", tokenHeader: valid[tokenHeader]},
+	}
+	for name, headers := range requests {
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions} {
+			for _, path := range []string{"/run?workspace=shop&name=load", "/", "/later"} {
+				if code := s.send(method, path, headers).Code; code != http.StatusForbidden {
+					t.Errorf("%s, %s %s: code %d, want %d", name, method, path, code, http.StatusForbidden)
+				}
+			}
+		}
+	}
+	// A link or an image on another web page sends a GET, which no origin has to allow.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		if code := s.send(method, "/run?workspace=shop&name=load", valid).Code; code != http.StatusMethodNotAllowed {
+			t.Errorf("%s /run: code %d, want %d", method, code, http.StatusMethodNotAllowed)
+		}
+	}
+	if len(s.started) > 0 {
+		t.Errorf("refused requests started %q", s.started)
+	}
+	// Behind an SSH tunnel the port of the browser is another one.
+	tunnel := map[string]string{"Host": "127.0.0.1:9000", "Origin": "http://127.0.0.1:9000", tokenHeader: valid[tokenHeader]}
+	response := s.send(http.MethodPost, "/run?workspace=shop&name=load", tunnel)
+	if response.Code != http.StatusNoContent || len(s.started) != 1 {
+		t.Errorf("through a tunnel: code %d, started %q, want %d and load", response.Code, s.started, http.StatusNoContent)
+	}
+}
+
+// The pages are only shown, also to a request that may change something.
 func TestReadOnly(t *testing.T) {
-	for _, path := range []string{"/", "/tasks"} {
-		if code := get(http.MethodPost, "localhost", path).Code; code != http.StatusMethodNotAllowed {
+	s := newRunScreen()
+	for _, path := range []string{"/", "/tasks", "/task", "/log"} {
+		if code := s.send(http.MethodPost, path, s.pageHeaders(t)).Code; code != http.StatusMethodNotAllowed {
 			t.Errorf("POST %s: code %d, want %d", path, code, http.StatusMethodNotAllowed)
 		}
 	}
@@ -359,7 +502,7 @@ func TestLogRefused(t *testing.T) {
 		checkRefused(t, get(http.MethodGet, "localhost", logURL("report", file), shop), http.StatusNotFound, file)
 	}
 	checkRefused(t, get(http.MethodGet, "evil.example", logURL("load", loadLog), shop), http.StatusForbidden, loadLog)
-	checkRefused(t, get(http.MethodPost, "localhost", logURL("load", loadLog), shop), http.StatusMethodNotAllowed, loadLog)
+	checkRefused(t, get(http.MethodPost, "localhost", logURL("load", loadLog), shop), http.StatusForbidden, loadLog)
 }
 
 func checkRefused(t *testing.T, response *httptest.ResponseRecorder, want int, file string) {

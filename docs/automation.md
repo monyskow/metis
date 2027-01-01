@@ -4,7 +4,8 @@ Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks on time.
 Step 3 is built: the run history, the notes of running runs and the deletion of
 old logs. Step 4 is built: several workspaces, the lock and `max_running`.
-Of step 5 the page with all tasks and the task page are built, without the buttons.
+Of step 5 the page with all tasks, the task page and the button "Run now" are built,
+without the buttons to stop, disable and enable a task.
 Step 6 is built: the failure command.
 `docs/architecture.md` describes only what exists.
 
@@ -129,7 +130,10 @@ retry = { count = 3, delay = "5m", max_delay = "15m" }
   restart. A smaller change keeps the plan. A computer that was asleep sees the
   same as a clock set forward.
 - After a restart nothing is caught up. The screen shows that a planned run was
-  missed, and a person can start it with "run now".
+  missed, and a person can start it with "Run now".
+- "Run now" starts a task before its planned time, in the same queue as the planned runs.
+  A task that is running or queued is not started a second time. The planned times do not
+  change: one that comes during the run is skipped and counted.
 
 ### Retries
 
@@ -141,6 +145,8 @@ Without `retry` a failed task waits for its next planned time. With it:
 - A failure and a timeout are retried. A stop by a person ends the retries.
 - A waiting retry does not hold `exclusive` or a place in `max_running`.
 - When the next planned time comes first, the planned run replaces the retries.
+- "Run now" also replaces the retries. The task starts at once, or is queued, with all its
+  retries again.
 - A restart of metis-automation drops waiting retries: nothing is caught up.
 
 ### Rules for the SQL of a task
@@ -207,7 +213,8 @@ run does a full load.
 
 One page for all workspaces, grouped by workspace: task, state, last start, last
 duration, next start, skipped runs, and the buttons. A task page shows its run
-history and the log of each run. The buttons are not built yet.
+history and the log of each run. Of the buttons only "Run now" is built yet, on the page
+of all tasks.
 
 While `metis-automation run` runs, the page is at `http://127.0.0.1:8080/`. `port` in
 `automation.toml` sets another port. Two metis-automation on one server need different
@@ -216,10 +223,12 @@ of all tasks refreshes itself every 2 seconds and says so when metis-automation 
 [Screen](architecture.md#screen).
 
 The server listens on the loopback address only. Every person logged in to the
-server can open it, not only administrators, and read the logs of all tasks. A web page open in the same browser
+server can open it, not only administrators, read the logs of all tasks and press the
+buttons. A web page open in the same browser
 must not be able to press the buttons, so every changing request is checked for
 its origin and a token. This check is in one place in the code, so that a login
-can be added later.
+can be added later. See
+[Check of changing requests](architecture.md#check-of-changing-requests).
 
 ## Failures
 
@@ -228,7 +237,8 @@ can be added later.
   a task works again. A timeout is a failure; a stop by a person or by the end of
   metis-automation and a `cut off` run are not.
 - A task with `retry` counts as failing only after its last attempt failed. When
-  a planned run replaces the retries, the replaced run counts as failed.
+  a planned run replaces the retries, the replaced run counts as failed. When "Run now"
+  replaces them, it does not: a person already takes care of the task.
 - metis-automation does not remember over a restart what it has reported, so a
   task that still fails is reported once more.
 - There is one command for all workspaces. It is a list of texts, the program first,
@@ -242,7 +252,7 @@ can be added later.
   | `METIS_WORKSPACE` | `mal-dashboards`, the `name` in `automation.toml` |
   | `METIS_TASK` | `machine_times` |
   | `METIS_RESULT` | `failed` or `timed out` |
-  | `METIS_PLANNED` | `2026-12-24T04:00:00+01:00`, the planned time; a retry has that of the run it repeats |
+  | `METIS_PLANNED` | `2026-12-24T04:00:00+01:00`, the planned time, or the time of "Run now"; a retry has that of the run it repeats |
   | `METIS_ATTEMPT` | `4`; 1 is the planned run, each retry is one more |
   | `METIS_LOG` | `D:\etl\mal-dashboards\logs\run-20261224-043512.log`, or empty when the run did not get as far as its log |
 
@@ -437,7 +447,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL (built), see
    [Cleanup at the start](architecture.md#cleanup-at-the-start).
-5. Screen. The page with all tasks and the task page are built, see [Screen](architecture.md#screen).
+5. Screen. The page with all tasks, the task page and "Run now" are built, see [Screen](architecture.md#screen).
 6. Failure command with an example script (built).
 7. Windows service and packaging. Check whether a user who logs off makes Windows
    send `CTRL_LOGOFF_EVENT` to a `metis run` under the service and so cancels it.

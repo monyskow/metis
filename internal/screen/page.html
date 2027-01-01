@@ -25,8 +25,10 @@ td { font-variant-numeric: tabular-nums; }
 .bad { color: var(--bad); }
 .detail { display: block; }
 .reason { overflow-wrap: anywhere; white-space: pre-line; }
-#no-answer { border: 1px solid; border-radius: 4px; margin: 1rem 0; padding: 0.5rem 1rem; }
+#no-answer, #refused { border: 1px solid; border-radius: 4px; margin: 1rem 0; padding: 0.5rem 1rem; }
 .outdated { opacity: 0.5; }
+button { font: inherit; white-space: nowrap; }
+button[aria-disabled="true"] { opacity: 0.5; }
 </style>
 </head>
 {{end}}
@@ -35,6 +37,7 @@ td { font-variant-numeric: tabular-nums; }
 <h1>metis-automation</h1>
 <p class="note">All times are the local time of the server.</p>
 <p id="no-answer" class="bad" role="alert" hidden></p>
+<p id="refused" class="bad" role="alert" hidden></p>
 <main id="tasks">{{template "tasks" .Content}}</main>
 <script nonce="{{.Nonce}}">
 "use strict";
@@ -42,8 +45,11 @@ const refreshInterval = 2000; // milliseconds, from an answer to the next reques
 const answerLimit = 5000;
 const tasks = document.getElementById("tasks");
 const noAnswer = document.getElementById("no-answer");
+const refused = document.getElementById("refused");
 let shownTasks = "";
 let lastAnswer = new Date();
+let lastRefresh = 0; // number of the last refresh that was sent
+let appliedRefresh = 0; // and of the newest one whose result is shown
 
 function showAnswered(answered) {
   // Only on a change, because a screen reader reads the text again each time.
@@ -54,24 +60,77 @@ function showAnswered(answered) {
   tasks.classList.toggle("outdated", !answered);
 }
 
+// Replaces the tables and keeps the focus on the same button.
+function showTasks(newTasks) {
+  const focused = document.activeElement?.dataset.action;
+  tasks.innerHTML = newTasks; // the server has escaped every name and reason
+  shownTasks = newTasks;
+  if (focused) {
+    const buttons = [...tasks.querySelectorAll("button")];
+    buttons.find((button) => button.dataset.action === focused)?.focus({ preventScroll: true });
+  }
+}
+
+// Two refreshes can be on their way at once, because a button sends one too. The
+// result of the older one no longer counts when the newer one is shown.
+function isOutdated(number) {
+  if (number < appliedRefresh) return true;
+  appliedRefresh = number;
+  return false;
+}
+
 async function refresh() {
+  const number = ++lastRefresh;
   try {
     const response = await fetch("/tasks", { signal: AbortSignal.timeout(answerLimit) });
     if (!response.ok) throw new Error(response.statusText);
     const newTasks = await response.text();
+    if (isOutdated(number)) return;
     // Without a change the page stays as it is, so that selected text stays selected.
-    if (newTasks !== shownTasks) {
-      tasks.innerHTML = newTasks; // the server has escaped every name and reason
-      shownTasks = newTasks;
-    }
+    // A button that is held down would lose its click, so the next refresh does it then.
+    if (newTasks !== shownTasks && !tasks.querySelector("button:active")) showTasks(newTasks);
     lastAnswer = new Date();
     showAnswered(true);
   } catch {
-    showAnswered(false);
+    if (!isOutdated(number)) showAnswered(false);
   }
-  setTimeout(refresh, refreshInterval);
 }
-setTimeout(refresh, refreshInterval);
+
+async function keepRefreshing() {
+  await refresh();
+  setTimeout(keepRefreshing, refreshInterval);
+}
+setTimeout(keepRefreshing, refreshInterval);
+
+function showRefused(reason) {
+  refused.textContent = reason;
+  refused.hidden = reason === "";
+}
+
+// Sends the request of a button, whose address is in data-action. The button is not
+// really disabled, because it would lose the focus.
+async function press(button) {
+  button.ariaDisabled = "true";
+  showRefused("");
+  try {
+    const response = await fetch(button.dataset.action, {
+      method: "POST",
+      headers: { "{{tokenHeader}}": document.getElementById("token").dataset.token },
+      signal: AbortSignal.timeout(answerLimit),
+    });
+    if (!response.ok) showRefused(await response.text());
+  } catch {
+    showRefused("metis-automation did not answer, so it is not known whether the button had an effect.");
+  }
+  button.ariaDisabled = "false"; // the refresh replaces it when the state has changed
+  await refresh();
+}
+
+// On the element around the tables, because a refresh replaces the buttons.
+tasks.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-action]");
+  if (button && button.ariaDisabled !== "true") press(button);
+});
 </script>
 </body>
 </html>
@@ -121,7 +180,8 @@ setTimeout(refresh, refreshInterval);
 </html>
 {{end}}
 
-{{define "tasks"}}{{range .}}{{$workspace := .Name}}
+{{define "tasks"}}<div id="token" data-token="{{.Token}}" hidden></div>
+{{range .Workspaces}}{{$workspace := .Name}}
 <section>
 <h2>{{.Name}}</h2>
 {{- if .Err}}
@@ -133,7 +193,7 @@ setTimeout(refresh, refreshInterval);
 <p class="reason bad">The run history cannot be read, so the last runs before the start are not known: {{.HistoryErr}}</p>
 {{- end}}
 <table>
-<thead><tr><th>Task</th><th>State</th><th>Last start</th><th>Last duration</th><th>Next start</th><th title="since the start of metis-automation">Skipped runs</th></tr></thead>
+<thead><tr><th>Task</th><th>State</th><th>Last start</th><th>Last duration</th><th>Next start</th><th title="since the start of metis-automation">Skipped runs</th><th>Action</th></tr></thead>
 <tbody>
 {{- range .Tasks}}
 <tr>
@@ -145,6 +205,7 @@ setTimeout(refresh, refreshInterval);
 <td>{{duration .LastStart .LastDuration .LastResult}}</td>
 <td>{{clock .Next}}</td>
 <td>{{.Skipped}}</td>
+<td><button type="button" data-action="/run?workspace={{$workspace}}&amp;name={{.Name}}"{{if busy .Phase}} aria-disabled="true"{{end}}>Run now</button></td>
 </tr>
 {{- end}}
 </tbody>
