@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/monyskow/metis/internal/metisrun"
+	"github.com/monyskow/metis/internal/workspace"
 )
 
 const (
@@ -122,7 +124,7 @@ func runWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 
 // scheduler decides when the tasks of one workspace are due, and starts them when
 // its queue gives them a place. All its state belongs to the goroutine of
-// runTasks; the runs only send to ended, and others read what is in published.
+// runTasks; the runs only send to named and ended, and others read what is in published.
 type scheduler struct {
 	run func(ctx context.Context, task Task, note *runNote, output io.Writer) (metisrun.Result, error)
 	// now is the clock of the server, which can be set at any moment. Waits
@@ -140,6 +142,7 @@ type scheduler struct {
 	tasks   []*scheduledTask
 	queue   *workspaceQueue
 	running int
+	named   chan namedRun
 	ended   chan endedRun
 
 	published *publishedState
@@ -182,6 +185,8 @@ type scheduledTask struct {
 	skippedBefore int
 	// runningSince is the start of the current run, zero when there is none.
 	runningSince time.Time
+	// runningLog is TaskState.RunningLog.
+	runningLog string
 	// last is the last ended run, also of an earlier process. Its Start is zero
 	// when none is known.
 	last HistoryEntry
@@ -192,6 +197,12 @@ type scheduledTask struct {
 	// failureReported is true from the start of the failure command until a run
 	// is ok.
 	failureReported bool
+}
+
+// namedRun is what a run reports when metis run has printed its id.
+type namedRun struct {
+	task  *scheduledTask
+	runID string
 }
 
 // endedRun is what a run reports when it has ended.
@@ -208,6 +219,7 @@ type endedRun struct {
 // ended and the history is written.
 func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 	s.startedAt = s.now().Round(0)
+	s.named = make(chan namedRun)
 	for _, task := range tasks {
 		planned := &scheduledTask{Task: task, phase: PhaseWaiting}
 		planned.planFrom(s.startedAt, s.zone)
@@ -235,6 +247,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 			s.lines.print(warning)
 		case earlier := <-s.earlier:
 			s.addEarlierRuns(earlier)
+		case run := <-s.named:
+			run.addLog()
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -249,7 +263,12 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		s.lines.print(fmt.Sprintf("stopping %d running task(s)", s.running))
 	}
 	for s.running > 0 {
-		s.finish(<-s.ended, true)
+		select {
+		case run := <-s.named:
+			run.addLog()
+		case run := <-s.ended:
+			s.finish(run, true)
+		}
 		s.publish()
 	}
 	s.failures.close(s.lines.print)
@@ -262,8 +281,8 @@ func (s *scheduler) publish() {
 	tasks := make([]TaskState, 0, len(s.tasks))
 	for _, task := range s.tasks {
 		state := TaskState{
-			Name: task.Name, Phase: task.phase, RunningSince: task.runningSince,
-			LastStart: task.last.Start, LastDuration: lastDuration(task.last), LastResult: task.last.Result,
+			Name: task.Name, Phase: task.phase, RunningSince: task.runningSince, RunningLog: task.runningLog,
+			LastStart: task.last.Start, LastDuration: task.last.Duration(), LastResult: task.last.Result,
 			Next: task.next, Skipped: task.skippedBefore + task.skipped, Missed: task.missed,
 		}
 		if task.phase == PhaseWaitingForRetry && !s.retryComesFirst(task) {
@@ -371,7 +390,10 @@ func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
 	running := runningRun{Task: task.Name, Planned: task.planned, Start: task.runningSince, Attempt: task.retry + 1}
 	go func() {
 		note := s.notes.begin(running)
-		output := &runOutput{named: note.named}
+		output := &runOutput{named: func(runID string) {
+			note.named(runID)
+			s.named <- namedRun{task: task, runID: runID}
+		}}
 		result, err := s.run(ctx, task.Task, note, output)
 		s.ended <- endedRun{task: task, result: result, err: err, lastLine: output.lastLine(), runID: output.runID(), note: note}
 	}()
@@ -384,6 +406,7 @@ func (s *scheduler) finish(run endedRun, stopping bool) {
 	task := run.task
 	task.phase = PhaseWaiting
 	task.runningSince = time.Time{}
+	task.runningLog = ""
 	s.running--
 	s.queue.release(task)
 	recorded := recordedRun{entry: s.historyEntry(run), runID: run.runID, note: run.note}
@@ -499,6 +522,11 @@ func (t *scheduledTask) planFrom(now time.Time, zone *time.Location) {
 func (t *scheduledTask) clockMoved(now time.Time) bool {
 	limit := t.clockCorrection()
 	return t.plannedFrom.Sub(now) > limit || now.Sub(t.next) > limit
+}
+
+// addLog notes the log of the run in its task.
+func (r namedRun) addLog() {
+	r.task.runningLog = path.Join(workspace.LogsDir, r.runID+".log")
 }
 
 // failed reports whether the run is to be tried again. One that could not be

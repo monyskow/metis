@@ -1,6 +1,6 @@
-// Package screen serves the screen of metis-automation: one page with the state
-// of all tasks, which refreshes itself. It only shows, and only to a browser on
-// the same machine.
+// Package screen serves the screen of metis-automation: a page with the state of
+// all tasks, which refreshes itself, and a page per task with its run history and
+// logs. It only shows, and only to a browser on the same machine.
 package screen
 
 import (
@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,8 +31,13 @@ const (
 	// loopback the answer comes at once, but Windows tries a closed port again.
 	probeLimit = 500 * time.Millisecond
 
-	// requestLimit bounds reading a request and writing its answer.
+	// requestLimit bounds reading a request and writing its answer. For a log it
+	// bounds each piece, because a large one can take longer over an SSH tunnel.
 	requestLimit = 10 * time.Second
+
+	// diskLimit bounds the wait for the disk of a workspace. It is shorter than
+	// requestLimit, so that there is time left to say that the disk hangs.
+	diskLimit = 5 * time.Second
 )
 
 // contentPolicy is the Content-Security-Policy of every response. The page adds
@@ -40,10 +48,29 @@ const contentPolicy = "default-src 'none'; connect-src 'self'; base-uri 'none'; 
 var pageSource string
 
 var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{
-	"clock":        clock,
-	"lastDuration": lastDuration,
-	"resultClass":  resultClass,
+	"clock":       clock,
+	"duration":    duration,
+	"resultClass": resultClass,
 }).Parse(pageSource))
+
+// errNotNamed says that neither the history nor the running run of a task has the
+// wanted log.
+var errNotNamed = errors.New("no run of the task has this log")
+
+// page is what the template of a whole page gets.
+type page struct {
+	Nonce   string // of its style and script
+	Title   string
+	Content any
+}
+
+// taskPage is the content of the page of one task.
+type taskPage struct {
+	Workspace  string
+	Task       automation.TaskState
+	Runs       []automation.HistoryEntry // the newest first
+	HistoryErr error
+}
 
 // Start serves the screen on the given port of the loopback address until stop is
 // called. workspaces returns the state to show and is called for every request,
@@ -91,15 +118,20 @@ func listen(port int) (net.Listener, error) {
 func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	routes := http.NewServeMux()
 	routes.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		nonce := rand.Text()
-		w.Header().Set("Content-Security-Policy", fmt.Sprintf("%s; script-src 'nonce-%s'; style-src 'nonce-%[2]s'", contentPolicy, nonce))
-		render(w, "page", struct {
-			Nonce      string
-			Workspaces []automation.WorkspaceState
-		}{nonce, workspaces()})
+		renderPage(w, http.StatusOK, "page", "metis-automation", workspaces())
 	})
 	routes.HandleFunc("GET /tasks", func(w http.ResponseWriter, _ *http.Request) {
-		render(w, "tasks", workspaces())
+		render(w, http.StatusOK, "tasks", workspaces())
+	})
+	// The names are in the query, because a task name can have any character. In a
+	// path, one like "../x" would lead to another address.
+	routes.HandleFunc("GET /task", func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		serveTask(w, workspaces(), query.Get("workspace"), query.Get("name"))
+	})
+	routes.HandleFunc("GET /log", func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		serveLog(w, workspaces(), query.Get("workspace"), query.Get("task"), query.Get("file"))
 	})
 	return guard(routes)
 }
@@ -138,14 +170,161 @@ func isLoopbackHost(hostport string) bool {
 	return false
 }
 
+// serveTask answers with the page of a task.
+func serveTask(w http.ResponseWriter, workspaces []automation.WorkspaceState, workspace, name string) {
+	ws, task, problem := findTask(workspaces, workspace, name)
+	if problem != "" {
+		renderMessage(w, http.StatusNotFound, problem)
+		return
+	}
+	runs, err := readDisk(func() ([]automation.HistoryEntry, error) { return readRuns(ws.Path, task.Name) }, nil)
+	renderPage(w, http.StatusOK, "task", task.Name, taskPage{Workspace: ws.Name, Task: task, Runs: runs, HistoryErr: err})
+}
+
+// serveLog answers with the text of a log that a run of the task has.
+func serveLog(w http.ResponseWriter, workspaces []automation.WorkspaceState, workspace, name, file string) {
+	ws, task, problem := findTask(workspaces, workspace, name)
+	if problem != "" {
+		renderMessage(w, http.StatusNotFound, problem)
+		return
+	}
+	log, err := readDisk(
+		func() (*os.File, error) { return openLog(ws.Path, task, file) },
+		func(log *os.File) { _ = log.Close() })
+	switch {
+	case errors.Is(err, errNotNamed):
+		renderMessage(w, http.StatusNotFound, fmt.Sprintf("No run of the task %s has the log %q. Old runs are deleted together with their logs, so it may have been deleted.", task.Name, file))
+		return
+	case errors.Is(err, fs.ErrNotExist):
+		renderMessage(w, http.StatusNotFound, fmt.Sprintf("The log %s has been deleted.", file))
+		return
+	case err != nil:
+		renderMessage(w, http.StatusInternalServerError, fmt.Sprintf("The log %s cannot be opened: %v", file, err))
+		return
+	}
+	defer func() { _ = log.Close() }()
+	info, err := log.Stat()
+	if err != nil {
+		renderMessage(w, http.StatusInternalServerError, fmt.Sprintf("The log %s cannot be read: %v", file, err))
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	// Up to the size of now, because a run that is going on adds to its log.
+	_, _ = io.CopyN(&patientWriter{w, http.NewResponseController(w)}, log, info.Size()) // fails only when the browser or the disk is gone
+}
+
+// findTask returns the task with the given name in the workspace with the given
+// name. Without one, problem is a sentence for the page.
+func findTask(workspaces []automation.WorkspaceState, workspace, name string) (ws automation.WorkspaceState, task automation.TaskState, problem string) {
+	for _, ws := range workspaces {
+		if ws.Name != workspace {
+			continue
+		}
+		if !ws.Started {
+			return ws, task, fmt.Sprintf("The tasks of the workspace %s have not started, see the page of all tasks.", workspace)
+		}
+		for _, task := range ws.Tasks {
+			if task.Name == name {
+				return ws, task, ""
+			}
+		}
+	}
+	return ws, task, fmt.Sprintf("There is no task %q in a workspace %q.", name, workspace)
+}
+
+// readRuns returns the ended runs of a task, the newest first.
+func readRuns(workspaceDir, task string) ([]automation.HistoryEntry, error) {
+	history, err := automation.ReadHistory(workspaceDir)
+	runs := slices.DeleteFunc(history, func(run automation.HistoryEntry) bool { return run.Task != task })
+	// Not simply the order of the file: a run that was cut off is added at a later
+	// start.
+	slices.SortStableFunc(runs, func(a, b automation.HistoryEntry) int { return b.Start.Compare(a.Start) })
+	return runs, err
+}
+
+// openLog opens a log only when the running run or the history of the task names
+// it. So no request can choose another file.
+func openLog(workspaceDir string, task automation.TaskState, file string) (*os.File, error) {
+	if file == "" {
+		return nil, errNotNamed // as in the entry of a run without a log
+	}
+	if file == task.RunningLog {
+		return automation.OpenRunLog(workspaceDir, file)
+	}
+	runs, err := readRuns(workspaceDir, task.Name)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(runs, func(run automation.HistoryEntry) bool { return run.Log == file }) {
+		return nil, errNotNamed
+	}
+	return automation.OpenRunLog(workspaceDir, file)
+}
+
+// readDisk returns the result of read, or an error when the disk hangs longer than
+// diskLimit. A result that comes later goes to discard, which may be nil.
+func readDisk[T any](read func() (T, error), discard func(T)) (T, error) {
+	type result struct {
+		value T
+		err   error
+	}
+	results := make(chan result)
+	givenUp := make(chan struct{})
+	go func() {
+		value, err := read()
+		select {
+		case results <- result{value, err}:
+		case <-givenUp:
+			if err == nil && discard != nil {
+				discard(value)
+			}
+		}
+	}()
+	select {
+	case result := <-results:
+		return result.value, result.err
+	case <-time.After(diskLimit):
+		close(givenUp)
+		var none T
+		return none, fmt.Errorf("the disk did not answer within %s", diskLimit)
+	}
+}
+
+// patientWriter gives every piece of a response a requestLimit of its own.
+type patientWriter struct {
+	target     io.Writer
+	controller *http.ResponseController
+}
+
+func (w *patientWriter) Write(p []byte) (int, error) {
+	// Without support for it, the limit of the whole response stays.
+	_ = w.controller.SetWriteDeadline(time.Now().Add(requestLimit))
+	return w.target.Write(p)
+}
+
+// renderMessage answers with a page that has only a message.
+func renderMessage(w http.ResponseWriter, code int, message string) {
+	renderPage(w, code, "message", "metis-automation", message)
+}
+
+// renderPage writes the template of a whole page as the response. Only the style
+// and the script with the nonce of this response can run in it.
+func renderPage(w http.ResponseWriter, code int, name, title string, content any) {
+	nonce := rand.Text()
+	w.Header().Set("Content-Security-Policy", fmt.Sprintf("%s; script-src 'nonce-%s'; style-src 'nonce-%[2]s'", contentPolicy, nonce))
+	render(w, code, name, page{Nonce: nonce, Title: title, Content: content})
+}
+
 // render writes a template as the response, or an error when it fails halfway.
-func render(w http.ResponseWriter, name string, data any) {
+func render(w http.ResponseWriter, code int, name string, data any) {
 	var content bytes.Buffer
 	if err := pageTemplate.ExecuteTemplate(&content, name, data); err != nil {
 		http.Error(w, "metis-automation: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(code)
 	_, _ = content.WriteTo(w) // fails only when the browser is gone
 }
 
@@ -157,15 +336,15 @@ func clock(at time.Time) string {
 	return at.Local().Format(time.DateTime)
 }
 
-// lastDuration returns how long the last run of the task took.
-func lastDuration(task automation.TaskState) string {
+// duration returns how long an ended run took, or "-" when there is none.
+func duration(start time.Time, took time.Duration, result metisrun.State) string {
 	switch {
-	case task.LastStart.IsZero():
+	case start.IsZero():
 		return "-"
-	case task.LastResult == automation.ResultCutOff:
+	case result == automation.ResultCutOff:
 		return "unknown"
 	}
-	return task.LastDuration.Round(time.Millisecond).String()
+	return took.Round(time.Millisecond).String()
 }
 
 // resultClass returns the CSS class for the color of a result.

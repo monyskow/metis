@@ -1,9 +1,9 @@
-{{define "page"}}<!DOCTYPE html>
+{{define "head"}}<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>metis-automation</title>
+<title>{{.Title}}</title>
 <style nonce="{{.Nonce}}">
 :root {
   color-scheme: light dark;
@@ -29,11 +29,13 @@ td { font-variant-numeric: tabular-nums; }
 .outdated { opacity: 0.5; }
 </style>
 </head>
-<body>
+{{end}}
+
+{{define "page"}}{{template "head" .}}<body>
 <h1>metis-automation</h1>
 <p class="note">All times are the local time of the server.</p>
 <p id="no-answer" class="bad" role="alert" hidden></p>
-<main id="tasks">{{template "tasks" .Workspaces}}</main>
+<main id="tasks">{{template "tasks" .Content}}</main>
 <script nonce="{{.Nonce}}">
 "use strict";
 const refreshInterval = 2000; // milliseconds, from an answer to the next request
@@ -75,7 +77,51 @@ setTimeout(refresh, refreshInterval);
 </html>
 {{end}}
 
-{{define "tasks"}}{{range .}}
+{{define "task"}}{{template "head" .}}<body>
+{{with .Content}}{{$workspace := .Workspace}}{{$task := .Task.Name}}
+<p><a href="/">All tasks</a></p>
+<h1>{{$task}}</h1>
+<p>Workspace {{$workspace}}</p>
+<p class="note">All times are the local time of the server. Load the page again to see newer runs.</p>
+{{- if not .Task.RunningSince.IsZero}}
+<p>Running since {{clock .Task.RunningSince}}{{if .Task.RunningLog}}, <a href="/log?workspace={{$workspace}}&amp;task={{$task}}&amp;file={{.Task.RunningLog}}">log so far</a>{{end}}</p>
+{{- end}}
+<h2>Run history</h2>
+{{- if .HistoryErr}}
+<p class="reason bad">The run history cannot be read: {{.HistoryErr}}</p>
+{{- else if not .Runs}}
+<p class="note">No run has ended yet, or the ended ones are so old that they were deleted.</p>
+{{- else}}
+<table>
+<thead><tr><th>Planned</th><th>Start</th><th>Duration</th><th>Attempt</th><th>Result</th><th>Log</th></tr></thead>
+<tbody>
+{{- range .Runs}}
+<tr>
+<td>{{clock .Planned}}</td>
+<td>{{clock .Start}}</td>
+<td>{{duration .Start .Duration .Result}}</td>
+<td>{{.Attempt}}</td>
+<td class="{{resultClass .Result}}">{{.Result}}</td>
+<td>{{if .Log}}<a href="/log?workspace={{$workspace}}&amp;task={{$task}}&amp;file={{.Log}}">log</a>{{else}}-{{end}}</td>
+</tr>
+{{- end}}
+</tbody>
+</table>
+{{- end}}
+{{end}}
+</body>
+</html>
+{{end}}
+
+{{define "message"}}{{template "head" .}}<body>
+<h1>metis-automation</h1>
+<p class="reason">{{.Content}}</p>
+<p><a href="/">All tasks</a></p>
+</body>
+</html>
+{{end}}
+
+{{define "tasks"}}{{range .}}{{$workspace := .Name}}
 <section>
 <h2>{{.Name}}</h2>
 {{- if .Err}}
@@ -91,12 +137,12 @@ setTimeout(refresh, refreshInterval);
 <tbody>
 {{- range .Tasks}}
 <tr>
-<td>{{.Name}}</td>
+<td><a href="/task?workspace={{$workspace}}&amp;name={{.Name}}">{{.Name}}</a></td>
 <td>{{.Phase}}{{if not .RunningSince.IsZero}} since {{clock .RunningSince}}{{end}}
 {{- if .LastResult}}<span class="detail {{resultClass .LastResult}}">last run: {{.LastResult}}</span>{{end}}
 {{- if .Missed}}<span class="detail bad">a planned run was missed</span>{{end}}</td>
 <td>{{clock .LastStart}}</td>
-<td>{{lastDuration .}}</td>
+<td>{{duration .LastStart .LastDuration .LastResult}}</td>
 <td>{{clock .Next}}</td>
 <td>{{.Skipped}}</td>
 </tr>

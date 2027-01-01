@@ -1,15 +1,24 @@
 package screen
 
 import (
+	"encoding/json"
 	"errors"
+	"html"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/monyskow/metis/internal/automation"
@@ -196,4 +205,247 @@ func checkTaken(t *testing.T, port int) {
 	if !strings.Contains(err.Error(), "port "+strconv.Itoa(port)+" ") {
 		t.Errorf("error %q does not name the port %d", err, port)
 	}
+}
+
+const (
+	loadLog    = "logs/run-20261224-200000.log"
+	runningLog = "logs/run-20261224-210000.log"
+)
+
+// newShop returns the state of a started workspace "shop" in a new folder, with
+// the files and the history given. Its task "load" is running and writes runningLog.
+func newShop(t *testing.T, files map[string]string, history ...automation.HistoryEntry) automation.WorkspaceState {
+	t.Helper()
+	dir := t.TempDir()
+	var lines []byte
+	for _, entry := range history {
+		line, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(append(lines, line...), '\n')
+	}
+	all := map[string]string{automation.StateDir + "/" + automation.HistoryFile: string(lines)}
+	maps.Copy(all, files)
+	for name, content := range all {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(content), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return automation.WorkspaceState{Name: "shop", Path: dir, Started: true, Tasks: []automation.TaskState{
+		{Name: "load", Phase: automation.PhaseRunning, RunningSince: evening.Add(time.Hour), RunningLog: runningLog},
+		{Name: "report", Phase: automation.PhaseWaiting},
+	}}
+}
+
+var evening = time.Date(2026, 12, 24, 20, 0, 0, 0, time.Local)
+
+// run returns an entry of the task load that started so long after evening.
+func run(after time.Duration, attempt int, result metisrun.State, log string) automation.HistoryEntry {
+	start := evening.Add(after)
+	return automation.HistoryEntry{Task: "load", Planned: evening, Start: start, End: start.Add(90 * time.Second), Attempt: attempt, Result: result, Log: log}
+}
+
+// logURL returns the address of a log of the task.
+func logURL(task, file string) string {
+	return "/log?" + url.Values{"workspace": {"shop"}, "task": {task}, "file": {file}}.Encode()
+}
+
+// links returns the addresses on a page, as a browser understands them.
+func links(page string) []string {
+	var addresses []string
+	for _, match := range regexp.MustCompile(`href="([^"]*)"`).FindAllStringSubmatch(page, -1) {
+		addresses = append(addresses, html.UnescapeString(match[1]))
+	}
+	return addresses
+}
+
+func TestTaskPage(t *testing.T) {
+	other := run(time.Hour, 1, metisrun.StateOK, "")
+	other.Task = "report"
+	shop := newShop(t, map[string]string{loadLog: "first log", runningLog: "log so far"},
+		run(0, 1, metisrun.StateFailed, loadLog),
+		run(20*time.Minute, 3, metisrun.StateOK, ""),
+		other,
+		// Found at a later start, so it is not in order.
+		run(10*time.Minute, 2, automation.ResultCutOff, ""),
+	)
+	response := get(http.MethodGet, "localhost", "/task?workspace=shop&name=load", shop)
+	page := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(page, "Running since 2026-12-24 21:00:00") {
+		t.Errorf("code %d, page without the running run:\n%s", response.Code, page)
+	}
+	want := [][]string{
+		{"Planned", "Start", "Duration", "Attempt", "Result", "Log"},
+		{"2026-12-24 20:00:00", "2026-12-24 20:20:00", "1m30s", "3", "ok", "-"},
+		{"2026-12-24 20:00:00", "2026-12-24 20:10:00", "unknown", "2", "cut off", "-"},
+		{"2026-12-24 20:00:00", "2026-12-24 20:00:00", "1m30s", "1", "failed", "log"},
+	}
+	if got := cells(page); !reflect.DeepEqual(got, want) {
+		t.Errorf("rows %q, want %q", got, want)
+	}
+	var logs []string
+	for _, link := range links(page) {
+		if strings.HasPrefix(link, "/log") {
+			logs = append(logs, get(http.MethodGet, "localhost", link, shop).Body.String())
+		}
+	}
+	if want := []string{"log so far", "first log"}; !slices.Equal(logs, want) {
+		t.Errorf("the links lead to %q, want %q", logs, want)
+	}
+}
+
+// A task name in quotes can have any character, and the links still lead to it.
+func TestLinksWithOddNames(t *testing.T) {
+	for _, name := range []string{"../log", "a/b", "a&name=b?c#d", `"><img src=x>`, "zażółć +%20", "."} {
+		shop := newShop(t, map[string]string{loadLog: "the log"}, automation.HistoryEntry{Task: name, Start: evening, End: evening, Log: loadLog})
+		shop.Name, shop.Tasks = name, []automation.TaskState{{Name: name}}
+		tasks := links(get(http.MethodGet, "localhost", "/", shop).Body.String())
+		if len(tasks) != 1 {
+			t.Fatalf("%q: links %q, want one", name, tasks)
+		}
+		page := get(http.MethodGet, "localhost", tasks[0], shop).Body.String()
+		if strings.Contains(page, "<img") {
+			t.Errorf("%q is not escaped:\n%s", name, page)
+		}
+		pageLinks := links(page)
+		if last := get(http.MethodGet, "localhost", pageLinks[len(pageLinks)-1], shop); last.Body.String() != "the log" {
+			t.Errorf("%q: the links %q do not lead to the log: %s", name, pageLinks, last.Body)
+		}
+	}
+}
+
+// A log can have anything in it, also what a script has read from a foreign file.
+func TestLogIsText(t *testing.T) {
+	const text = "\ufeff<!DOCTYPE html><script>alert(1)</script>\n\x00\xff"
+	shop := newShop(t, map[string]string{loadLog: text}, run(0, 1, metisrun.StateOK, loadLog))
+	response := get(http.MethodGet, "localhost", logURL("load", loadLog), shop)
+	header := response.Header()
+	if response.Code != http.StatusOK || response.Body.String() != text {
+		t.Errorf("code %d, log %q, want it unchanged", response.Code, response.Body)
+	}
+	if header.Get("Content-Type") != "text/plain; charset=utf-8" || header.Get("X-Content-Type-Options") != "nosniff" || header.Get("Content-Security-Policy") != contentPolicy {
+		t.Errorf("a browser could take the log for a page: %v", header)
+	}
+}
+
+// Only the exact names in the history of the task, or of its running run, open a
+// file, and also those only when they are logs.
+func TestLogRefused(t *testing.T) {
+	const unnamed = "logs/run-20261224-195959.log"
+	files := map[string]string{loadLog: "SECRET", runningLog: "SECRET", unnamed: "SECRET", "secret.txt": "SECRET", "logs/run-20261224-200000.json": "SECRET"}
+	tampered := []string{"secret.txt", "../secret.txt", "logs/../secret.txt", `logs\run-20261224-200000.log`, "logs/run-20261224-200000.json", "/etc/hosts", `C:\Windows\win.ini`}
+	history := []automation.HistoryEntry{run(0, 1, metisrun.StateOK, loadLog), run(0, 1, metisrun.StateOK, "")}
+	for _, file := range tampered {
+		history = append(history, run(0, 1, metisrun.StateOK, file))
+	}
+	shop := newShop(t, files, history...)
+	for file, want := range map[string]int{
+		unnamed: http.StatusNotFound, "": http.StatusNotFound, "logs/../" + loadLog: http.StatusNotFound, "./" + loadLog: http.StatusNotFound,
+		filepath.Join(shop.Path, loadLog): http.StatusNotFound, "logs/./run-20261224-200000.log": http.StatusNotFound,
+	} {
+		checkRefused(t, get(http.MethodGet, "localhost", logURL("load", file), shop), want, file)
+	}
+	for _, file := range tampered {
+		checkRefused(t, get(http.MethodGet, "localhost", logURL("load", file), shop), http.StatusInternalServerError, file)
+	}
+	// They belong to another task.
+	for _, file := range []string{loadLog, runningLog} {
+		checkRefused(t, get(http.MethodGet, "localhost", logURL("report", file), shop), http.StatusNotFound, file)
+	}
+	checkRefused(t, get(http.MethodGet, "evil.example", logURL("load", loadLog), shop), http.StatusForbidden, loadLog)
+	checkRefused(t, get(http.MethodPost, "localhost", logURL("load", loadLog), shop), http.StatusMethodNotAllowed, loadLog)
+}
+
+func checkRefused(t *testing.T, response *httptest.ResponseRecorder, want int, file string) {
+	t.Helper()
+	if response.Code != want || strings.Contains(response.Body.String(), "SECRET") {
+		t.Errorf("%q: code %d, want %d: %s", file, response.Code, want, response.Body)
+	}
+}
+
+// Each problem has a page that says what is wrong.
+func TestMessages(t *testing.T) {
+	shop := newShop(t, map[string]string{runningLog: ""}, run(0, 1, metisrun.StateOK, loadLog))
+	slow := automation.WorkspaceState{Name: "slow"}
+	unreadable := newShop(t, map[string]string{runningLog: "log so far"})
+	unreadable.Name = "unreadable"
+	// Reading a folder as a file fails on every system.
+	history := filepath.Join(unreadable.Path, automation.StateDir, automation.HistoryFile)
+	if err := errors.Join(os.Remove(history), os.Mkdir(history, 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		path string
+		code int
+		text string
+	}{
+		{logURL("load", loadLog), http.StatusNotFound, "The log " + loadLog + " has been deleted."},
+		{logURL("load", "logs/run-20200101-000000.log"), http.StatusNotFound, "Old runs are deleted together with their logs"},
+		{"/task?workspace=shop&name=report", http.StatusOK, "No run has ended yet"},
+		{"/task?workspace=shop&name=gone", http.StatusNotFound, "There is no task"},
+		{"/task?workspace=gone&name=load", http.StatusNotFound, "There is no task"},
+		{"/task?workspace=slow&name=load", http.StatusNotFound, "have not started"},
+		{"/log?workspace=slow&task=load&file=" + loadLog, http.StatusNotFound, "have not started"},
+		{"/task?workspace=unreadable&name=load", http.StatusOK, "The run history cannot be read: read the run history: "},
+		{"/log?workspace=unreadable&task=load&file=" + loadLog, http.StatusInternalServerError, "cannot be opened: read the run history: "},
+		// This one does not need the history.
+		{"/log?workspace=unreadable&task=load&file=" + runningLog, http.StatusOK, "log so far"},
+	}
+	for _, test := range tests {
+		response := get(http.MethodGet, "localhost", test.path, shop, slow, unreadable)
+		if response.Code != test.code || !strings.Contains(response.Body.String(), test.text) {
+			t.Errorf("%s: code %d, want %d with %q:\n%s", test.path, response.Code, test.code, test.text, response.Body)
+		}
+	}
+}
+
+// A large log may take longer than other answers. The run that writes it makes it
+// longer in the meantime, which must not disturb the answer.
+func TestLargeGrowingLog(t *testing.T) {
+	size := 64 << 20
+	shop := newShop(t, map[string]string{runningLog: strings.Repeat("a", size)})
+	server := httptest.NewUnstartedServer(newHandler(func() []automation.WorkspaceState { return []automation.WorkspaceState{shop} }))
+	server.Config.WriteTimeout = 100 * time.Millisecond
+	server.Start()
+	defer server.Close()
+	response, err := http.Get(server.URL + logURL("load", runningLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	writing, err := os.OpenFile(filepath.Join(shop.Path, runningLog), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = writing.WriteString("more")
+	if err := errors.Join(err, writing.Close()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * server.Config.WriteTimeout)
+	if got, err := io.Copy(io.Discard, response.Body); got != int64(size) || err != nil {
+		t.Errorf("%d bytes, %v, want the %d that were there at the request", got, err, size)
+	}
+}
+
+// A disk that hangs gives an answer, and what it returns too late is let go.
+func TestDiskHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hang := make(chan struct{})
+		discarded := ""
+		begin := time.Now()
+		_, err := readDisk(func() (string, error) {
+			<-hang
+			return "late", nil
+		}, func(value string) { discarded = value })
+		if err == nil || time.Since(begin) != diskLimit {
+			t.Errorf("error %v after %s, want one after %s", err, time.Since(begin), diskLimit)
+		}
+		close(hang)
+		synctest.Wait()
+		if discarded != "late" {
+			t.Errorf("discarded %q, want the late result", discarded)
+		}
+	})
 }
