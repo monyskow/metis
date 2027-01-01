@@ -10,12 +10,15 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -132,10 +135,12 @@ timeout = "60s"
 `
 
 // newAutomation makes an automation folder with automation.toml and one
-// workspace folder per entry of tasks (folder name to tasks.toml content).
+// workspace folder per entry of tasks (folder name to tasks.toml content). It
+// adds a free port, because the tests run side by side.
 func newAutomation(t *testing.T, config string, tasks map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
+	config = strings.Replace(config, "version = 1\n", fmt.Sprintf("version = 1\nport = %d\n", freePort(t)), 1)
 	files := map[string]string{"automation.toml": config}
 	for name, content := range tasks {
 		files[name+"/tasks.toml"] = content
@@ -151,6 +156,17 @@ func newAutomation(t *testing.T, config string, tasks map[string]string) string 
 		}
 	}
 	return dir
+}
+
+// freePort returns a loopback port that nothing listens on.
+func freePort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
 func runCheck(t *testing.T, dir string) (code int, stdout string) {
@@ -547,7 +563,8 @@ func TestRunTakenWorkspace(t *testing.T) {
 
 	limit, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	second := exec.CommandContext(limit, first.cmd.Args[0], first.cmd.Args[1:]...)
+	dir := newAutomation(t, workspaceEntries(filepath.Join(first.dir, "shop")), nil)
+	second := exec.CommandContext(limit, first.cmd.Args[0], "run", "-dir", dir)
 	second.Env = first.cmd.Env
 	var stdout, stderr bytes.Buffer
 	second.Stdout, second.Stderr = &stdout, &stderr
@@ -759,4 +776,114 @@ func TestRunStartErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// automationURL returns the address of the screen of the automation folder.
+func automationURL(t *testing.T, dir string) string {
+	t.Helper()
+	config, err := automation.ReadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/", config.Port)
+}
+
+// waitForPage loads the screen until it contains all the texts.
+func waitForPage(t *testing.T, url string, texts ...string) {
+	t.Helper()
+	var page string
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		response, err := http.Get(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		page = string(content)
+		if !slices.ContainsFunc(texts, func(text string) bool { return !strings.Contains(page, text) }) {
+			return
+		}
+	}
+	t.Fatalf("the page does not contain all of %q:\n%s", texts, page)
+}
+
+// The screen shows the state of the running program.
+func TestRunScreen(t *testing.T) {
+	t.Parallel()
+	dir := newAutomation(t, workspaceEntries("shop", "gone"), map[string]string{"shop": frequentTasks})
+	process := startProcess(t, []string{automationProgram, "run", "-dir", dir})
+	process.reader.waitFor("load: first run at ")
+	url := automationURL(t, dir)
+	waitForPage(t, url, "<td>waiting</td>", "Not started: workspace folder "+filepath.Join(dir, "gone")+" does not exist")
+	process.reader.waitFor("load: started")
+	waitForPage(t, url, "<td>running since ")
+}
+
+// With a taken port no workspace is touched.
+func TestRunTakenPort(t *testing.T) {
+	t.Setenv("PATH", binDir)
+	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": validTasks})
+	config, err := automation.ReadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", config.Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"run", "-dir", dir}, &stdout, &stderr)
+	want := fmt.Sprintf("error: port %d is taken by another program; set another port with the key \"port\" in %s\n", config.Port, filepath.Join(dir, "automation.toml"))
+	if code != exitFailed || stdout.Len() > 0 || stderr.String() != want {
+		t.Errorf("code %d, stdout %q, stderr %q, want code %d and %q", code, stdout.String(), stderr.String(), exitFailed, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "shop", automation.StateDir)); !os.IsNotExist(err) {
+		t.Errorf("the workspace was opened: %v", err)
+	}
+}
+
+// On Linux a browser that closes its connection before the answer raises the
+// same signal as a stdout that nobody reads. Only the latter stops the tasks.
+func TestRunBrowserGone(t *testing.T) {
+	t.Parallel()
+	process := startAutomation(t)
+	url := automationURL(t, process.dir)
+	address := strings.TrimSuffix(strings.TrimPrefix(url, "http://"), "/")
+	for range 50 {
+		browser, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Several requests, because only a write after the first one fails.
+		_, err = io.WriteString(browser, strings.Repeat("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", 20))
+		if err := errors.Join(err, browser.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(time.Second) // the stand-in for metis would end at once
+	if _, err := os.Stat(process.running); err != nil {
+		t.Errorf("the task was stopped: %v", err)
+	}
+	waitForPage(t, url, "<td>running since ")
+}
+
+// When nobody reads stdout any more, the next line stops the program in order.
+func TestRunOutputGone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a closed output does not stop the program on Windows")
+	}
+	t.Parallel()
+	dir := newAutomation(t, oneWorkspace, map[string]string{"shop": frequentTasks})
+	process := startProcess(t, []string{automationProgram, "run", "-dir", dir})
+	process.reader.waitFor("load: first run at ")
+	if err := process.output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	process.running = filepath.Join(dir, "shop", "running")
+	process.checkStopped(t)
 }

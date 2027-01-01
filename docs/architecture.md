@@ -1368,8 +1368,9 @@ checking its two files (#176), running the tasks of a workspace (#184),
 keeping their run history (#188), noting each running run (#192), deleting
 old logs (#189), locking the workspace (#190), ending the runs that a killed
 metis-automation left (#198), running several workspaces (#202), limiting the
-tasks that run at once (#203), running a command when a task fails (#204) and
-the state of all tasks for other code in the process (#211).
+tasks that run at once (#203), running a command when a task fails (#204),
+the state of all tasks for other code in the process (#211) and the page that
+shows it (#212).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1381,6 +1382,7 @@ metis-automation run   [-dir <automation folder>]
 |---|---|
 | `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
+| `internal/screen` | serves the page with the state of all tasks, see [Screen](#screen) |
 
 ### metis-automation check
 
@@ -1402,14 +1404,14 @@ error: workspace "erp": /srv/etl/erp/tasks.toml: task "load": every is 1s, the s
 
 ### metis-automation run
 
-`run` runs the tasks of every workspace in `automation.toml` until CTRL+C or
-SIGTERM. It then starts nothing more, stops the running tasks of all workspaces
+`run` runs the tasks of every workspace in `automation.toml` and serves the
+[screen](#screen) until CTRL+C or SIGTERM. It then starts nothing more, stops the running tasks of all workspaces
 and exits when they have ended.
 
 | Code | When |
 |---|---|
 | 0 | stopped by a signal, whatever the results of the tasks were |
-| 1 | an error at the start: an invalid or missing `automation.toml`, no workspace in it, no metis found, or none of the workspaces can start, see [Several workspaces](#several-workspaces) |
+| 1 | an error at the start: an invalid or missing `automation.toml`, no workspace in it, no metis found, the port of the screen is taken, or none of the workspaces can start, see [Several workspaces](#several-workspaces) |
 | 2 | unknown flag or argument |
 
 An error at the start is one or more `error:` lines on stderr, and no task has
@@ -1435,9 +1437,11 @@ name of the workspace:
   the line ends with the last line `metis run` printed: its report, or the
   reason why it did not start a script. These lines are for people and are not
   a [stable interface](#stable-interface).
-- Besides CTRL+C and SIGTERM, SIGHUP (the terminal was closed) and SIGPIPE
-  (nobody reads stdout any more) stop it too. They would otherwise end
-  metis-automation alone and leave its tasks running on macOS and Linux.
+- Besides CTRL+C and SIGTERM, SIGHUP (the terminal was closed) and, on macOS and
+  Linux, a line that cannot be written because nobody reads stdout any more stop it
+  too. They would otherwise end metis-automation alone and leave its tasks running.
+  The signal SIGPIPE itself is dropped: on Linux it also comes when a browser closes
+  its connection to the screen too early.
   SIGHUP and SIGINT stay ignored when they are at the start: `nohup` ignores
   SIGHUP, and a script ignores SIGINT for a program it starts with `&`, so
   that CTRL+C reaches only the program in the foreground. A second CTRL+C does nothing: a task
@@ -1560,8 +1564,8 @@ When anything goes wrong, a line says so, with the last line the command printed
 
 #### Reading the state of the tasks
 
-`Status` in `status.go` is for code in the same process that shows the tasks, such as
-the planned screen. Nothing reads it yet. The caller makes it with
+`Status` in `status.go` is for code in the same process that shows the tasks, which is
+the [screen](#screen). The caller makes it with
 `NewStatus(config)` and gives it to `RunWorkspaces`. `Workspaces()` can then be
 called at any time from any goroutine, also before the start and after the end.
 
@@ -1608,6 +1612,49 @@ What a task (`TaskState`) has:
   run is planned for 11:30. After another restart at 11:10 the run of 11:00 counts as missed.
 - A task without an entry in the history has no last run and is never missed. That is
   also so when its last entry was deleted at an earlier start.
+
+#### Screen
+
+`screen.Start` in `internal/screen` serves one page on `127.0.0.1`, at `port` of
+`automation.toml`. `run` calls it before it opens a workspace and stops it after the
+last task has ended, so the page also shows the tasks that are still stopping.
+
+When the port is taken, no task starts and the exit code is 1:
+
+```
+error: port 8080 is taken by another program; set another port with the key "port" in /srv/etl/automation.toml
+```
+
+`listen` first tries to connect to the port. On macOS a program that listens on all
+addresses does not stop another one from opening the same port on `127.0.0.1`, and
+would then lose its local clients.
+
+| Path | Answer |
+|---|---|
+| `/` | the page, with its style and script in it (`page.html`), so it needs no other file |
+| `/tasks` | only the part with the tables, for the refresh |
+
+- Each workspace has a heading and a table with the columns task, state, last start,
+  last duration, next start and skipped runs. One that did not start has the reason
+  instead of the table. The values are those of
+  [Reading the state of the tasks](#reading-the-state-of-the-tasks).
+- Under the phase of a task its state has the result of the last run and whether a
+  planned run was missed. Last start and last duration are those of the last run that
+  has ended; the start of a run that is going on is in the state.
+- The script asks for `/tasks` 2 seconds after each answer and replaces the tables when
+  they have changed. When there is no answer, an error or nothing for 5 seconds, the
+  page says that metis-automation does not answer and how old the tables are, and greys
+  them out. It goes on asking, so it recovers by itself after a restart.
+- Nothing on the page changes anything, and only `GET` and `HEAD` are answered.
+- `guard` is around all routes. It answers 403 to a `Host` other than `127.0.0.1`,
+  `localhost` or `[::1]`, on any port, as `metis serve` does (see
+  [Security model](#security-model)), and sets the headers that keep other web pages
+  from reading or framing the page.
+- There is no login and no token: every person logged in to the server can read the
+  names, the times and the reasons. Names and reasons are escaped by `html/template`,
+  and the Content-Security-Policy runs only the script with the nonce of the response.
+- When the screen ends by itself, a `warning:` line on stderr says so and the tasks run
+  on.
 
 ### State in .automation/
 
@@ -1663,6 +1710,8 @@ changes nothing there and does not start this workspace, see
 error: workspace "shop": taken: a metis-automation already runs the tasks of /srv/etl/shop
 ```
 
+- A second start with the same automation folder does not get that far: the port of the
+  [screen](#screen) is taken.
 - Only the lock counts, not the file, which stays there. The system frees the lock
   when the process ends, also after a SIGKILL or a crash of the server.
 - `metis run` and DuckDB do not inherit the lock. So after a SIGKILL of
@@ -1840,7 +1889,7 @@ Package `internal/automation` holds the rules, `ReadConfig` for
 | Key | Required | Rule |
 |---|---|---|
 | `version` | yes | `1` |
-| `port` | no, 8080 | 1 to 65535 |
+| `port` | no, 8080 | 1 to 65535; the port of the [screen](#screen) |
 | `max_running` | no, 2 | at least 1; see [Limit of running tasks](#limit-of-running-tasks) |
 | `keep_successful_logs` | no, `"24h"` | a duration, for the logs, reports and history entries of `ok` runs |
 | `keep_other_logs` | no, `"720h"` | the same for all other runs |

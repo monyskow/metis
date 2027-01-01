@@ -1,10 +1,11 @@
 # Metis automation: concept
 
 Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
-`metis-automation run` runs the tasks on time, without a screen.
+`metis-automation run` runs the tasks on time.
 Step 3 is built: the run history, the notes of running runs and the deletion of
 old logs. Step 4 is built: several workspaces, the lock and `max_running`.
-Step 6 is built before step 5: the failure command.
+Of step 5 the page with all tasks is built, without the buttons and the task page.
+Step 6 is built: the failure command.
 `docs/architecture.md` describes only what exists.
 
 ## What it is
@@ -196,8 +197,7 @@ run does a full load.
 - One instance per workspace: it holds a lock in `.automation/`, see
   [Lock of a workspace](architecture.md#lock-of-a-workspace). A second one
   warns that the workspace is taken and runs its other workspaces. When it has no
-  other, it ends with an error. The screen will show the workspace as taken (not
-  built yet).
+  other, it ends with an error. The screen shows the workspace as taken.
 - A workspace whose disk hangs does not delay the tasks of the others, except that
   its running tasks hold their places in `max_running` until they end.
 - Disabling a task is stored in `.automation/`, survives a restart and is clearly
@@ -206,8 +206,14 @@ run does a full load.
 ## Screen
 
 One page for all workspaces, grouped by workspace: task, state, last start, last
-duration, next start, and the buttons. A task page shows its run history and the
-log of each run.
+duration, next start, skipped runs, and the buttons. A task page shows its run
+history and the log of each run. The buttons and the task page are not built yet.
+
+While `metis-automation run` runs, the page is at `http://127.0.0.1:8080/`. `port` in
+`automation.toml` sets another port. Two metis-automation on one server need different
+ports: when the port is taken, `run` starts no task and ends with an error. The page
+refreshes itself every 2 seconds and says so when metis-automation does not answer. See
+[Screen](architecture.md#screen).
 
 The server listens on the loopback address only. Every person logged in to the
 server can open it, not only administrators. A web page open in the same browser
@@ -431,7 +437,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL (built), see
    [Cleanup at the start](architecture.md#cleanup-at-the-start).
-5. Screen.
+5. Screen. The page with all tasks is built, see [Screen](architecture.md#screen).
 6. Failure command with an example script (built).
 7. Windows service and packaging. Check whether a user who logs off makes Windows
    send `CTRL_LOGOFF_EVENT` to a `metis run` under the service and so cancels it.

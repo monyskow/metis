@@ -10,11 +10,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/monyskow/metis/internal/automation"
 	"github.com/monyskow/metis/internal/metisrun"
+	"github.com/monyskow/metis/internal/screen"
 )
 
 // Exit codes, with the same meaning as those of metis.
@@ -29,6 +31,7 @@ const usage = `metis-automation: runs metis tasks at planned times (in developme
 Usage:
   metis-automation check [flags]   check automation.toml and the tasks.toml of every workspace
   metis-automation run [flags]     run the tasks of every workspace at their planned times
+                                   and show them on a page for this machine
 
 Run "metis-automation <command> -h" for flags.
 `
@@ -75,17 +78,35 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	// ended this process would leave them running on macOS and Linux.
 	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
-	if !runWorkspaces(ctx, dir, stdout, stderr) {
+	// Caught and dropped, because on Linux it also comes when a browser closes its
+	// connection too early. Without this it would end the process when stdout is
+	// gone. Ignoring it would make every metis run ignore it too.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	if !runWorkspaces(ctx, dir, &stoppingWriter{target: stdout, stop: stop}, stderr) {
 		return exitFailed
 	}
 	return exitOK
 }
 
+// stoppingWriter calls stop when the program that reads target is gone.
+type stoppingWriter struct {
+	target io.Writer
+	stop   func()
+}
+
+func (w *stoppingWriter) Write(p []byte) (int, error) {
+	n, err := w.target.Write(p)
+	if errors.Is(err, syscall.EPIPE) {
+		w.stop()
+	}
+	return n, err
+}
+
 // stopSignals returns the signals that stop the tasks. Besides CTRL+C and
-// SIGTERM these are the two that would end this process without its tasks when
-// the terminal is closed or the program that reads stdout is gone.
+// SIGTERM this is SIGHUP, which would end this process without its tasks when
+// the terminal is closed.
 func stopSignals() []os.Signal {
-	signals := []os.Signal{syscall.SIGTERM, syscall.SIGPIPE}
+	signals := []os.Signal{syscall.SIGTERM}
 	// Catching a signal that is ignored at the start would undo that. nohup
 	// ignores SIGHUP, and a script ignores SIGINT for a program it starts in
 	// the background, so that CTRL+C reaches only the one in the foreground.
@@ -121,8 +142,8 @@ func parseDir(command string, args []string, stderr io.Writer) (dir string, code
 }
 
 // runWorkspaces runs the tasks of every workspace in the automation folder dir
-// until ctx is cancelled. When no task could be started it prints the reasons on
-// stderr and returns false.
+// and serves the screen until ctx is cancelled and the tasks have ended. When no
+// task could be started it prints the reasons on stderr and returns false.
 func runWorkspaces(ctx context.Context, dir string, stdout, stderr io.Writer) bool {
 	config, err := automation.ReadConfig(dir)
 	if err != nil {
@@ -138,7 +159,15 @@ func runWorkspaces(ctx context.Context, dir string, stdout, stderr io.Writer) bo
 		printErrors(stderr, "", err)
 		return false
 	}
-	failures := automation.RunWorkspaces(ctx, metis, config, automation.NewStatus(config), stdout)
+	status := automation.NewStatus(config)
+	// Before the first task: with a taken port nothing may have started.
+	stopScreen, err := screen.Start(config.Port, status.Workspaces, stderr)
+	if err != nil {
+		printErrors(stderr, "", fmt.Errorf("%w; set another port with the key \"port\" in %s", err, filepath.Join(dir, automation.ConfigFile)))
+		return false
+	}
+	failures := automation.RunWorkspaces(ctx, metis, config, status, stdout)
+	stopScreen()
 	for _, failure := range failures {
 		printErrors(stderr, workspaceLabel(failure.Workspace), failure.Err)
 	}
