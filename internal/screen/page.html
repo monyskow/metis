@@ -28,6 +28,7 @@ td { font-variant-numeric: tabular-nums; }
 #no-answer, #refused { border: 1px solid; border-radius: 4px; margin: 1rem 0; padding: 0.5rem 1rem; }
 .outdated { opacity: 0.5; }
 button { font: inherit; white-space: nowrap; }
+button[aria-disabled="true"] { opacity: 0.5; }
 </style>
 </head>
 {{end}}
@@ -47,6 +48,8 @@ const noAnswer = document.getElementById("no-answer");
 const refused = document.getElementById("refused");
 let shownTasks = "";
 let lastAnswer = new Date();
+let lastRefresh = 0; // number of the last refresh that was sent
+let appliedRefresh = 0; // and of the newest one whose result is shown
 
 function showAnswered(answered) {
   // Only on a change, because a screen reader reads the text again each time.
@@ -57,20 +60,39 @@ function showAnswered(answered) {
   tasks.classList.toggle("outdated", !answered);
 }
 
+// Replaces the tables and keeps the focus on the same button.
+function showTasks(newTasks) {
+  const focused = document.activeElement?.dataset.action;
+  tasks.innerHTML = newTasks; // the server has escaped every name and reason
+  shownTasks = newTasks;
+  if (focused) {
+    const buttons = [...tasks.querySelectorAll("button")];
+    buttons.find((button) => button.dataset.action === focused)?.focus({ preventScroll: true });
+  }
+}
+
+// Two refreshes can be on their way at once, because a button sends one too. The
+// result of the older one no longer counts when the newer one is shown.
+function isOutdated(number) {
+  if (number < appliedRefresh) return true;
+  appliedRefresh = number;
+  return false;
+}
+
 async function refresh() {
+  const number = ++lastRefresh;
   try {
     const response = await fetch("/tasks", { signal: AbortSignal.timeout(answerLimit) });
     if (!response.ok) throw new Error(response.statusText);
     const newTasks = await response.text();
+    if (isOutdated(number)) return;
     // Without a change the page stays as it is, so that selected text stays selected.
-    if (newTasks !== shownTasks) {
-      tasks.innerHTML = newTasks; // the server has escaped every name and reason
-      shownTasks = newTasks;
-    }
+    // A button that is held down would lose its click, so the next refresh does it then.
+    if (newTasks !== shownTasks && !tasks.querySelector("button:active")) showTasks(newTasks);
     lastAnswer = new Date();
     showAnswered(true);
   } catch {
-    showAnswered(false);
+    if (!isOutdated(number)) showAnswered(false);
   }
 }
 
@@ -85,9 +107,10 @@ function showRefused(reason) {
   refused.hidden = reason === "";
 }
 
-// Sends the request of a button, whose address is in data-action.
+// Sends the request of a button, whose address is in data-action. The button is not
+// really disabled, because it would lose the focus.
 async function press(button) {
-  button.disabled = true;
+  button.ariaDisabled = "true";
   showRefused("");
   try {
     const response = await fetch(button.dataset.action, {
@@ -99,14 +122,14 @@ async function press(button) {
   } catch {
     showRefused("metis-automation did not answer, so it is not known whether the button had an effect.");
   }
-  button.disabled = false; // the refresh replaces it when the state has changed
+  button.ariaDisabled = "false"; // the refresh replaces it when the state has changed
   await refresh();
 }
 
 // On the element around the tables, because a refresh replaces the buttons.
 tasks.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-action]");
-  if (button) press(button);
+  if (button && button.ariaDisabled !== "true") press(button);
 });
 </script>
 </body>
@@ -182,7 +205,7 @@ tasks.addEventListener("click", (event) => {
 <td>{{duration .LastStart .LastDuration .LastResult}}</td>
 <td>{{clock .Next}}</td>
 <td>{{.Skipped}}</td>
-<td><button type="button" data-action="/run?workspace={{$workspace}}&amp;name={{.Name}}"{{if busy .Phase}} disabled{{end}}>Run now</button></td>
+<td><button type="button" data-action="/run?workspace={{$workspace}}&amp;name={{.Name}}"{{if busy .Phase}} aria-disabled="true"{{end}}>Run now</button></td>
 </tr>
 {{- end}}
 </tbody>

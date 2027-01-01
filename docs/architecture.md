@@ -1681,6 +1681,8 @@ would then lose its local clients.
   them out. It goes on asking, so it recovers by itself after a restart.
 - The action of a task is the button "Run now". It is disabled while the task is running or
   queued. The page refreshes right after the answer, and a refusal is shown above the tables.
+  A refresh keeps the focus on a button, and waits while a button is held down. Otherwise
+  the click would be lost. The answer of an older refresh never replaces that of a newer one.
 - `/run` is the only path that changes something, see
   [Check of changing requests](#check-of-changing-requests). The others answer only `GET`
   and `HEAD`.

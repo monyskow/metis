@@ -215,7 +215,7 @@ func TestRunNowButtonDisabled(t *testing.T) {
 		automation.PhaseWaiting: false, automation.PhaseWaitingForRetry: false, automation.PhaseQueued: true, automation.PhaseRunning: true,
 	} {
 		page := newRunScreen(automation.TaskState{Name: "load", Phase: phase}).send(http.MethodGet, "/", nil).Body.String()
-		if got := strings.Contains(page, " disabled>Run now</button>"); got != want {
+		if got := strings.Contains(page, ` aria-disabled="true">Run now</button>`); got != want {
 			t.Errorf("%s: the button is disabled: %t, want %t", phase, got, want)
 		}
 	}
