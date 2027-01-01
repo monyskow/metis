@@ -310,6 +310,34 @@ func TestDeleteOldWhileAppending(t *testing.T) {
 	}
 }
 
+// A page that is just reading the history or a log of an old run does not stop the
+// deletion, and reads on. Without special care this fails on Windows only.
+func TestDeleteOldWhileReading(t *testing.T) {
+	d := newDeletionTest(t)
+	d.addRun("run-20260101-000000", metisrun.StateOK, 60*day)
+	d.addRun("run-20260310-110000", metisrun.StateOK, time.Hour)
+	before := d.read(".automation/history.jsonl")
+	history, err := openHistory(d.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = history.Close() }()
+	log, err := OpenRunLog(d.dir, "logs/run-20260101-000000.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+
+	d.mustDelete()
+	d.checkLogs("run-20260310-110000.json", "run-20260310-110000.log")
+	d.checkHistory("logs/run-20260310-110000.log")
+	for file, want := range map[*os.File]string{history: before, log: "log"} {
+		if content, err := io.ReadAll(file); string(content) != want || err != nil {
+			t.Errorf("%s: %q, %v, want %q", file.Name(), content, err, want)
+		}
+	}
+}
+
 func TestDeleteOldStopped(t *testing.T) {
 	d := newDeletionTest(t)
 	d.addRun("run-20260101-000000", metisrun.StateOK, 60*day)

@@ -1680,6 +1680,13 @@ is the start of the run that is going on, with a link to its log.
   character, also `/` and `..`.
 - Reading the disk of a workspace is given up after 5 seconds (`readDisk`), and the page
   says so. The tasks never wait for a page.
+- At most 8 requests read the disk of one workspace at once, others wait for their turn
+  within the 5 seconds. While a read still hangs, the next requests for that workspace
+  get the message at once. Without this each request would leave a thread that hangs,
+  and Go ends the process at 10,000 threads. Logs are read under the same rule, piece
+  by piece, and a browser that is slow to take a piece holds no place.
+- Each piece of 32 KiB of an answer has 10 seconds, so a long history and a large log also
+  get through a slow SSH tunnel.
 
 ##### Logs on the screen
 
@@ -1694,8 +1701,8 @@ A log opens only when all of this is so:
    be a link, as in the deletion of old runs.
 
 - The answer is `text/plain` with `nosniff`, so a browser never renders a log as HTML.
-- The log is copied in pieces and never as a whole in memory. Each piece has 10 seconds,
-  so a large log also gets through a slow SSH tunnel.
+- The log is copied in pieces and never as a whole in memory. When the disk hangs in the
+  middle, the answer ends there and the browser sees that it is not complete.
 - The log of a run that is going on is shown up to the moment of the request.
 - Otherwise a page has the reason: the log has been deleted, no run of the task has it
   (also when its old entry was deleted with it), the history cannot be read, or the log
@@ -1793,6 +1800,12 @@ up to an hour longer.
   `history.jsonl` by a rename. A crash or a full disk leaves the old file or the new
   one. Entries appended in the meantime are copied under a lock that also every
   append takes, so an append waits only for that copy and the rename.
+- A page of the [screen](#screen) can read the history or a log at that moment. It takes
+  no lock, because its disk can hang. Windows replaces or deletes an open file only
+  when it was opened with `FILE_SHARE_DELETE`, and only with POSIX semantics. `os.Root`
+  does both and `os.Open` and `os.Rename` do not, so `openHistory`, `OpenRunLog` and
+  `renameHistory` use it. On a file system without POSIX semantics, such as FAT, the
+  rename fails then, and the entries go an hour later.
 - A stop ends the deletion before the next file and waits at most 2 seconds for a
   disk that hangs. Entries whose files are already gone go at the next start.
 

@@ -225,12 +225,24 @@ func (d *logDeletion) replaceHistory(kept []byte, size int64) error {
 	}
 	// Windows does not rename an open file.
 	if err = errors.Join(err, file.Close()); err == nil {
-		err = os.Rename(newPath, d.statePath(HistoryFile))
+		err = renameHistory(filepath.Join(d.ws.Path, StateDir))
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(newPath))
 	}
 	return nil
+}
+
+// renameHistory renames the new history file to the history file. Somebody can just
+// be reading the old one, see openHistory. On Windows only the rename of os.Root
+// replaces an open file, os.Rename does not.
+func renameHistory(stateDir string) error {
+	dir, err := os.OpenRoot(stateDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return dir.Rename(newHistoryFile, HistoryFile)
 }
 
 // copyAppended copies what was added to the history file after its first size

@@ -11,12 +11,16 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -429,23 +433,208 @@ func TestLargeGrowingLog(t *testing.T) {
 	}
 }
 
-// A disk that hangs gives an answer, and what it returns too late is let go.
+// The page of a long history may take longer than requestLimit too. It has every run.
+func TestLongHistorySlowBrowser(t *testing.T) {
+	const runs = 20_000
+	history := make([]automation.HistoryEntry, runs)
+	for i := range history {
+		history[i] = run(time.Duration(i)*time.Second, 1, metisrun.StateOK, loadLog)
+	}
+	shop := newShop(t, nil, history...)
+	server := httptest.NewUnstartedServer(newHandler(func() []automation.WorkspaceState { return []automation.WorkspaceState{shop} }))
+	server.Config.WriteTimeout = 100 * time.Millisecond
+	server.Start()
+	defer server.Close()
+	response, err := http.Get(server.URL + "/task?workspace=shop&name=load")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	time.Sleep(3 * server.Config.WriteTimeout)
+	page, err := io.ReadAll(response.Body)
+	if count := strings.Count(string(page), ">log</a>"); count != runs || err != nil {
+		t.Errorf("%d runs in %d bytes, %v, want %d", count, len(page), err, runs)
+	}
+}
+
+// A page is one write for the template, and each of its pieces needs a limit of its
+// own.
+func TestPatientWriterPieces(t *testing.T) {
+	var pieces []int
+	var got strings.Builder
+	target := writerFunc(func(p []byte) (int, error) {
+		pieces = append(pieces, len(p))
+		return got.Write(p)
+	})
+	text := strings.Repeat("abc", pieceSize)
+	writer := &patientWriter{target, http.NewResponseController(httptest.NewRecorder())}
+	if n, err := io.WriteString(writer, text); n != len(text) || err != nil || got.String() != text {
+		t.Errorf("wrote %d of %d bytes, %v", n, len(text), err)
+	}
+	if want := []int{pieceSize, pieceSize, pieceSize}; !slices.Equal(pieces, want) {
+		t.Errorf("pieces %d, want %d", pieces, want)
+	}
+}
+
+// writerFunc is a response that is not one.
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func newDisk() *workspaceDisk { return (&workspaceDisks{}).of("shop") }
+
+// However many requests come while the disk hangs, only maxReads of them wait for it,
+// and the later ones get their answer at once. When the disk answers again, so do the
+// pages, and what came too late is let go.
 func TestDiskHangs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		disk := newDisk()
 		hang := make(chan struct{})
-		discarded := ""
-		begin := time.Now()
-		_, err := readDisk(func() (string, error) {
+		var started, discarded atomic.Int32
+		read := func() (string, error) {
+			started.Add(1)
 			<-hang
-			return "late", nil
-		}, func(value string) { discarded = value })
-		if err == nil || time.Since(begin) != diskLimit {
-			t.Errorf("error %v after %s, want one after %s", err, time.Since(begin), diskLimit)
+			return "text", nil
+		}
+		request := func() error {
+			_, err := readDisk(disk, read, func(string) { discarded.Add(1) })
+			return err
+		}
+		begin := time.Now()
+		var requests sync.WaitGroup
+		for range 1000 {
+			requests.Go(func() {
+				if err := request(); err == nil {
+					t.Error("no error while the disk hangs")
+				}
+			})
+		}
+		requests.Wait()
+		if took := time.Since(begin); took != diskLimit {
+			t.Errorf("the answers took %s, want %s", took, diskLimit)
+		}
+		begin = time.Now()
+		for range 1000 {
+			if err := request(); err == nil || time.Since(begin) != 0 {
+				t.Fatalf("error %v after %s, want one at once", err, time.Since(begin))
+			}
+		}
+		if started.Load() != maxReads {
+			t.Errorf("%d reads hang, want %d", started.Load(), maxReads)
 		}
 		close(hang)
 		synctest.Wait()
-		if discarded != "late" {
-			t.Errorf("discarded %q, want the late result", discarded)
+		if discarded.Load() != maxReads {
+			t.Errorf("%d late results let go, want %d", discarded.Load(), maxReads)
+		}
+		if err := request(); err != nil {
+			t.Errorf("the disk answers again, but the request gets %v", err)
 		}
 	})
+}
+
+// More requests than places take turns on a disk that works.
+func TestDiskParallelRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		disk := newDisk()
+		var requests sync.WaitGroup
+		for range 10 * maxReads {
+			requests.Go(func() {
+				text, err := readDisk(disk, func() (string, error) {
+					time.Sleep(100 * time.Millisecond)
+					return "text", nil
+				}, nil)
+				if text != "text" || err != nil {
+					t.Errorf("%q, %v, want the text", text, err)
+				}
+			})
+		}
+		requests.Wait()
+	})
+}
+
+// readerFunc is a file that is not one.
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// The disk can also hang in the middle of a log. A browser that is slow to take the
+// text holds no place meanwhile.
+func TestDiskHangsInLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		disk := newDisk()
+		hang := make(chan struct{})
+		reads := 0
+		log := &diskReader{disk, readerFunc(func(p []byte) (int, error) {
+			if reads++; reads > 1 {
+				<-hang
+			}
+			return copy(p, "piece"), nil
+		})}
+		p := make([]byte, 100)
+		if n, err := log.Read(p); string(p[:n]) != "piece" || err != nil {
+			t.Errorf("read %q, %v", p[:n], err)
+		}
+		synctest.Wait()
+		if len(disk.places) != 0 {
+			t.Error("a place is taken between two reads")
+		}
+		clear(p)
+		begin := time.Now()
+		if n, err := log.Read(p); n != 0 || err == nil || time.Since(begin) != diskLimit {
+			t.Errorf("%d bytes, %v after %s, want an error after %s", n, err, time.Since(begin), diskLimit)
+		}
+		if len(disk.places) != 1 {
+			t.Errorf("%d places taken, want the one of the late read", len(disk.places))
+		}
+		close(hang)
+		synctest.Wait()
+		if p[0] != 0 {
+			t.Error("the late read wrote into memory that the caller uses again")
+		}
+	})
+}
+
+// A disk that hangs is a message on the pages of its workspace. Those of another
+// workspace work.
+func TestHangingWorkspace(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no named pipes in a folder")
+	}
+	shop := newShop(t, nil)
+	erp := newShop(t, map[string]string{loadLog: "the log"}, run(0, 1, metisrun.StateOK, loadLog))
+	erp.Name = "erp"
+	// Opening a named pipe waits for the other side.
+	history := filepath.Join(shop.Path, automation.StateDir, automation.HistoryFile)
+	if err := os.Remove(history); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mkfifo", history).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v: %s", err, out)
+	}
+	t.Cleanup(func() {
+		pipe, err := os.OpenFile(history, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond) // until the readers have it open and see its end
+		_ = pipe.Close()
+	})
+	handler := newHandler(func() []automation.WorkspaceState { return []automation.WorkspaceState{shop, erp} })
+	check := func(path string, want string) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Host = "localhost"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if !strings.Contains(response.Body.String(), want) {
+			t.Errorf("%s: no %q in %s", path, want, response.Body)
+		}
+	}
+	check("/task?workspace=shop&name=load", "The run history cannot be read: the disk did not answer within 5s")
+	check("/task?workspace=shop&name=load", "The run history cannot be read: the disk still does not answer")
+	check(logURL("load", loadLog), "cannot be opened: the disk still does not answer")
+	check("/task?workspace=erp&name=load", ">log</a>")
+	check("/log?workspace=erp&task=load&file="+loadLog, "the log")
 }

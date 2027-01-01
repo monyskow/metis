@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/monyskow/metis/internal/automation"
@@ -31,13 +33,21 @@ const (
 	// loopback the answer comes at once, but Windows tries a closed port again.
 	probeLimit = 500 * time.Millisecond
 
-	// requestLimit bounds reading a request and writing its answer. For a log it
-	// bounds each piece, because a large one can take longer over an SSH tunnel.
+	// requestLimit bounds reading a request and writing each piece of its answer. A
+	// large log or a long history can take longer over an SSH tunnel.
 	requestLimit = 10 * time.Second
 
 	// diskLimit bounds the wait for the disk of a workspace. It is shorter than
 	// requestLimit, so that there is time left to say that the disk hangs.
 	diskLimit = 5 * time.Second
+
+	// maxReads is how many requests read the disk of one workspace at once. Each one
+	// that hangs holds a thread, and Go ends the whole process, with all tasks, at
+	// 10,000 threads.
+	maxReads = 8
+
+	// pieceSize is the part of a response that has a requestLimit of its own.
+	pieceSize = 32 * 1024
 )
 
 // contentPolicy is the Content-Security-Policy of every response. The page adds
@@ -117,6 +127,7 @@ func listen(port int) (net.Listener, error) {
 // newHandler returns the handler of all requests to the screen.
 func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	routes := http.NewServeMux()
+	disks := &workspaceDisks{}
 	routes.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		renderPage(w, http.StatusOK, "page", "metis-automation", workspaces())
 	})
@@ -127,11 +138,11 @@ func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	// path, one like "../x" would lead to another address.
 	routes.HandleFunc("GET /task", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		serveTask(w, workspaces(), query.Get("workspace"), query.Get("name"))
+		serveTask(w, disks, workspaces(), query.Get("workspace"), query.Get("name"))
 	})
 	routes.HandleFunc("GET /log", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		serveLog(w, workspaces(), query.Get("workspace"), query.Get("task"), query.Get("file"))
+		serveLog(w, disks, workspaces(), query.Get("workspace"), query.Get("task"), query.Get("file"))
 	})
 	return guard(routes)
 }
@@ -171,26 +182,27 @@ func isLoopbackHost(hostport string) bool {
 }
 
 // serveTask answers with the page of a task.
-func serveTask(w http.ResponseWriter, workspaces []automation.WorkspaceState, workspace, name string) {
+func serveTask(w http.ResponseWriter, disks *workspaceDisks, workspaces []automation.WorkspaceState, workspace, name string) {
 	ws, task, problem := findTask(workspaces, workspace, name)
 	if problem != "" {
 		renderMessage(w, http.StatusNotFound, problem)
 		return
 	}
-	runs, err := readDisk(func() ([]automation.HistoryEntry, error) { return readRuns(ws.Path, task.Name) }, nil)
+	runs, err := readDisk(disks.of(ws.Name), func() ([]automation.HistoryEntry, error) { return readRuns(ws.Path, task.Name) }, nil)
 	renderPage(w, http.StatusOK, "task", task.Name, taskPage{Workspace: ws.Name, Task: task, Runs: runs, HistoryErr: err})
 }
 
 // serveLog answers with the text of a log that a run of the task has.
-func serveLog(w http.ResponseWriter, workspaces []automation.WorkspaceState, workspace, name, file string) {
+func serveLog(w http.ResponseWriter, disks *workspaceDisks, workspaces []automation.WorkspaceState, workspace, name, file string) {
 	ws, task, problem := findTask(workspaces, workspace, name)
 	if problem != "" {
 		renderMessage(w, http.StatusNotFound, problem)
 		return
 	}
-	log, err := readDisk(
-		func() (*os.File, error) { return openLog(ws.Path, task, file) },
-		func(log *os.File) { _ = log.Close() })
+	disk := disks.of(ws.Name)
+	log, err := readDisk(disk,
+		func() (sizedLog, error) { return openLog(ws.Path, task, file) },
+		func(log sizedLog) { _ = log.Close() })
 	switch {
 	case errors.Is(err, errNotNamed):
 		renderMessage(w, http.StatusNotFound, fmt.Sprintf("No run of the task %s has the log %q. Old runs are deleted together with their logs, so it may have been deleted.", task.Name, file))
@@ -203,15 +215,10 @@ func serveLog(w http.ResponseWriter, workspaces []automation.WorkspaceState, wor
 		return
 	}
 	defer func() { _ = log.Close() }()
-	info, err := log.Stat()
-	if err != nil {
-		renderMessage(w, http.StatusInternalServerError, fmt.Sprintf("The log %s cannot be read: %v", file, err))
-		return
-	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-	// Up to the size of now, because a run that is going on adds to its log.
-	_, _ = io.CopyN(&patientWriter{w, http.NewResponseController(w)}, log, info.Size()) // fails only when the browser or the disk is gone
+	w.Header().Set("Content-Length", strconv.FormatInt(log.size, 10))
+	// Not further than the size, because a run that is going on adds to its log.
+	_, _ = io.CopyN(newPatientWriter(w), &diskReader{disk, log}, log.size) // fails only when the browser or the disk is gone
 }
 
 // findTask returns the task with the given name in the workspace with the given
@@ -243,28 +250,69 @@ func readRuns(workspaceDir, task string) ([]automation.HistoryEntry, error) {
 	return runs, err
 }
 
+// sizedLog is an open log with the size that it had when it was opened.
+type sizedLog struct {
+	*os.File
+	size int64
+}
+
 // openLog opens a log only when the running run or the history of the task names
 // it. So no request can choose another file.
-func openLog(workspaceDir string, task automation.TaskState, file string) (*os.File, error) {
+func openLog(workspaceDir string, task automation.TaskState, file string) (sizedLog, error) {
 	if file == "" {
-		return nil, errNotNamed // as in the entry of a run without a log
+		return sizedLog{}, errNotNamed // as in the entry of a run without a log
 	}
-	if file == task.RunningLog {
-		return automation.OpenRunLog(workspaceDir, file)
+	if file != task.RunningLog {
+		runs, err := readRuns(workspaceDir, task.Name)
+		if err != nil {
+			return sizedLog{}, err
+		}
+		if !slices.ContainsFunc(runs, func(run automation.HistoryEntry) bool { return run.Log == file }) {
+			return sizedLog{}, errNotNamed
+		}
 	}
-	runs, err := readRuns(workspaceDir, task.Name)
+	log, err := automation.OpenRunLog(workspaceDir, file)
 	if err != nil {
-		return nil, err
+		return sizedLog{}, err
 	}
-	if !slices.ContainsFunc(runs, func(run automation.HistoryEntry) bool { return run.Log == file }) {
-		return nil, errNotNamed
+	info, err := log.Stat()
+	if err != nil {
+		return sizedLog{}, errors.Join(err, log.Close())
 	}
-	return automation.OpenRunLog(workspaceDir, file)
+	return sizedLog{log, info.Size()}, nil
+}
+
+// workspaceDisks has the workspaceDisk of each workspace that was read, by its name.
+type workspaceDisks struct {
+	byName sync.Map
+}
+
+func (d *workspaceDisks) of(workspace string) *workspaceDisk {
+	disk, _ := d.byName.LoadOrStore(workspace, &workspaceDisk{places: make(chan struct{}, maxReads)})
+	return disk.(*workspaceDisk)
+}
+
+// workspaceDisk bounds how many requests wait for the disk of a workspace.
+type workspaceDisk struct {
+	places chan struct{} // has a value for each read that goes on, also a late one
+	late   atomic.Int32  // the reads that no request waits for any more
 }
 
 // readDisk returns the result of read, or an error when the disk hangs longer than
-// diskLimit. A result that comes later goes to discard, which may be nil.
-func readDisk[T any](read func() (T, error), discard func(T)) (T, error) {
+// diskLimit. A result that comes later goes to discard, which may be nil. While an
+// earlier read still hangs, readDisk does not wait at all.
+func readDisk[T any](disk *workspaceDisk, read func() (T, error), discard func(T)) (T, error) {
+	var none T
+	if disk.late.Load() > 0 {
+		return none, errors.New("the disk still does not answer")
+	}
+	errLimit := fmt.Errorf("the disk did not answer within %s", diskLimit)
+	limit := time.After(diskLimit)
+	select {
+	case disk.places <- struct{}{}:
+	case <-limit:
+		return none, errLimit
+	}
 	type result struct {
 		value T
 		err   error
@@ -272,6 +320,7 @@ func readDisk[T any](read func() (T, error), discard func(T)) (T, error) {
 	results := make(chan result)
 	givenUp := make(chan struct{})
 	go func() {
+		defer func() { <-disk.places }()
 		value, err := read()
 		select {
 		case results <- result{value, err}:
@@ -279,16 +328,34 @@ func readDisk[T any](read func() (T, error), discard func(T)) (T, error) {
 			if err == nil && discard != nil {
 				discard(value)
 			}
+			disk.late.Add(-1)
 		}
 	}()
 	select {
 	case result := <-results:
 		return result.value, result.err
-	case <-time.After(diskLimit):
+	case <-limit:
+		disk.late.Add(1)
 		close(givenUp)
-		var none T
-		return none, fmt.Errorf("the disk did not answer within %s", diskLimit)
+		return none, errLimit
 	}
+}
+
+// diskReader reads a file with readDisk. Between two reads, while the browser takes
+// the text, it holds no place. So slow browsers do not keep others waiting.
+type diskReader struct {
+	disk *workspaceDisk
+	file io.Reader
+}
+
+func (r *diskReader) Read(p []byte) (int, error) {
+	content, err := readDisk(r.disk, func() ([]byte, error) {
+		// Not into p, which the caller can use again while a late read still writes.
+		piece := make([]byte, len(p))
+		n, err := r.file.Read(piece)
+		return piece[:n], err
+	}, nil)
+	return copy(p, content), err
 }
 
 // patientWriter gives every piece of a response a requestLimit of its own.
@@ -297,10 +364,22 @@ type patientWriter struct {
 	controller *http.ResponseController
 }
 
+func newPatientWriter(w http.ResponseWriter) *patientWriter {
+	return &patientWriter{w, http.NewResponseController(w)}
+}
+
 func (w *patientWriter) Write(p []byte) (int, error) {
-	// Without support for it, the limit of the whole response stays.
-	_ = w.controller.SetWriteDeadline(time.Now().Add(requestLimit))
-	return w.target.Write(p)
+	written := 0
+	for piece := range slices.Chunk(p, pieceSize) {
+		// Without support for it, the limit of the whole response stays.
+		_ = w.controller.SetWriteDeadline(time.Now().Add(requestLimit))
+		n, err := w.target.Write(piece)
+		written += n
+		if err != nil {
+			return written, err
+		}
+	}
+	return written, nil
 }
 
 // renderMessage answers with a page that has only a message.
@@ -325,7 +404,7 @@ func render(w http.ResponseWriter, code int, name string, data any) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
-	_, _ = content.WriteTo(w) // fails only when the browser is gone
+	_, _ = content.WriteTo(newPatientWriter(w)) // fails only when the browser is gone
 }
 
 // clock returns the local time of the server, or "-" for no time.
