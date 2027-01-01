@@ -159,17 +159,19 @@ func TestReadEarlierRuns(t *testing.T) {
 		// A run from before, recorded later.
 		{Task: "load", Planned: start, Start: start.Add(time.Minute), End: start.Add(3 * time.Hour), Result: ResultCutOff},
 		{Task: "load"},
+		// The clock was a year ahead.
+		{Task: "load", Planned: start.AddDate(1, 0, 0), Start: start.AddDate(1, 0, 0), End: start.AddDate(1, 0, 1), Result: metisrun.StateFailed},
 	} {
 		if err := appendHistory(dir, entry); err != nil {
 			t.Fatal(err)
 		}
 	}
-	earlier := readEarlierRuns(dir)
+	earlier := readEarlierRuns(dir, start.Add(4*time.Hour))
 	if earlier.err != nil {
 		t.Fatal(earlier.err)
 	}
 	if last := earlier.last["load"]; last.Result != metisrun.StateOK || lastDuration(last) != time.Hour {
-		t.Errorf("last run %+v, want the one that started last", last)
+		t.Errorf("last run %+v, want the one that started last before the start", last)
 	}
 	if took := lastDuration(HistoryEntry{Start: start, End: start.Add(time.Hour), Result: ResultCutOff}); took != 0 {
 		t.Errorf("a run that was cut off took %s, want 0 for unknown", took)

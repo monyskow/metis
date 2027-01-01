@@ -84,8 +84,9 @@ func runWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 	}
 	cleanUpLeftovers(ctx, ws.Path, record, cleanupLimit, lines.print)
 	earlier := make(chan earlierRuns, 1)
+	start := time.Now()
 	go func() {
-		earlier <- readEarlierRuns(ws.Path)
+		earlier <- readEarlierRuns(ws.Path, start)
 		// Not before: it can delete the entry of the last run of a task.
 		deletion.start(ctx)
 	}()

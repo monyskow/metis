@@ -1595,11 +1595,17 @@ What a task (`TaskState`) has:
   and before the first [deletion of old runs](#deletion-of-old-runs), which can remove
   the entry. Until it is read, a task has no last run. A run that has ended since the
   start is not replaced. When the history cannot be read, `HistoryErr` says why.
+- An entry that starts after the start of metis-automation is ignored. It was written
+  while the clock of the server was ahead, and would hide all later runs.
 - A run is missed when the first planned time after the end of the last run is not
   after the start of metis-automation. This uses the `tasks.toml` of today. A planned
   time that passed during the last run was skipped, not missed. For a `cut off` run the
   time after its start counts, because its end is not known. For the same reason it
   has no duration.
+- The plan of an earlier metis-automation is not stored. With `every`, `Missed` counts on
+  from the last run, although each start plans again from its own time. So it can be
+  true too early: with `every = "1h"`, a last run at 10:00 and a restart at 10:30, the next
+  run is planned for 11:30. After another restart at 11:10 the run of 11:00 counts as missed.
 - A task without an entry in the history has no last run and is never missed. That is
   also so when its last entry was deleted at an earlier start.
 

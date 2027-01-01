@@ -122,8 +122,9 @@ type earlierRuns struct {
 	err  error
 }
 
-// readEarlierRuns reads the last run of each task from the history.
-func readEarlierRuns(workspaceDir string) earlierRuns {
+// readEarlierRuns reads the last run of each task before start, the start of
+// metis-automation, from the history.
+func readEarlierRuns(workspaceDir string, start time.Time) earlierRuns {
 	history, err := ReadHistory(workspaceDir)
 	if err != nil {
 		return earlierRuns{err: err}
@@ -132,6 +133,11 @@ func readEarlierRuns(workspaceDir string) earlierRuns {
 	for _, entry := range history {
 		if entry.Planned.IsZero() || entry.Start.IsZero() || entry.End.IsZero() {
 			continue // damaged
+		}
+		// Written while the clock of the server was ahead. It would hide every later
+		// run until the clock gets there.
+		if entry.Start.After(start) {
+			continue
 		}
 		// Not simply the last line: a run that could not be recorded when it ended
 		// is added as cut off at a later start.
@@ -145,6 +151,11 @@ func readEarlierRuns(workspaceDir string) earlierRuns {
 // missedSince reports whether a run of the task was planned after its last run and
 // not later than start, the start of metis-automation. Times that passed while the
 // last run was going on do not count: they were skipped, not missed.
+//
+// The plan of an earlier process is not stored. For a task with Every the times are
+// counted on from the last run, although each start plans again from its own time.
+// So after a start without a run of the task, the next start can report a run as
+// missed that was planned for later.
 func (t Task) missedSince(last HistoryEntry, start time.Time, zone *time.Location) bool {
 	alive := last.End
 	if last.Result == ResultCutOff {
