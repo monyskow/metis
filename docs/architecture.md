@@ -1788,9 +1788,17 @@ There are three outcomes, and the page shows the reason of the last two above th
   answers later, the change is stored or fails as always. The refresh goes on all the time, so
   the tables then show a stored change. The reason of a late failure is not shown anywhere.
 - While a change that was given up still waits, every other change of a task in that workspace
-  is refused at once with 409, `an earlier change still waits for the disk and can still be stored`. It would only wait behind
-  the first one, and each click would leave one more goroutine. "Run now" and "Stop" do not
-  need the disk and work, and so do the other workspaces.
+  is refused at once with 409, `an earlier change in this workspace still waits for the disk and can
+  still be stored`. It would only wait behind the first one, and each click would leave one more
+  goroutine.
+- Before the 10 seconds are over, at most 2 changes of a workspace wait, and at most 3 of all
+  workspaces together. One more is refused at once with 409 too. Each waiting request holds a
+  connection, and a browser opens only 6 to one address. Without the limit, clicks on 6 tasks
+  would stop the refresh, and the page would say that metis-automation does not answer. The limit for all is needed
+  because several workspaces can be on the same disk. That of a workspace is smaller, so that one
+  disk that hangs leaves a place for the others. On a disk that works, a change takes
+  milliseconds, so quick clicks on several tasks are all stored.
+- "Run now" and "Stop" do not need the disk and work all the time, in every workspace.
 - A stop of metis-automation can also leave it open whether a change is stored
   (`ErrStoredUnknown`). That is the 504 too.
 - 10 seconds is also the `WriteTimeout` of the server, so `changeTask` sets a new write limit

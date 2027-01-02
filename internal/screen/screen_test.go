@@ -715,7 +715,7 @@ type writerFunc func(p []byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-func newDisk() *workspaceDisk { return (&workspaceDisks{}).of("shop") }
+func newDisk() *workspaceDisk { return newWorkspaceDisks().of("shop") }
 
 // However many requests come while the disk hangs, only maxReads of them wait for it,
 // and the later ones get their answer at once. When the disk answers again, so do the

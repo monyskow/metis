@@ -50,6 +50,15 @@ const (
 	// than changeLimit, so that the page gets the answer that comes after it.
 	pressLimit = changeLimit + 5*time.Second
 
+	// maxWaitingChanges is how many requests wait for a change to be stored at once,
+	// in all workspaces. Each one holds a connection, and a browser opens only 6 to
+	// one address. The others are for the refresh, "run now" and "stop".
+	maxWaitingChanges = 3
+
+	// maxChanges is how many changes of one workspace wait for its disk. It is less
+	// than maxWaitingChanges, so that one disk that hangs leaves a place for others.
+	maxChanges = 2
+
 	// maxReads is how many requests read the disk of one workspace at once. Each one
 	// that hangs holds a thread, and Go ends the whole process, with all tasks, at
 	// 10,000 threads.
@@ -155,7 +164,7 @@ func listen(port int) (net.Listener, error) {
 // newHandler returns the handler of all requests to the screen.
 func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	routes := http.NewServeMux()
-	disks := &workspaceDisks{}
+	disks := newWorkspaceDisks()
 	token := rand.Text()
 	routes.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		renderPage(w, http.StatusOK, "page", "metis-automation", taskTables{token, workspaces()})
@@ -181,12 +190,12 @@ func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	})
 	routes.HandleFunc("POST /disable", func(w http.ResponseWriter, r *http.Request) {
 		changeTask(w, r, workspaces(), "disabled", func(ws automation.WorkspaceState, task string) error {
-			return storeChange(disks.of(ws.Name), func() error { return ws.Disable(task) })
+			return disks.storeChange(ws.Name, func() error { return ws.Disable(task) })
 		})
 	})
 	routes.HandleFunc("POST /enable", func(w http.ResponseWriter, r *http.Request) {
 		changeTask(w, r, workspaces(), "enabled", func(ws automation.WorkspaceState, task string) error {
-			return storeChange(disks.of(ws.Name), func() error { return ws.Enable(task) })
+			return disks.storeChange(ws.Name, func() error { return ws.Enable(task) })
 		})
 	})
 	return guard(routes, token)
@@ -272,19 +281,36 @@ func changeTask(w http.ResponseWriter, r *http.Request, workspaces []automation.
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// storeChange returns the result of change, which waits for the disk, or
-// automation.ErrStoredUnknown when that takes longer than changeLimit. The change is
-// not taken back then and can still be stored. Until it has ended, storeChange refuses
-// every other change of the workspace at once, because it would only wait behind it.
-func storeChange(disk *workspaceDisk, change func() error) error {
+// storeChange returns the result of change, which waits for the disk of the
+// workspace, or automation.ErrStoredUnknown when that takes longer than changeLimit.
+// The change is not taken back then and can still be stored. Until it has ended,
+// every other change of the workspace is refused at once, because it would only wait
+// behind it. So is one for which there is no place: to wait for a place would hold a
+// connection of the browser, see maxWaitingChanges.
+func (d *workspaceDisks) storeChange(workspace string, change func() error) error {
+	disk := d.of(workspace)
+	errDiskBusy := errors.New("an earlier change in this workspace still waits for the disk and can still be stored")
 	if disk.lateChanges.Load() > 0 {
-		return errors.New("an earlier change still waits for the disk and can still be stored")
+		return errDiskBusy
+	}
+	select {
+	case disk.changes <- struct{}{}:
+	default:
+		return errDiskBusy
+	}
+	select {
+	case d.waitingChanges <- struct{}{}:
+		defer func() { <-d.waitingChanges }()
+	default:
+		<-disk.changes
+		return errors.New("earlier changes, also in other workspaces, still wait for the disk")
 	}
 	var result error // must not be read before ended is closed
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
 		result = change()
+		<-disk.changes
 	}()
 	select {
 	case <-ended:
@@ -402,11 +428,16 @@ func openLog(workspaceDir string, task automation.TaskState, file string) (sized
 
 // workspaceDisks has the workspaceDisk of each workspace that was used, by its name.
 type workspaceDisks struct {
-	byName sync.Map
+	byName         sync.Map
+	waitingChanges chan struct{} // has a value for each request that waits for a change
+}
+
+func newWorkspaceDisks() *workspaceDisks {
+	return &workspaceDisks{waitingChanges: make(chan struct{}, maxWaitingChanges)}
 }
 
 func (d *workspaceDisks) of(workspace string) *workspaceDisk {
-	disk, _ := d.byName.LoadOrStore(workspace, &workspaceDisk{places: make(chan struct{}, maxReads)})
+	disk, _ := d.byName.LoadOrStore(workspace, &workspaceDisk{places: make(chan struct{}, maxReads), changes: make(chan struct{}, maxChanges)})
 	return disk.(*workspaceDisk)
 }
 
@@ -415,6 +446,8 @@ func (d *workspaceDisks) of(workspace string) *workspaceDisk {
 type workspaceDisk struct {
 	places chan struct{} // has a value for each read that goes on, also a late one
 	late   atomic.Int32  // the reads that no request waits for any more
+	// changes has a value for each change that has not ended, also a late one.
+	changes chan struct{}
 	// lateChanges are the changes that no request waits for any more.
 	lateChanges atomic.Int32
 }

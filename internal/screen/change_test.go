@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -57,7 +58,7 @@ func servePipe(t *testing.T, workspaces ...automation.WorkspaceState) *http.Clie
 	listener := &pipeListener{connections: make(chan net.Conn), closed: make(chan struct{})}
 	server := newServer(func() []automation.WorkspaceState { return workspaces })
 	go func() { _ = server.Serve(listener) }()
-	transport := &http.Transport{DialContext: listener.dial}
+	transport := &http.Transport{DialContext: listener.dial, MaxConnsPerHost: 6} // as a browser
 	t.Cleanup(func() {
 		transport.CloseIdleConnections()
 		_ = server.Close()
@@ -117,8 +118,8 @@ func TestChangeHangs(t *testing.T) {
 		}
 
 		check(disable, http.StatusGatewayTimeout, "load: the disk did not answer within 10s, so it is not known whether the change is stored. The table shows the state of the task.\n", changeLimit)
-		check(disable, http.StatusConflict, "load was not disabled: an earlier change still waits for the disk and can still be stored\n", 0)
-		check(enable, http.StatusConflict, "load was not enabled: an earlier change still waits for the disk and can still be stored\n", 0)
+		check(disable, http.StatusConflict, "load was not disabled: an earlier change in this workspace still waits for the disk and can still be stored\n", 0)
+		check(enable, http.StatusConflict, "load was not enabled: an earlier change in this workspace still waits for the disk and can still be stored\n", 0)
 		if changes.Load() != 1 {
 			t.Errorf("%d changes wait for the disk, want 1", changes.Load())
 		}
@@ -133,20 +134,103 @@ func TestChangeHangs(t *testing.T) {
 	})
 }
 
+// Clicks on many tasks while the disks of two workspaces hang leave connections of the
+// browser free: the page goes on refreshing, and a task elsewhere can be stopped.
+func TestHangingChangesLeaveConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hang := make(chan struct{})
+		change := func(string) error {
+			<-hang
+			return nil
+		}
+		names := []string{"1", "2", "3", "4", "5", "6"}
+		var tasks []automation.TaskState
+		for _, name := range names {
+			tasks = append(tasks, automation.TaskState{Name: name, Phase: automation.PhaseRunning})
+		}
+		client := servePipe(t,
+			automation.WorkspaceState{Name: "shop", Started: true, Tasks: tasks, Disable: change},
+			automation.WorkspaceState{Name: "erp", Started: true, Tasks: tasks, Disable: change},
+			automation.WorkspaceState{Name: "good", Started: true, Tasks: tasks, Stop: func(string) error { return nil }},
+		)
+		_, tables := request(t, client, http.MethodGet, "/tasks", "")
+		token := pageToken(t, tables)
+
+		var clicks sync.WaitGroup
+		var unknown, sameWorkspace, others atomic.Int32
+		for _, workspace := range []string{"shop", "erp"} {
+			for _, name := range names {
+				clicks.Go(func() {
+					code, text := request(t, client, http.MethodPost, "/disable?workspace="+workspace+"&name="+name, token)
+					switch {
+					case code == http.StatusGatewayTimeout:
+						unknown.Add(1)
+					case code == http.StatusConflict && strings.Contains(text, "an earlier change in this workspace still waits for the disk"):
+						sameWorkspace.Add(1)
+					case code == http.StatusConflict && strings.Contains(text, "earlier changes, also in other workspaces, still wait for the disk"):
+						others.Add(1)
+					default:
+						t.Errorf("%s: code %d, %q", workspace, code, text)
+					}
+				})
+				synctest.Wait()
+			}
+		}
+		begin := time.Now()
+		if code, _ := request(t, client, http.MethodGet, "/tasks", ""); code != http.StatusOK {
+			t.Errorf("tables: code %d, want %d", code, http.StatusOK)
+		}
+		if code, text := request(t, client, http.MethodPost, "/stop?workspace=good&name=1", token); code != http.StatusNoContent {
+			t.Errorf("stop: code %d, want %d: %s", code, http.StatusNoContent, text)
+		}
+		if took := time.Since(begin); took != 0 {
+			t.Errorf("the tables and the stop waited %s for a connection", took)
+		}
+		clicks.Wait()
+		// shop has both of its places, erp the last one of all.
+		if unknown.Load() != 3 || sameWorkspace.Load() != 4 || others.Load() != 5 {
+			t.Errorf("%d unknown, %d refused for the workspace and %d for all, want 3, 4 and 5", unknown.Load(), sameWorkspace.Load(), others.Load())
+		}
+		close(hang)
+	})
+}
+
+// On a disk that works, quick clicks on one task after another are all stored, and no
+// place stays taken.
+func TestChangeQuickClicks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		disks := newWorkspaceDisks()
+		var clicks sync.WaitGroup
+		for range 20 {
+			clicks.Go(func() {
+				err := disks.storeChange("shop", func() error {
+					time.Sleep(150 * time.Millisecond)
+					return nil
+				})
+				if err != nil {
+					t.Errorf("a click was refused: %v", err)
+				}
+			})
+			time.Sleep(100 * time.Millisecond)
+		}
+		clicks.Wait()
+	})
+}
+
 // A change that is only slow gets its real result, also a second one that waits
 // behind it.
 func TestChangeSlow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		errFull := errors.New("the disk is full")
-		disk := newDisk()
+		disks := newWorkspaceDisks()
 		for _, want := range []error{nil, errFull} {
 			second := make(chan error)
 			change := func() error {
 				time.Sleep(changeLimit - time.Second)
 				return want
 			}
-			go func() { second <- storeChange(disk, change) }()
-			if err := storeChange(disk, change); err != want {
+			go func() { second <- disks.storeChange("shop", change) }()
+			if err := disks.storeChange("shop", change); err != want {
 				t.Errorf("error %v, want %v", err, want)
 			}
 			if err := <-second; err != want {

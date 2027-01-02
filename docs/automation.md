@@ -229,7 +229,8 @@ the task once. After "Enable" it waits for its next planned time.
 - When the change cannot be stored, the page says why, and the task stays as it was.
 - When the disk does not answer within 10 seconds, the page says that it is not known whether
   the change is stored. The change can still come later, and the state of the task then shows it.
-  Until the disk answers, no other task of that workspace can be disabled or enabled.
+  Until the disk answers, no other task of that workspace can be disabled or enabled. While
+  several changes already wait for a disk, the page refuses more of them at once and says so.
 - When it cannot be read at the start which tasks are disabled, no task of that workspace
   starts, and the page shows the error there. See
   [Disable and enable on the screen](architecture.md#disable-and-enable-on-the-screen).
