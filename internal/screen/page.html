@@ -198,14 +198,15 @@ tasks.addEventListener("click", (event) => {
 {{- range .Tasks}}
 <tr>
 <td><a href="/task?workspace={{$workspace}}&amp;name={{.Name}}">{{.Name}}</a></td>
-<td>{{.Phase}}{{if not .RunningSince.IsZero}} since {{clock .RunningSince}}{{end}}
+<td>{{.Phase}}{{if not .RunningSince.IsZero}} since {{clock .RunningSince}}{{end}}{{if .Stopping}}, stopping{{end}}
 {{- if .LastResult}}<span class="detail {{resultClass .LastResult}}">last run: {{.LastResult}}</span>{{end}}
 {{- if .Missed}}<span class="detail bad">a planned run was missed</span>{{end}}</td>
 <td>{{clock .LastStart}}</td>
 <td>{{duration .LastStart .LastDuration .LastResult}}</td>
 <td>{{clock .Next}}</td>
 <td>{{.Skipped}}</td>
-<td><button type="button" data-action="/run?workspace={{$workspace}}&amp;name={{.Name}}"{{if busy .Phase}} aria-disabled="true"{{end}}>Run now</button></td>
+<td><button type="button" data-action="/run?workspace={{$workspace}}&amp;name={{.Name}}"{{if busy .Phase}} aria-disabled="true"{{end}}>Run now</button>
+<button type="button" data-action="/stop?workspace={{$workspace}}&amp;name={{.Name}}"{{if not (canStop .)}} aria-disabled="true"{{end}}>Stop</button></td>
 </tr>
 {{- end}}
 </tbody>

@@ -1,6 +1,6 @@
 // Package screen serves the screen of metis-automation: a page with the state of
 // all tasks, which refreshes itself, and a page per task with its run history and
-// logs. A person can start a task on it. It answers only a browser on the same machine.
+// logs. A person can start and stop a task on it. It answers only a browser on the same machine.
 package screen
 
 import (
@@ -66,6 +66,7 @@ var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{
 	"duration":    duration,
 	"resultClass": resultClass,
 	"busy":        busy,
+	"canStop":     canStop,
 	"tokenHeader": func() string { return tokenHeader },
 }).Parse(pageSource))
 
@@ -159,8 +160,10 @@ func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 		serveLog(w, disks, workspaces(), query.Get("workspace"), query.Get("task"), query.Get("file"))
 	})
 	routes.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		runNow(w, workspaces(), query.Get("workspace"), query.Get("name"))
+		changeTask(w, r, workspaces(), "started", func(ws automation.WorkspaceState, task string) error { return ws.RunNow(task) })
+	})
+	routes.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) {
+		changeTask(w, r, workspaces(), "stopped", func(ws automation.WorkspaceState, task string) error { return ws.Stop(task) })
 	})
 	return guard(routes, token)
 }
@@ -220,15 +223,17 @@ func isLoopbackHost(hostport string) bool {
 	return false
 }
 
-// runNow starts a task. The answer is empty or says why it was not started.
-func runNow(w http.ResponseWriter, workspaces []automation.WorkspaceState, workspace, name string) {
-	ws, task, problem := findTask(workspaces, workspace, name)
+// changeTask calls change for the task that the request names. The answer is empty or
+// says why the task was not changed, where changed is a word such as "started".
+func changeTask(w http.ResponseWriter, r *http.Request, workspaces []automation.WorkspaceState, changed string, change func(ws automation.WorkspaceState, task string) error) {
+	query := r.URL.Query()
+	ws, task, problem := findTask(workspaces, query.Get("workspace"), query.Get("name"))
 	if problem != "" {
 		http.Error(w, problem, http.StatusNotFound)
 		return
 	}
-	if err := ws.RunNow(task.Name); err != nil {
-		http.Error(w, fmt.Sprintf("%s was not started: %v", task.Name, err), http.StatusConflict)
+	if err := change(ws, task.Name); err != nil {
+		http.Error(w, fmt.Sprintf("%s was not %s: %v", task.Name, changed, err), http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -482,6 +487,11 @@ func duration(start time.Time, took time.Duration, result metisrun.State) string
 // busy reports whether a task in this phase cannot be started.
 func busy(phase automation.Phase) bool {
 	return phase == automation.PhaseRunning || phase == automation.PhaseQueued
+}
+
+// canStop reports whether there is something to stop that is not being stopped yet.
+func canStop(task automation.TaskState) bool {
+	return !task.Stopping && (busy(task.Phase) || task.Phase == automation.PhaseWaitingForRetry)
 }
 
 // resultClass returns the CSS class for the color of a result.

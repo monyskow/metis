@@ -4,8 +4,8 @@ Status: concept. Steps 1 and 2 of the [order of work](#order-of-work) are built:
 `metis-automation run` runs the tasks on time.
 Step 3 is built: the run history, the notes of running runs and the deletion of
 old logs. Step 4 is built: several workspaces, the lock and `max_running`.
-Of step 5 the page with all tasks, the task page and the button "Run now" are built,
-without the buttons to stop, disable and enable a task.
+Of step 5 the page with all tasks, the task page and the buttons "Run now" and "Stop" are
+built, without the buttons to disable and enable a task.
 Step 6 is built: the failure command.
 `docs/architecture.md` describes only what exists.
 
@@ -134,6 +134,10 @@ retry = { count = 3, delay = "5m", max_delay = "15m" }
 - "Run now" starts a task before its planned time, in the same queue as the planned runs.
   A task that is running or queued is not started a second time. The planned times do not
   change: one that comes during the run is skipped and counted.
+- "Stop" ends a running task as its timeout does, with the result `stopped`. It takes a
+  queued task out of the queue, so that it does not start. The planned times do not change:
+  the task starts again at the next one. To keep it from starting, it must be disabled
+  (not built yet).
 
 ### Retries
 
@@ -142,7 +146,8 @@ Without `retry` a failed task waits for its next planned time. With it:
 - `count` is the number of extra attempts after the first failure.
 - `delay` is the wait before the first retry. It doubles before each next one,
   but never above `max_delay`. The example waits 5, 10 and 15 minutes.
-- A failure and a timeout are retried. A stop by a person ends the retries.
+- A failure and a timeout are retried. A stop by a person ends the retries, also one
+  that is waiting.
 - A waiting retry does not hold `exclusive` or a place in `max_running`.
 - When the next planned time comes first, the planned run replaces the retries.
 - "Run now" also replaces the retries. The task starts at once, or is queued, with all its
@@ -213,8 +218,9 @@ run does a full load.
 
 One page for all workspaces, grouped by workspace: task, state, last start, last
 duration, next start, skipped runs, and the buttons. A task page shows its run
-history and the log of each run. Of the buttons only "Run now" is built yet, on the page
-of all tasks.
+history and the log of each run. The buttons "Run now" and "Stop" are on the page of all
+tasks. Those to disable and enable a task are not built yet. While a stopped run is still
+ending, for at most about 10 seconds, its state says `stopping`.
 
 While `metis-automation run` runs, the page is at `http://127.0.0.1:8080/`. `port` in
 `automation.toml` sets another port. Two metis-automation on one server need different
@@ -238,7 +244,7 @@ can be added later. See
   metis-automation and a `cut off` run are not.
 - A task with `retry` counts as failing only after its last attempt failed. When
   a planned run replaces the retries, the replaced run counts as failed. When "Run now"
-  replaces them, it does not: a person already takes care of the task.
+  replaces them or "Stop" ends them, it does not: a person already takes care of the task.
 - metis-automation does not remember over a restart what it has reported, so a
   task that still fails is reported once more.
 - There is one command for all workspaces. It is a list of texts, the program first,
@@ -447,7 +453,7 @@ hardware, Windows Server, a restart of Windows, a changed password of the accoun
    first task starts, end the runs that are left from a metis-automation that got
    SIGKILL (built), see
    [Cleanup at the start](architecture.md#cleanup-at-the-start).
-5. Screen. The page with all tasks, the task page and "Run now" are built, see [Screen](architecture.md#screen).
+5. Screen. The page with all tasks, the task page, "Run now" and "Stop" are built, see [Screen](architecture.md#screen).
 6. Failure command with an example script (built).
 7. Windows service and packaging. Check whether a user who logs off makes Windows
    send `CTRL_LOGOFF_EVENT` to a `metis run` under the service and so cancels it.
