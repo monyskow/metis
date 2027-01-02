@@ -18,8 +18,8 @@ import (
 // read. The scheduler of each workspace publishes a copy of its state whenever
 // something has changed, and a reader takes the last copy. Neither ever waits for
 // the other, so a slow reader cannot delay a task, and a disk that hangs cannot
-// delay a reader. WorkspaceState.RunNow and WorkspaceState.Stop are the only ways
-// from a reader to a scheduler.
+// delay a reader. The functions of WorkspaceState are the only ways from a reader to
+// a scheduler.
 type Status struct {
 	workspaces []*publishedState // in the order of automation.toml
 }
@@ -54,6 +54,18 @@ type WorkspaceState struct {
 	// task that does none of this is an error, and so is any task during a stop of
 	// metis-automation. The rest is as for RunNow.
 	Stop func(task string) error
+	// Disable keeps a task from starting at its planned times, also after a restart.
+	// A queued run and a waiting retry are dropped without the failure command. A run
+	// that is going on ends by itself, without retries, and so does one that RunNow
+	// starts later.
+	//
+	// The change counts once it is stored, so Disable waits for the disk, also for one
+	// that hangs. When it cannot be stored, that is an error and nothing changes. To
+	// disable a disabled task is no error. The rest is as for RunNow.
+	Disable func(task string) error
+	// Enable ends what Disable did, in the same way. The task waits for its next
+	// planned time.
+	Enable func(task string) error
 }
 
 // TaskState is the state of a task at one moment.
@@ -75,14 +87,19 @@ type TaskState struct {
 	LastDuration time.Duration
 	LastResult   metisrun.State
 	// Next is the next planned start. A retry can come before it. After a stop
-	// it is the one that will not happen any more.
+	// it is the one that will not happen any more. For a disabled task it is the one
+	// that comes if the task is enabled before.
 	Next time.Time
 	// Skipped counts the planned runs since the start of metis-automation that
 	// were skipped because the task was still running or queued.
 	Skipped int
 	// Missed is true when a planned time passed while metis-automation was down,
-	// until the next run starts.
+	// until the next run starts. It stays false for a task that was disabled at the
+	// start.
 	Missed bool
+	// Disabled is true while the task does not start at its planned times, because a
+	// person has disabled it. It can still run, see WorkspaceState.Disable.
+	Disabled bool
 }
 
 // publishedState holds the last published state of one workspace, and takes the
@@ -145,21 +162,31 @@ func (p *publishedState) notStarted(err error) {
 // any more.
 func (p *publishedState) started(tasks []TaskState, historyErr error) {
 	before := p.state.Load()
-	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Started: true, HistoryErr: historyErr, Tasks: tasks, RunNow: p.runNow, Stop: p.stop})
+	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Started: true, HistoryErr: historyErr, Tasks: tasks, RunNow: p.runNow, Stop: p.stop, Disable: p.disable, Enable: p.enable})
 }
 
 // runNow is WorkspaceState.RunNow.
 func (p *publishedState) runNow(task string) error {
-	return p.request(taskRequest{task: task})
+	return p.request(taskRequest{task: task, action: actionRunNow})
 }
 
 // stop is WorkspaceState.Stop.
 func (p *publishedState) stop(task string) error {
-	return p.request(taskRequest{task: task, stop: true})
+	return p.request(taskRequest{task: task, action: actionStop})
 }
 
-// request returns the answer of the scheduler, which waits for no disk, so it
-// answers at once.
+// disable is WorkspaceState.Disable.
+func (p *publishedState) disable(task string) error {
+	return p.request(taskRequest{task: task, action: actionDisable})
+}
+
+// enable is WorkspaceState.Enable.
+func (p *publishedState) enable(task string) error {
+	return p.request(taskRequest{task: task, action: actionEnable})
+}
+
+// request returns the answer of the scheduler. It comes at once, except for a change
+// that has to be stored first.
 func (p *publishedState) request(request taskRequest) error {
 	request.answer = make(chan error, 1)
 	select {

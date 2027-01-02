@@ -65,7 +65,7 @@ func RunWorkspaces(ctx context.Context, metis string, config *Config, status *St
 	var locks []*WorkspaceLock
 	failures := startOpened(ctx, workspaces, opened, status, out, func(open openedWorkspace) {
 		locks = append(locks, open.lock)
-		running.Go(func() { runWorkspace(ctx, metis, open.ws, open.tasks, limit, status.workspace(open.ws.Name), out) })
+		running.Go(func() { runWorkspace(ctx, metis, open, limit, status.workspace(open.ws.Name), out) })
 	})
 	running.Wait()
 	// Not earlier for a workspace that ends first: when its disk is slow, a change
@@ -174,10 +174,13 @@ type openedWorkspace struct {
 	ws    Workspace
 	tasks []Task
 	lock  *WorkspaceLock
-	err   error
+	// disabled are the names of the disabled tasks.
+	disabled []string
+	err      error
 }
 
-// openWorkspace reads the tasks of a workspace and takes its lock.
+// openWorkspace reads the tasks of a workspace, takes its lock and reads which tasks
+// are disabled.
 func openWorkspace(ws Workspace) openedWorkspace {
 	tasks, err := ReadWorkspaceTasks(ws.Path)
 	if err != nil {
@@ -188,7 +191,15 @@ func openWorkspace(ws Workspace) openedWorkspace {
 		return openedWorkspace{ws: ws, err: errors.New(TasksFile + " has no tasks")}
 	}
 	lock, err := LockWorkspace(ws)
-	return openedWorkspace{ws: ws, tasks: tasks, lock: lock, err: err}
+	if err != nil {
+		return openedWorkspace{ws: ws, err: err}
+	}
+	// Only with the lock, or another metis-automation could still change it.
+	disabled, err := readDisabled(ws.Path)
+	if err != nil {
+		return openedWorkspace{ws: ws, err: errors.Join(err, lock.Unlock())}
+	}
+	return openedWorkspace{ws: ws, tasks: tasks, lock: lock, disabled: disabled}
 }
 
 // ReadWorkspaceTasks is ReadTasks for the workspace in the folder path.

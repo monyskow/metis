@@ -105,6 +105,10 @@ type testWorkspace struct {
 	tasks []Task
 	// onFailure plays the failure command, or is nil when there is none.
 	onFailure func(ctx context.Context, failed recordedRun) error
+	// disabled are the tasks that are disabled at the start.
+	disabled []string
+	// storeDisabled plays the disk for the disabled tasks. When nil, it is always ok.
+	storeDisabled func(names []string) error
 }
 
 // testScheduler is testWorkspaces with one workspace and a place for every task.
@@ -148,7 +152,11 @@ func testWorkspaces(t *testing.T, clock string, maxRunning int, workspaces []tes
 				if ws.onFailure != nil {
 					failures = newFailureReporter(func(failed recordedRun) error { return ws.onFailure(ctx, failed) })
 				}
-				scheduler := &scheduler{failures: failures, run: run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), queue: limit.join(), ended: make(chan endedRun), published: published, earlier: s.earlier}
+				storeDisabled := ws.storeDisabled
+				if storeDisabled == nil {
+					storeDisabled = func([]string) error { return nil }
+				}
+				scheduler := &scheduler{disabled: ws.disabled, storeDisabled: storeDisabled, failures: failures, run: run, now: now, zone: zone, lines: lines, notes: newNoteKeeper(s.createNote), history: newHistoryWriter(s.record), queue: limit.join(), ended: make(chan endedRun), published: published, earlier: s.earlier}
 				scheduler.runTasks(ctx, ws.tasks)
 			})
 		}
@@ -1073,13 +1081,13 @@ func TestRunNowAtStop(t *testing.T) {
 func TestRequestTakenAtStop(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stop()
-	for _, stopTask := range []bool{false, true} {
+	for _, action := range []requestAction{actionRunNow, actionStop, actionDisable, actionEnable} {
 		task := &scheduledTask{Task: everyTask("load", time.Hour, "", nil), phase: PhaseWaitingForRetry}
 		s := &scheduler{tasks: []*scheduledTask{task}}
-		request := taskRequest{task: "load", stop: stopTask, answer: make(chan error, 1)}
+		request := taskRequest{task: "load", action: action, answer: make(chan error, 1)}
 		s.handleRequest(ctx, request)
 		if err := <-request.answer; !errors.Is(err, errStopping) || task.phase != PhaseWaitingForRetry {
-			t.Errorf("stop %t: %v, phase %q, want %v and an unchanged task", stopTask, err, task.phase, errStopping)
+			t.Errorf("action %d: %v, phase %q, want %v and an unchanged task", action, err, task.phase, errStopping)
 		}
 	}
 }

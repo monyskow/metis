@@ -1371,7 +1371,8 @@ metis-automation left (#198), running several workspaces (#202), limiting the
 tasks that run at once (#203), running a command when a task fails (#204),
 the state of all tasks for other code in the process (#211), the page that
 shows it (#212), a page per task with its run history and logs (#213) and the buttons
-that run a task now (#214) and stop it (#221).
+that run a task now (#214) and stop it (#221). Other code in the process can also disable
+and enable a task (#224), but the page has no button for it yet.
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1381,7 +1382,7 @@ metis-automation run   [-dir <automation folder>]
 
 | Package | Role |
 |---|---|
-| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
+| `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), disables and enables tasks (`disabled.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
 | `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, and takes "run now" and "stop" from a person, see [Screen](#screen) |
 
@@ -1525,6 +1526,39 @@ the phase of the task:
 - From the moment of a stop of metis-automation every request is refused. The running tasks
   are then being stopped anyway.
 
+#### Disable and enable a task
+
+`WorkspaceState.Disable` keeps a task from starting at its planned times until
+`WorkspaceState.Enable`, also after a restart. The requests take the same way to the loop as
+[Run now](#run-now), but the answer comes only when the change is stored in
+[disabled.json](#disabled-tasks). What disabling does depends on the phase of the task:
+
+| Phase | Effect |
+|---|---|
+| `running` | the run ends by itself and has no retry. When it fails, the failure command runs, because nobody tries it again |
+| `queued` | the task leaves the queue as with [Stop a task](#stop-a-task), also when a person asked for the run. The failure command does not run |
+| `waiting for a retry` | the wait ends, there are no more retries, and the failure command does not run |
+| `waiting` | only the planned runs are off |
+
+- "Run now" runs a disabled task once. It has no retries, a failure runs the failure command, and
+  the task stays disabled. Whether a failed run gets a retry is decided at its end: when the
+  task was enabled meanwhile, it does.
+- The plan of a disabled task goes on, so `Next` is the next start if the task is enabled before.
+  A time that passes does not count as skipped. After enabling, the task waits for its next
+  planned time. One at the very moment of the request is not caught up.
+- The change is written by a goroutine of its own (`storeNextChange`), and the loop goes on.
+  Until the write has ended the task is as before, so it can still start. Only then
+  `finishChange` changes the state, publishes it and answers. When the write fails, the caller
+  gets the error and nothing has changed.
+- Changes are stored one after another, each from the result of the one before. While a disk
+  hangs, the callers wait as long as it does, but no task.
+- To disable a disabled task or to enable an enabled one is no error and writes nothing.
+- A line says `load: disabled` or `load: enabled, next run at ...`, and at the start
+  `load: the task is disabled`.
+- From the moment of a stop of metis-automation every request is refused, also one that waits for
+  the write of another. The write that is going on gets until the tasks have ended and 2
+  seconds more. After that its caller learns that nobody knows whether the change is stored.
+
 #### Several workspaces
 
 `RunWorkspaces` in `workspaces.go` opens every workspace in a goroutine of its own:
@@ -1541,8 +1575,8 @@ A workspace that cannot start is a warning, and the others run:
 ```
 
 - The reasons are: the folder is missing, `tasks.toml` is missing, not valid or has
-  no tasks, another metis-automation runs the workspace, it cannot be locked, or an
-  earlier entry has the same folder. The workspace is not tried again before the next start of metis-automation.
+  no tasks, another metis-automation runs the workspace, it cannot be locked,
+  its [disabled tasks](#disabled-tasks) cannot be read, or an earlier entry has the same folder. The workspace is not tried again before the next start of metis-automation.
 - When none can start, the reasons are `error:` lines on stderr instead, and the exit
   code is 1.
 - The warnings wait until a workspace has started, because before that it is not
@@ -1638,7 +1672,8 @@ A workspace (`WorkspaceState`) is in one of three situations:
 
 `Path` is the folder of the workspace, for `ReadHistory` and `OpenRunLog`. `RunNow`
 starts a task, see [Run now](#run-now), and `Stop` stops one, see
-[Stop a task](#stop-a-task). Both are nil until `Started`.
+[Stop a task](#stop-a-task). `Disable` and `Enable` are in
+[Disable and enable a task](#disable-and-enable-a-task). All four are nil until `Started`.
 
 What a task (`TaskState`) has:
 
@@ -1651,7 +1686,8 @@ What a task (`TaskState`) has:
 | `LastStart`, `LastDuration`, `LastResult` | the last run that has ended. The results are those of the history |
 | `Next` | the next planned start, without retries |
 | `Skipped` | the planned runs skipped since the start of metis-automation. The count in a result line is only that since the last result |
-| `Missed` | a planned time passed while metis-automation was down. It is false again when a run starts |
+| `Missed` | a planned time passed while metis-automation was down. It is false again when a run starts, and for a task that was disabled at the start |
+| `Disabled` | a person has disabled the task, so it does not start at its planned times. It can still run, see [Disable and enable a task](#disable-and-enable-a-task) |
 
 - After a start the last runs come from `history.jsonl`. It is read in the background,
   and before the first [deletion of old runs](#deletion-of-old-runs), which can remove
@@ -1670,6 +1706,8 @@ What a task (`TaskState`) has:
   run is planned for 11:30. After another restart at 11:10 the run of 11:00 counts as missed.
   After a run by hand it counts on from the moment of the request, so a run missed soon
   after that can go unnoticed.
+- When a task was disabled and enabled again is not stored either. So after a restart
+  between enabling a task and its next run, the times at which it was disabled count as missed.
 - A task without an entry in the history has no last run and is never missed. That is
   also so when its last entry was deleted at an earlier start.
 
@@ -1805,6 +1843,8 @@ is made at the start of `run`, never by `check`.
 | `lock` | empty; locked while metis-automation runs the workspace, see [Lock of a workspace](#lock-of-a-workspace) |
 | `history.jsonl` | the run history: one JSON object per ended run, oldest first |
 | `history.jsonl.new` | the next history while old entries are removed, see [Deletion of old runs](#deletion-of-old-runs) |
+| `disabled.json` | the names of the disabled tasks, see [Disabled tasks](#disabled-tasks) |
+| `disabled.json.new` | the next `disabled.json` while it is being written |
 | `running/<start>-<number>.jsonl` | the note of one running run, see [Notes of running runs](#notes-of-running-runs) |
 | `.gitignore` | `*`, so the folder stays out of git whatever the `.gitignore` of the workspace says |
 
@@ -1861,6 +1901,25 @@ error: workspace "shop": taken: a metis-automation already runs the tasks of /sr
   `.automation/` is not writable, the workspace does not start either.
 - The file must not be deleted while metis-automation runs: a second one would
   make and lock a new file.
+
+#### Disabled tasks
+
+`disabled.json` has the names of the tasks that a person has disabled:
+
+```json
+{"disabled":["load"]}
+```
+
+- `openWorkspace` reads it once, after it has the lock. Without the file no task is disabled.
+- When it cannot be read, or is not such a list, for example because it is empty, no task of the
+  workspace starts: one of them could be a disabled one. The reason is in `WorkspaceState.Err`
+  and in a warning, see [Several workspaces](#several-workspaces). Repair or delete the file and
+  start metis-automation again. Runs that an earlier metis-automation left are not cleaned up
+  until then.
+- A change goes to `disabled.json.new`, which is flushed and then renamed. A crash or a full
+  disk leaves the old or the new file, both complete.
+- A name that is not in `tasks.toml` stays in the file. So a task that is taken out of
+  `tasks.toml` for a while is still disabled when it comes back.
 
 #### Deletion of old runs
 
