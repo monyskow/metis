@@ -72,13 +72,16 @@ var (
 // an earlier metis-automation left are ended and recorded in the history. One that
 // cannot be ended is a warning, and the tasks start all the same, as they do when
 // the disk does not answer within cleanupLimit.
+//
+// No task is disabled: only RunWorkspaces reads which ones are.
 func RunWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, limit *RunLimit, out io.Writer) {
-	runWorkspace(ctx, metis, ws, tasks, limit, newPublishedState(ws.Name), out)
+	runWorkspace(ctx, metis, openedWorkspace{ws: ws, tasks: tasks}, limit, newPublishedState(ws.Name), out)
 }
 
-// runWorkspace is RunWorkspace with a place where it publishes the state of the
-// tasks.
-func runWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task, limit *RunLimit, published *publishedState, out io.Writer) {
+// runWorkspace is RunWorkspace with the disabled tasks and with a place where it
+// publishes the state of the tasks.
+func runWorkspace(ctx context.Context, metis string, open openedWorkspace, limit *RunLimit, published *publishedState, out io.Writer) {
+	ws, tasks := open.ws, open.tasks
 	lines := newLineWriter(out, time.Now, time.Local)
 	lines.prefix = ws.Name + ": "
 	defer lines.close()
@@ -122,6 +125,8 @@ func runWorkspace(ctx context.Context, metis string, ws Workspace, tasks []Task,
 		history:          newHistoryWriter(record),
 		deletionWarnings: deletion.warnings,
 		failures:         failures,
+		disabled:         open.disabled,
+		storeDisabled:    func(names []string) error { return writeDisabled(ws.Path, names) },
 		queue:            limit.join(),
 		ended:            make(chan endedRun),
 		published:        published,
@@ -153,6 +158,16 @@ type scheduler struct {
 	running int
 	named   chan namedRun
 	ended   chan endedRun
+
+	// disabled are the names of the disabled tasks as they are stored, also of
+	// tasks that are not in tasks.toml any more.
+	disabled []string
+	// storeDisabled replaces the stored names. It can take as long as the disk does.
+	storeDisabled func(names []string) error
+	// changes are the requests to disable or enable a task that are not answered
+	// yet. The first one is being stored.
+	changes []disabledChange
+	stored  chan storedDisabled // with room for one, so that a late write never waits
 
 	published *publishedState
 	// earlier gets one value when the history has been read.
@@ -206,6 +221,9 @@ type scheduledTask struct {
 	last HistoryEntry
 	// missed is TaskState.Missed.
 	missed bool
+	// disabledAtStart is kept for missed, because the history can come after the task
+	// was disabled or enabled.
+	disabledAtStart bool
 	// lastFailure is the last failed run, for the failure command.
 	lastFailure recordedRun
 	// failureReported is true from the start of the failure command until a run
@@ -213,10 +231,20 @@ type scheduledTask struct {
 	failureReported bool
 }
 
-// taskRequest asks the scheduler to run a task now, or to stop it.
+// requestAction is what a taskRequest asks for.
+type requestAction int
+
+const (
+	actionRunNow requestAction = iota
+	actionStop
+	actionDisable
+	actionEnable
+)
+
+// taskRequest asks the scheduler to do something with a task.
 type taskRequest struct {
 	task   string
-	stop   bool
+	action requestAction
 	answer chan error // with room for one, so that the scheduler never waits
 }
 
@@ -241,10 +269,16 @@ type endedRun struct {
 func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 	s.startedAt = s.now().Round(0)
 	s.named = make(chan namedRun)
+	s.stored = make(chan storedDisabled, 1)
 	for _, task := range tasks {
 		planned := &scheduledTask{Task: task, phase: PhaseWaiting}
 		planned.planFrom(s.startedAt, s.zone)
 		s.tasks = append(s.tasks, planned)
+		if s.isDisabled(planned) {
+			planned.disabledAtStart = true
+			s.print(planned, s.nextRun(planned))
+			continue
+		}
 		s.print(planned, "first run at "+planned.next.Format(timeLayout))
 	}
 
@@ -272,6 +306,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 			run.addLog()
 		case request := <-s.published.requests:
 			s.handleRequest(ctx, request)
+		case stored := <-s.stored:
+			s.finishChange(stored)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -280,7 +316,14 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		}
 		timer.Stop()
 	}
+	s.shutDown()
+}
+
+// shutDown waits for the running tasks, which are being stopped, and for what is
+// still to be written.
+func (s *scheduler) shutDown() {
 	close(s.published.stopped)
+	s.refuseChanges()
 	s.queue.leave()
 	s.publish()
 	if s.running > 0 {
@@ -292,9 +335,12 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 			run.addLog()
 		case run := <-s.ended:
 			s.finish(run, true)
+		case stored := <-s.stored:
+			s.finishChange(stored)
 		}
 		s.publish()
 	}
+	s.closeChanges()
 	s.failures.close(s.lines.print)
 	s.history.close(s.lines.print)
 	s.printNoteWarnings()
@@ -308,6 +354,7 @@ func (s *scheduler) publish() {
 			Name: task.Name, Phase: task.phase, RunningSince: task.runningSince, RunningLog: task.runningLog,
 			LastStart: task.last.Start, LastDuration: task.last.Duration(), LastResult: task.last.Result,
 			Next: task.next, Skipped: task.skippedBefore + task.skipped, Missed: task.missed, Stopping: task.stopping,
+			Disabled: s.isDisabled(task),
 		}
 		if task.phase == PhaseWaitingForRetry && !s.retryComesFirst(task) {
 			state.Phase = PhaseWaiting
@@ -328,7 +375,8 @@ func (s *scheduler) addEarlierRuns(earlier earlierRuns) {
 			continue
 		}
 		task.last = last
-		task.missed = task.phase != PhaseRunning && task.missedSince(last, s.startedAt, s.zone)
+		// A disabled task would not have started at those times.
+		task.missed = task.phase != PhaseRunning && !task.disabledAtStart && task.missedSince(last, s.startedAt, s.zone)
 	}
 }
 
@@ -349,25 +397,35 @@ func (s *scheduler) queueDue() {
 	// Without the monotonic reading, times are compared by the clock alone.
 	now := s.now().Round(0)
 	for _, task := range s.tasks {
-		if task.clockMoved(now) {
-			task.planFrom(now, s.zone)
-			s.print(task, "planned again because the clock moved, next run at "+task.next.Format(timeLayout))
-		}
-		if !now.Before(task.next) {
-			s.queuePlanned(task, now)
-		}
+		s.checkPlan(task, now)
 		if task.phase == PhaseWaitingForRetry && !time.Now().Before(task.retryAt) {
 			s.enqueue(task)
 		}
 	}
 }
 
+// checkPlan looks whether a planned time of the task has come, or whether the plan
+// no longer fits the clock.
+func (s *scheduler) checkPlan(task *scheduledTask, now time.Time) {
+	if task.clockMoved(now) {
+		task.planFrom(now, s.zone)
+		s.print(task, "planned again because the clock moved, "+s.nextRun(task))
+	}
+	if !now.Before(task.next) {
+		s.queuePlanned(task, now)
+	}
+}
+
 // queuePlanned handles a planned time that has come. The planned run replaces a
-// retry that has not started yet, also one in the queue.
+// retry that has not started yet, also one in the queue. For a disabled task only
+// the plan goes on, and the time does not count as skipped.
 func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 	var passed int
 	task.plannedFrom = task.next
 	task.next, passed = task.NextRun(task.plannedFrom, now, s.zone)
+	if s.isDisabled(task) {
+		return
+	}
 	task.skipped += passed
 
 	switch task.phase {
@@ -390,18 +448,23 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 }
 
 // handleRequest answers a request when the state with its effect is published, so
-// that whoever asked sees it.
+// that whoever asked sees it. To disable or enable a task takes the disk, so that
+// answer comes later, see finishChange.
 func (s *scheduler) handleRequest(ctx context.Context, request taskRequest) {
 	if ctx.Err() != nil {
 		request.answer <- errStopping
 		return
 	}
 	var err error
-	if request.stop {
+	switch request.action {
+	case actionDisable, actionEnable:
+		s.changeDisabled(request)
+		return
+	case actionStop:
 		// Without queueDue: a planned time that has come at the same moment would
 		// replace the retry that is to be stopped, and report it as a failure.
 		err = s.stopTask(request.task)
-	} else {
+	case actionRunNow:
 		// A planned time that has come at the same moment goes first. Otherwise it
 		// would be counted as skipped.
 		s.queueDue()
@@ -424,7 +487,7 @@ func (s *scheduler) findTask(name string) (*scheduledTask, error) {
 // runNow queues a task before its planned time, with all its retries. It replaces
 // a retry that has not started yet, like queuePlanned, but that is no failure to
 // report: a person takes care of the task, and its new retries are still to come.
-// The plan of the task stays as it is.
+// The plan of the task stays as it is. A disabled task runs once and stays disabled.
 func (s *scheduler) runNow(name string) error {
 	task, err := s.findTask(name)
 	if err != nil {
@@ -453,26 +516,37 @@ func (s *scheduler) stopTask(name string) error {
 		return err
 	}
 	text := "stop was requested"
-	nextRun := ", next run at " + task.next.Format(timeLayout)
-	switch task.phase {
-	case PhaseRunning:
+	if task.phase == PhaseRunning {
 		if task.stopping {
 			return nil
 		}
 		task.stopping = true
 		task.stopRun()
-	case PhaseQueued:
-		s.queue.remove(task)
-		task.phase = PhaseWaiting
-		text += ", taken out of the queue" + nextRun
-	case PhaseWaitingForRetry:
-		task.phase = PhaseWaiting
-		text += ", no more retries" + nextRun
-	default:
-		return errIdle
+	} else {
+		dropped := s.dropWaiting(task)
+		if dropped == "" {
+			return errIdle
+		}
+		text += dropped + ", " + s.nextRun(task)
 	}
 	s.print(task, text)
 	return nil
+}
+
+// dropWaiting ends the wait of a task for a place or for a retry, and says so for a
+// line. It returns "" when the task does not wait for either.
+func (s *scheduler) dropWaiting(task *scheduledTask) string {
+	switch task.phase {
+	case PhaseQueued:
+		s.queue.remove(task)
+		task.phase = PhaseWaiting
+		return ", taken out of the queue"
+	case PhaseWaitingForRetry:
+		task.phase = PhaseWaiting
+		return ", no more retries"
+	default:
+		return ""
+	}
 }
 
 func (s *scheduler) enqueue(task *scheduledTask) {
@@ -587,20 +661,27 @@ func (s *scheduler) historyEntry(run endedRun) HistoryEntry {
 }
 
 // planRetry starts the wait for the next retry of a failed task, if there is
-// one, and says what comes next.
+// one, and says what comes next. A disabled task has no retries.
 func (s *scheduler) planRetry(task *scheduledTask) string {
-	nextRun := "next run at " + task.next.Format(timeLayout)
 	wait, ok := task.RetryWait(task.retry + 1)
-	if !ok {
-		return nextRun
+	if !ok || s.isDisabled(task) {
+		return s.nextRun(task)
 	}
 	task.retry++
 	task.retryAt = time.Now().Add(wait)
 	task.phase = PhaseWaitingForRetry
 	if !s.retryComesFirst(task) {
-		return nextRun
+		return s.nextRun(task)
 	}
 	return fmt.Sprintf("retry %d of %d in %s", task.retry, task.Retry.Count, wait)
+}
+
+// nextRun says for a line when the task runs next.
+func (s *scheduler) nextRun(task *scheduledTask) string {
+	if s.isDisabled(task) {
+		return "the task is disabled"
+	}
+	return "next run at " + task.next.Format(timeLayout)
 }
 
 // retryComesFirst reports whether the waiting retry of a task comes before its

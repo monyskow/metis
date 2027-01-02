@@ -33,6 +33,9 @@ func describeTask(task TaskState) string {
 	if task.Missed {
 		text += ", missed"
 	}
+	if task.Disabled {
+		text += ", disabled"
+	}
 	return text
 }
 
