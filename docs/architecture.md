@@ -1371,8 +1371,7 @@ metis-automation left (#198), running several workspaces (#202), limiting the
 tasks that run at once (#203), running a command when a task fails (#204),
 the state of all tasks for other code in the process (#211), the page that
 shows it (#212), a page per task with its run history and logs (#213) and the buttons
-that run a task now (#214) and stop it (#221). Other code in the process can also disable
-and enable a task (#224), but the page has no button for it yet.
+that run a task now (#214), stop it (#221), and disable and enable it (#224, #215).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1384,7 +1383,7 @@ metis-automation run   [-dir <automation folder>]
 |---|---|
 | `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), disables and enables tasks (`disabled.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
-| `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, and takes "run now" and "stop" from a person, see [Screen](#screen) |
+| `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, and takes "run now", "stop", "disable" and "enable" from a person, see [Screen](#screen) |
 
 ### metis-automation check
 
@@ -1557,7 +1556,10 @@ the phase of the task:
   `load: the task is disabled`.
 - From the moment of a stop of metis-automation every request is refused, also one that waits for
   the write of another. The write that is going on gets until the tasks have ended and 2
-  seconds more. After that its caller learns that nobody knows whether the change is stored.
+  seconds more. After that its caller gets `ErrStoredUnknown`: nobody knows whether the change
+  is stored. With every other error nothing has changed.
+- `Disable` and `Enable` have no time limit of their own. The screen has one, see
+  [Disable and enable on the screen](#disable-and-enable-on-the-screen).
 
 #### Several workspaces
 
@@ -1735,6 +1737,7 @@ would then lose its local clients.
 | `/log?workspace=<name>&task=<task>&file=<log>` | the text of one log, see [Logs on the screen](#logs-on-the-screen) |
 | `POST /run?workspace=<name>&name=<task>` | starts the task, see [Run now](#run-now): 204, or a reason as text with 404 (no such task, or its workspace has not started) or 409 (the task is running or queued, or metis-automation is stopping) |
 | `POST /stop?workspace=<name>&name=<task>` | stops the task, see [Stop a task](#stop-a-task), with the same answers; 409 means that there is nothing to stop, or metis-automation is stopping |
+| `POST /disable?workspace=<name>&name=<task>`, `POST /enable?...` | disables or enables the task, see [Disable and enable on the screen](#disable-and-enable-on-the-screen), with the same answers; 409 means that nothing has changed, 504 that this is not known |
 
 - Each workspace has a heading and a table with the columns task, state, last start,
   last duration, next start, skipped runs and action. One that did not start has the reason
@@ -1744,17 +1747,20 @@ would then lose its local clients.
 - Under the phase of a task its state has the result of the last run and whether a
   planned run was missed. Last start and last duration are those of the last run that
   has ended; the start of a run that is going on is in the state.
+- The state of a disabled task begins with the mark `disabled`, and its next start is `-`. Its
+  phase follows only while "Run now" or an earlier start has it queued or running.
 - The script asks for `/tasks` 2 seconds after each answer and replaces the tables when
   they have changed. When there is no answer, an error or nothing for 5 seconds, the
   page says that metis-automation does not answer and how old the tables are, and greys
   them out. It goes on asking, so it recovers by itself after a restart.
-- The actions of a task are the buttons "Run now" and "Stop". "Run now" is disabled while the
+- The actions of a task are the buttons "Run now", "Stop", "Disable" and "Enable". "Run now" is disabled while the
   task is running or queued. "Stop" is disabled while it only waits for its planned time, and
-  while its run is already being stopped, which its state then says. The page refreshes
+  while its run is already being stopped, which its state then says. Of "Disable" and "Enable"
+  the one that would change nothing is disabled. The page refreshes
   right after the answer, and a refusal is shown above the tables.
   A refresh keeps the focus on a button, and waits while a button is held down. Otherwise
   the click would be lost. The answer of an older refresh never replaces that of a newer one.
-- `/run` and `/stop` are the only paths that change something, see
+- `/run`, `/stop`, `/disable` and `/enable` are the only paths that change something, see
   [Check of changing requests](#check-of-changing-requests). The others answer only `GET`
   and `HEAD`.
 - `guard` is around all routes. It answers 403 to a `Host` other than `127.0.0.1`,
@@ -1762,10 +1768,37 @@ would then lose its local clients.
   [Security model](#security-model)), and sets the headers that keep other web pages
   from reading or framing the page.
 - There is no login: every person logged in to the server can read the
-  names, the times, the reasons and the logs, and run or stop a task. Names and reasons are escaped by `html/template`,
+  names, the times, the reasons and the logs, and run, stop, disable or enable a task. Names and reasons are escaped by `html/template`,
   and the Content-Security-Policy runs only the script with the nonce of the response.
 - When the screen ends by itself, a `warning:` line on stderr says so and the tasks run
   on.
+
+##### Disable and enable on the screen
+
+The answer comes when the change is stored, so it depends on the disk of the workspace.
+There are three outcomes, and the page shows the reason of the last two above the tables:
+
+| Outcome | Answer |
+|---|---|
+| stored | 204, and the tables show the new state |
+| not stored, nothing has changed | 409, `load was not disabled: the change could not be stored: <error>` |
+| not known | 504, `load: the disk did not answer within 10s, so it is not known whether the change is stored. The table shows the state of the task.` |
+
+- `storeChange` gives up after 10 seconds, but it cannot take the change back. When the disk
+  answers later, the change is stored or fails as always. The refresh goes on all the time, so
+  the tables then show a stored change. The reason of a late failure is not shown anywhere.
+- While a change that was given up still waits, every other change of a task in that workspace
+  is refused at once with 409, `an earlier change still waits for the disk and can still be stored`. It would only wait behind
+  the first one, and each click would leave one more goroutine. "Run now" and "Stop" do not
+  need the disk and work, and so do the other workspaces.
+- A stop of metis-automation can also leave it open whether a change is stored
+  (`ErrStoredUnknown`). That is the 504 too.
+- 10 seconds is also the `WriteTimeout` of the server, so `changeTask` sets a new write limit
+  before it answers. The page waits 15 seconds for the answer to a button.
+- They are two buttons and not one that changes its text, because the second click of a
+  double click would then undo the first.
+- A workspace whose `disabled.json` could not be read at the start has no table but the
+  reason, `Not started: read the disabled tasks: ...`, see [Disabled tasks](#disabled-tasks).
 
 ##### Check of changing requests
 
