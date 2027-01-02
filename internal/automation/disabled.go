@@ -22,6 +22,10 @@ const (
 	disabledLimit = 2 * time.Second
 )
 
+// ErrStoredUnknown is in the error of WorkspaceState.Disable and Enable when they gave
+// up waiting for the disk. With any other error nothing has changed.
+var ErrStoredUnknown = errors.New("it is not known whether the change is stored")
+
 // disabledTasks is the content of disabledFile.
 type disabledTasks struct {
 	Disabled []string `json:"disabled"`
@@ -195,7 +199,7 @@ func (s *scheduler) closeChanges() {
 	case stored := <-s.stored:
 		s.finishChange(stored)
 	case <-time.After(disabledLimit):
-		s.changes[0].answer <- fmt.Errorf("metis-automation is stopping and the disk did not answer within %s, so it is not known whether the change is stored", disabledLimit)
+		s.changes[0].answer <- fmt.Errorf("metis-automation is stopping and the disk did not answer within %s, so %w", disabledLimit, ErrStoredUnknown)
 		s.changes = nil
 	}
 }

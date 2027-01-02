@@ -1,6 +1,7 @@
 // Package screen serves the screen of metis-automation: a page with the state of
 // all tasks, which refreshes itself, and a page per task with its run history and
-// logs. A person can start and stop a task on it. It answers only a browser on the same machine.
+// logs. A person can start, stop, disable and enable a task on it. It answers only a
+// browser on the same machine.
 package screen
 
 import (
@@ -42,6 +43,22 @@ const (
 	// requestLimit, so that there is time left to say that the disk hangs.
 	diskLimit = 5 * time.Second
 
+	// changeLimit bounds the wait until a change is stored in a workspace.
+	changeLimit = 10 * time.Second
+
+	// pressLimit is how long the page waits for the answer to a button. It is longer
+	// than changeLimit, so that the page gets the answer that comes after it.
+	pressLimit = changeLimit + 5*time.Second
+
+	// maxWaitingChanges is how many requests wait for a change to be stored at once,
+	// in all workspaces. Each one holds a connection, and a browser opens only 6 to
+	// one address. The others are for the refresh, "run now" and "stop".
+	maxWaitingChanges = 3
+
+	// maxChanges is how many changes of one workspace wait for its disk. It is less
+	// than maxWaitingChanges, so that one disk that hangs leaves a place for others.
+	maxChanges = 2
+
 	// maxReads is how many requests read the disk of one workspace at once. Each one
 	// that hangs holds a thread, and Go ends the whole process, with all tasks, at
 	// 10,000 threads.
@@ -68,6 +85,7 @@ var pageTemplate = template.Must(template.New("page").Funcs(template.FuncMap{
 	"busy":        busy,
 	"canStop":     canStop,
 	"tokenHeader": func() string { return tokenHeader },
+	"pressLimit":  func() int64 { return pressLimit.Milliseconds() },
 }).Parse(pageSource))
 
 // errNotNamed says that neither the history nor the running run of a task has the
@@ -104,11 +122,7 @@ func Start(port int, workspaces func() []automation.WorkspaceState, warnings io.
 	if err != nil {
 		return nil, err
 	}
-	server := &http.Server{
-		Handler:      newHandler(workspaces),
-		ReadTimeout:  requestLimit,
-		WriteTimeout: requestLimit,
-	}
+	server := newServer(workspaces)
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
@@ -120,6 +134,15 @@ func Start(port int, workspaces func() []automation.WorkspaceState, warnings io.
 		_ = server.Close() // nothing is left to do for a page that is still loading
 		<-ended
 	}, nil
+}
+
+// newServer returns the server of the screen with its limits.
+func newServer(workspaces func() []automation.WorkspaceState) *http.Server {
+	return &http.Server{
+		Handler:      newHandler(workspaces),
+		ReadTimeout:  requestLimit,
+		WriteTimeout: requestLimit,
+	}
 }
 
 // listen opens the port on the loopback address only.
@@ -141,7 +164,7 @@ func listen(port int) (net.Listener, error) {
 // newHandler returns the handler of all requests to the screen.
 func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	routes := http.NewServeMux()
-	disks := &workspaceDisks{}
+	disks := newWorkspaceDisks()
 	token := rand.Text()
 	routes.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		renderPage(w, http.StatusOK, "page", "metis-automation", taskTables{token, workspaces()})
@@ -164,6 +187,16 @@ func newHandler(workspaces func() []automation.WorkspaceState) http.Handler {
 	})
 	routes.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) {
 		changeTask(w, r, workspaces(), "stopped", func(ws automation.WorkspaceState, task string) error { return ws.Stop(task) })
+	})
+	routes.HandleFunc("POST /disable", func(w http.ResponseWriter, r *http.Request) {
+		changeTask(w, r, workspaces(), "disabled", func(ws automation.WorkspaceState, task string) error {
+			return disks.storeChange(ws.Name, func() error { return ws.Disable(task) })
+		})
+	})
+	routes.HandleFunc("POST /enable", func(w http.ResponseWriter, r *http.Request) {
+		changeTask(w, r, workspaces(), "enabled", func(ws automation.WorkspaceState, task string) error {
+			return disks.storeChange(ws.Name, func() error { return ws.Enable(task) })
+		})
 	})
 	return guard(routes, token)
 }
@@ -224,7 +257,8 @@ func isLoopbackHost(hostport string) bool {
 }
 
 // changeTask calls change for the task that the request names. The answer is empty or
-// says why the task was not changed, where changed is a word such as "started".
+// says why the task was not changed, or that nobody knows whether it was. changed is a
+// word such as "started".
 func changeTask(w http.ResponseWriter, r *http.Request, workspaces []automation.WorkspaceState, changed string, change func(ws automation.WorkspaceState, task string) error) {
 	query := r.URL.Query()
 	ws, task, problem := findTask(workspaces, query.Get("workspace"), query.Get("name"))
@@ -232,11 +266,63 @@ func changeTask(w http.ResponseWriter, r *http.Request, workspaces []automation.
 		http.Error(w, problem, http.StatusNotFound)
 		return
 	}
-	if err := change(ws, task.Name); err != nil {
+	err := change(ws, task.Name)
+	// The change can take as long as the limit of the whole response. Without support
+	// for it, that limit stays.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(requestLimit))
+	switch {
+	case errors.Is(err, automation.ErrStoredUnknown):
+		http.Error(w, fmt.Sprintf("%s: %v. The table shows the state of the task.", task.Name, err), http.StatusGatewayTimeout)
+		return
+	case err != nil:
 		http.Error(w, fmt.Sprintf("%s was not %s: %v", task.Name, changed, err), http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// storeChange returns the result of change, which waits for the disk of the
+// workspace, or automation.ErrStoredUnknown when that takes longer than changeLimit.
+// The change is not taken back then and can still be stored. Until it has ended,
+// every other change of the workspace is refused at once, because it would only wait
+// behind it. So is one for which there is no place: to wait for a place would hold a
+// connection of the browser, see maxWaitingChanges.
+func (d *workspaceDisks) storeChange(workspace string, change func() error) error {
+	disk := d.of(workspace)
+	errDiskBusy := errors.New("an earlier change in this workspace still waits for the disk and can still be stored")
+	if disk.lateChanges.Load() > 0 {
+		return errDiskBusy
+	}
+	select {
+	case disk.changes <- struct{}{}:
+	default:
+		return errDiskBusy
+	}
+	select {
+	case d.waitingChanges <- struct{}{}:
+		defer func() { <-d.waitingChanges }()
+	default:
+		<-disk.changes
+		return errors.New("earlier changes, also in other workspaces, still wait for the disk")
+	}
+	var result error // must not be read before ended is closed
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		result = change()
+		<-disk.changes
+	}()
+	select {
+	case <-ended:
+		return result
+	case <-time.After(changeLimit):
+		disk.lateChanges.Add(1)
+		go func() {
+			<-ended
+			disk.lateChanges.Add(-1)
+		}()
+		return fmt.Errorf("the disk did not answer within %s, so %w", changeLimit, automation.ErrStoredUnknown)
+	}
 }
 
 // serveTask answers with the page of a task.
@@ -340,20 +426,30 @@ func openLog(workspaceDir string, task automation.TaskState, file string) (sized
 	return sizedLog{log, info.Size()}, nil
 }
 
-// workspaceDisks has the workspaceDisk of each workspace that was read, by its name.
+// workspaceDisks has the workspaceDisk of each workspace that was used, by its name.
 type workspaceDisks struct {
-	byName sync.Map
+	byName         sync.Map
+	waitingChanges chan struct{} // has a value for each request that waits for a change
+}
+
+func newWorkspaceDisks() *workspaceDisks {
+	return &workspaceDisks{waitingChanges: make(chan struct{}, maxWaitingChanges)}
 }
 
 func (d *workspaceDisks) of(workspace string) *workspaceDisk {
-	disk, _ := d.byName.LoadOrStore(workspace, &workspaceDisk{places: make(chan struct{}, maxReads)})
+	disk, _ := d.byName.LoadOrStore(workspace, &workspaceDisk{places: make(chan struct{}, maxReads), changes: make(chan struct{}, maxChanges)})
 	return disk.(*workspaceDisk)
 }
 
-// workspaceDisk bounds how many requests wait for the disk of a workspace.
+// workspaceDisk bounds how many requests wait for the disk of a workspace. Reads and
+// changes do not hold up each other.
 type workspaceDisk struct {
 	places chan struct{} // has a value for each read that goes on, also a late one
 	late   atomic.Int32  // the reads that no request waits for any more
+	// changes has a value for each change that has not ended, also a late one.
+	changes chan struct{}
+	// lateChanges are the changes that no request waits for any more.
+	lateChanges atomic.Int32
 }
 
 // readDisk returns the result of read, or an error when the disk hangs longer than

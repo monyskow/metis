@@ -60,8 +60,9 @@ type WorkspaceState struct {
 	// starts later.
 	//
 	// The change counts once it is stored, so Disable waits for the disk, also for one
-	// that hangs. When it cannot be stored, that is an error and nothing changes. To
-	// disable a disabled task is no error. The rest is as for RunNow.
+	// that hangs. When it cannot be stored, that is an error and nothing changes, except
+	// for ErrStoredUnknown. To disable a disabled task is no error. The rest is as for
+	// RunNow.
 	Disable func(task string) error
 	// Enable ends what Disable did, in the same way. The task waits for its next
 	// planned time.
