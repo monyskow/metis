@@ -1370,8 +1370,8 @@ old logs (#189), locking the workspace (#190), ending the runs that a killed
 metis-automation left (#198), running several workspaces (#202), limiting the
 tasks that run at once (#203), running a command when a task fails (#204),
 the state of all tasks for other code in the process (#211), the page that
-shows it (#212), a page per task with its run history and logs (#213) and the button
-that runs a task now (#214).
+shows it (#212), a page per task with its run history and logs (#213) and the buttons
+that run a task now (#214) and stop it (#221).
 `scripts/build.sh` does not build it, so it is not in the release zip.
 
 ```
@@ -1383,7 +1383,7 @@ metis-automation run   [-dir <automation folder>]
 |---|---|
 | `internal/automation` | reads and checks the files (`ReadConfig`, `ReadTasks`), works out planned times and retry waits (`schedule.go`), starts the workspaces and shares the places of `max_running` among them (`workspaces.go`), decides when each task starts (`scheduler.go`), runs the failure command (`failure.go`), lets other code read the state of all tasks (`status.go`), keeps the run history (`history.go`) and a note of each running run (`running.go`), deletes old runs (`deletion.go`), locks the workspace (`lock.go`) |
 | `internal/metisrun` | finds metis, runs one `metis run`, limits its time and ends it with its DuckDB processes; does the same for the failure command (`RunCommand`) |
-| `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, and takes "run now" from a person, see [Screen](#screen) |
+| `internal/screen` | serves the page with the state of all tasks, and for each task its run history and logs, and takes "run now" and "stop" from a person, see [Screen](#screen) |
 
 ### metis-automation check
 
@@ -1495,7 +1495,35 @@ end of a run halfway. The caller gets its answer when the new state is published
 - The `planned` time of such a run, in the history and for the failure command, is the
   moment of the request. Nothing else tells it from a planned run. A line says
   `load: run now was requested`.
-- From the moment of a stop every request is refused.
+- From the moment of a stop of metis-automation every request is refused.
+
+#### Stop a task
+
+`WorkspaceState.Stop` stops one task, for the other button on the [screen](#screen). The
+request takes the same way to the loop as [Run now](#run-now). What it does depends on
+the phase of the task:
+
+| Phase | Effect |
+|---|---|
+| `running` | the run ends as at its timeout: it is asked to end and killed after 10 seconds, see [Running one metis run](#running-one-metis-run). Its result is `stopped` |
+| `queued` | the task leaves the queue and does not start (`workspaceQueue.remove`). A place that it got in the same moment goes to the next task. There is no entry in the history, because there was no run |
+| `waiting for a retry` | the wait ends, and there are no more retries |
+| `waiting` | refused, there is nothing to stop |
+
+- After it there is no retry, and the failure command does not run, also not for the failed
+  run whose retry was stopped. The task does not count as reported, so the next failure is.
+- The planned times stay. One that comes while the run is ending is skipped and counted.
+- Each run has a context of its own, which the stop cancels. The answer does not wait for
+  the end of the run. Until then the task is `running` and `Stopping`, and it holds its
+  place. A second stop changes nothing and is no error.
+- A run can end by itself just before it is asked to. It then keeps its real result, `ok`,
+  `failed` or `timed out`, but there is still no retry and no failure command.
+- A planned time at the very moment of the request comes after it, unlike with "Run now":
+  the stop ends what was there before, and then the planned run starts.
+- A line says `load: stop was requested`, and for a task without a run also what ended and
+  when the next run is.
+- From the moment of a stop of metis-automation every request is refused. The running tasks
+  are then being stopped anyway.
 
 #### Several workspaces
 
@@ -1609,7 +1637,8 @@ A workspace (`WorkspaceState`) is in one of three situations:
 | true | none | `Tasks` has all its tasks |
 
 `Path` is the folder of the workspace, for `ReadHistory` and `OpenRunLog`. `RunNow`
-starts a task, see [Run now](#run-now). It is nil until `Started`.
+starts a task, see [Run now](#run-now), and `Stop` stops one, see
+[Stop a task](#stop-a-task). Both are nil until `Started`.
 
 What a task (`TaskState`) has:
 
@@ -1618,6 +1647,7 @@ What a task (`TaskState`) has:
 | `Phase` | `waiting`, `queued`, `running` or `waiting for a retry`. A retry that the next planned run will replace is not waited for, so the phase is `waiting` |
 | `RunningSince` | the start of the run that is going on |
 | `RunningLog` | the log of that run, as `log` in the history. It is empty until `metis run` has printed its first line |
+| `Stopping` | a person has stopped that run, and it has not ended yet |
 | `LastStart`, `LastDuration`, `LastResult` | the last run that has ended. The results are those of the history |
 | `Next` | the next planned start, without retries |
 | `Skipped` | the planned runs skipped since the start of metis-automation. The count in a result line is only that since the last result |
@@ -1666,6 +1696,7 @@ would then lose its local clients.
 | `/task?workspace=<name>&name=<task>` | the page of one task, see [Page of a task](#page-of-a-task) |
 | `/log?workspace=<name>&task=<task>&file=<log>` | the text of one log, see [Logs on the screen](#logs-on-the-screen) |
 | `POST /run?workspace=<name>&name=<task>` | starts the task, see [Run now](#run-now): 204, or a reason as text with 404 (no such task, or its workspace has not started) or 409 (the task is running or queued, or metis-automation is stopping) |
+| `POST /stop?workspace=<name>&name=<task>` | stops the task, see [Stop a task](#stop-a-task), with the same answers; 409 means that there is nothing to stop, or metis-automation is stopping |
 
 - Each workspace has a heading and a table with the columns task, state, last start,
   last duration, next start, skipped runs and action. One that did not start has the reason
@@ -1679,11 +1710,13 @@ would then lose its local clients.
   they have changed. When there is no answer, an error or nothing for 5 seconds, the
   page says that metis-automation does not answer and how old the tables are, and greys
   them out. It goes on asking, so it recovers by itself after a restart.
-- The action of a task is the button "Run now". It is disabled while the task is running or
-  queued. The page refreshes right after the answer, and a refusal is shown above the tables.
+- The actions of a task are the buttons "Run now" and "Stop". "Run now" is disabled while the
+  task is running or queued. "Stop" is disabled while it only waits for its planned time, and
+  while its run is already being stopped, which its state then says. The page refreshes
+  right after the answer, and a refusal is shown above the tables.
   A refresh keeps the focus on a button, and waits while a button is held down. Otherwise
   the click would be lost. The answer of an older refresh never replaces that of a newer one.
-- `/run` is the only path that changes something, see
+- `/run` and `/stop` are the only paths that change something, see
   [Check of changing requests](#check-of-changing-requests). The others answer only `GET`
   and `HEAD`.
 - `guard` is around all routes. It answers 403 to a `Host` other than `127.0.0.1`,
@@ -1691,7 +1724,7 @@ would then lose its local clients.
   [Security model](#security-model)), and sets the headers that keep other web pages
   from reading or framing the page.
 - There is no login: every person logged in to the server can read the
-  names, the times, the reasons and the logs, and run a task. Names and reasons are escaped by `html/template`,
+  names, the times, the reasons and the logs, and run or stop a task. Names and reasons are escaped by `html/template`,
   and the Content-Security-Policy runs only the script with the nonce of the response.
 - When the screen ends by itself, a `warning:` line on stderr says so and the tasks run
   on.

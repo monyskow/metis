@@ -45,6 +45,7 @@ var runLine = regexp.MustCompile(`(?m)^\d\d:\d\d:\d\d metis: run (run-\d{8}-\d{6
 
 var (
 	errBusy     = errors.New("the task is already running or queued")
+	errIdle     = errors.New("the task is not running, queued or waiting for a retry")
 	errStopping = errors.New("metis-automation is stopping and starts nothing any more")
 )
 
@@ -196,6 +197,10 @@ type scheduledTask struct {
 	runningSince time.Time
 	// runningLog is TaskState.RunningLog.
 	runningLog string
+	// stopRun ends the current run. It is set while the phase is PhaseRunning.
+	stopRun context.CancelFunc
+	// stopping is TaskState.Stopping.
+	stopping bool
 	// last is the last ended run, also of an earlier process. Its Start is zero
 	// when none is known.
 	last HistoryEntry
@@ -208,9 +213,10 @@ type scheduledTask struct {
 	failureReported bool
 }
 
-// runRequest asks the scheduler to run a task now.
-type runRequest struct {
+// taskRequest asks the scheduler to run a task now, or to stop it.
+type taskRequest struct {
 	task   string
+	stop   bool
 	answer chan error // with room for one, so that the scheduler never waits
 }
 
@@ -264,8 +270,8 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 			s.addEarlierRuns(earlier)
 		case run := <-s.named:
 			run.addLog()
-		case request := <-s.published.runRequests:
-			s.handleRunNow(ctx, request)
+		case request := <-s.published.requests:
+			s.handleRequest(ctx, request)
 		case run := <-s.ended:
 			// A planned time that comes at the same moment is skipped, because
 			// the task was still running at it.
@@ -301,7 +307,7 @@ func (s *scheduler) publish() {
 		state := TaskState{
 			Name: task.Name, Phase: task.phase, RunningSince: task.runningSince, RunningLog: task.runningLog,
 			LastStart: task.last.Start, LastDuration: task.last.Duration(), LastResult: task.last.Result,
-			Next: task.next, Skipped: task.skippedBefore + task.skipped, Missed: task.missed,
+			Next: task.next, Skipped: task.skippedBefore + task.skipped, Missed: task.missed, Stopping: task.stopping,
 		}
 		if task.phase == PhaseWaitingForRetry && !s.retryComesFirst(task) {
 			state.Phase = PhaseWaiting
@@ -383,20 +389,36 @@ func (s *scheduler) queuePlanned(task *scheduledTask, now time.Time) {
 	}
 }
 
-// handleRunNow answers a request when the state with its effect is published, so
+// handleRequest answers a request when the state with its effect is published, so
 // that whoever asked sees it.
-func (s *scheduler) handleRunNow(ctx context.Context, request runRequest) {
+func (s *scheduler) handleRequest(ctx context.Context, request taskRequest) {
 	if ctx.Err() != nil {
 		request.answer <- errStopping
 		return
 	}
-	// A planned time that has come at the same moment goes first. Otherwise it
-	// would be counted as skipped.
-	s.queueDue()
-	err := s.runNow(request.task)
+	var err error
+	if request.stop {
+		// Without queueDue: a planned time that has come at the same moment would
+		// replace the retry that is to be stopped, and report it as a failure.
+		err = s.stopTask(request.task)
+	} else {
+		// A planned time that has come at the same moment goes first. Otherwise it
+		// would be counted as skipped.
+		s.queueDue()
+		err = s.runNow(request.task)
+	}
 	s.startReady(ctx)
 	s.publish()
 	request.answer <- err
+}
+
+// findTask returns the task with the given name, or an error when there is none.
+func (s *scheduler) findTask(name string) (*scheduledTask, error) {
+	i := slices.IndexFunc(s.tasks, func(task *scheduledTask) bool { return task.Name == name })
+	if i < 0 {
+		return nil, fmt.Errorf("there is no task %q", name)
+	}
+	return s.tasks[i], nil
 }
 
 // runNow queues a task before its planned time, with all its retries. It replaces
@@ -404,11 +426,10 @@ func (s *scheduler) handleRunNow(ctx context.Context, request runRequest) {
 // report: a person takes care of the task, and its new retries are still to come.
 // The plan of the task stays as it is.
 func (s *scheduler) runNow(name string) error {
-	i := slices.IndexFunc(s.tasks, func(task *scheduledTask) bool { return task.Name == name })
-	if i < 0 {
-		return fmt.Errorf("there is no task %q", name)
+	task, err := s.findTask(name)
+	if err != nil {
+		return err
 	}
-	task := s.tasks[i]
 	retryQueued := task.phase == PhaseQueued && task.retry > 0
 	if task.phase == PhaseRunning || task.phase == PhaseQueued && !retryQueued {
 		return errBusy
@@ -420,6 +441,37 @@ func (s *scheduler) runNow(name string) error {
 	if !retryQueued {
 		s.enqueue(task)
 	}
+	return nil
+}
+
+// stopTask ends what a task is doing: its run, its place in the queue or its wait
+// for a retry. It is no failure to report, because a person takes care of the task.
+// The plan of the task stays as it is. A run ends only later, see finish.
+func (s *scheduler) stopTask(name string) error {
+	task, err := s.findTask(name)
+	if err != nil {
+		return err
+	}
+	text := "stop was requested"
+	nextRun := ", next run at " + task.next.Format(timeLayout)
+	switch task.phase {
+	case PhaseRunning:
+		if task.stopping {
+			return nil
+		}
+		task.stopping = true
+		task.stopRun()
+	case PhaseQueued:
+		s.queue.remove(task)
+		task.phase = PhaseWaiting
+		text += ", taken out of the queue" + nextRun
+	case PhaseWaitingForRetry:
+		task.phase = PhaseWaiting
+		text += ", no more retries" + nextRun
+	default:
+		return errIdle
+	}
+	s.print(task, text)
 	return nil
 }
 
@@ -445,23 +497,29 @@ func (s *scheduler) start(ctx context.Context, task *scheduledTask) {
 	task.runningSince = s.now()
 	task.missed = false
 	s.running++
+	runCtx, stopRun := context.WithCancel(ctx)
+	task.stopRun = stopRun
 	running := runningRun{Task: task.Name, Planned: task.planned, Start: task.runningSince, Attempt: task.retry + 1}
 	go func() {
+		defer stopRun()
 		note := s.notes.begin(running)
 		output := &runOutput{named: func(runID string) {
 			note.named(runID)
 			s.named <- namedRun{task: task, runID: runID}
 		}}
-		result, err := s.run(ctx, task.Task, note, output)
+		result, err := s.run(runCtx, task.Task, note, output)
 		s.ended <- endedRun{task: task, result: result, err: err, lastLine: output.lastLine(), runID: output.runID(), note: note}
 	}()
 }
 
 // finish prints the result of a run, records it in the history and plans its
 // retry, or reports the failure when there is none. When stopping is true, nothing
-// starts any more, neither a retry nor the failure command.
+// starts any more, neither a retry nor the failure command. The same holds for a
+// task that a person has stopped, also when its run failed by itself just before.
 func (s *scheduler) finish(run endedRun, stopping bool) {
 	task := run.task
+	stopping = stopping || task.stopping
+	task.stopping = false
 	task.phase = PhaseWaiting
 	task.runningSince = time.Time{}
 	task.runningLog = ""

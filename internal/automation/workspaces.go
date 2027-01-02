@@ -312,6 +312,19 @@ func (q *workspaceQueue) takeReady() []*scheduledTask {
 	return ready
 }
 
+// remove ends the waiting of a task that takeReady has not returned yet. A place
+// that it has already got goes to the next task.
+func (q *workspaceQueue) remove(task *scheduledTask) {
+	q.limit.mu.Lock()
+	defer q.limit.mu.Unlock()
+	q.limit.waiting = slices.DeleteFunc(q.limit.waiting, func(waiting waitingTask) bool { return waiting.task == task })
+	if i := slices.Index(q.ready, task); i >= 0 {
+		q.ready = slices.Delete(q.ready, i, i+1)
+		q.limit.takeBack(q, task)
+		q.limit.handOut()
+	}
+}
+
 // release gives back the place of a task from takeReady, also after leave.
 func (q *workspaceQueue) release(task *scheduledTask) {
 	q.limit.mu.Lock()

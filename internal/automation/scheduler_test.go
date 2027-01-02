@@ -2,6 +2,7 @@ package automation
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +28,8 @@ type fakeRun struct {
 	takes time.Duration
 	state metisrun.State
 	err   error // with an empty state: metis run did not start
+	// stateAtStop is the result when the run is asked to end, StateStopped when empty.
+	stateAtStop metisrun.State
 }
 
 // safeBuffer collects the output of the scheduler, which runs in a goroutine
@@ -176,7 +179,7 @@ func (s *schedulerTest) run(ctx context.Context, active activeRun, output io.Wri
 	case <-time.After(run.takes):
 	case <-ctx.Done():
 		time.Sleep(stopTakes)
-		result.State = metisrun.StateStopped
+		result.State = cmp.Or(run.stateAtStop, metisrun.StateStopped)
 	}
 	result.End = time.Now()
 	fmt.Fprintf(output, "some output\nreport of %s\n", active.task.Name)
@@ -1067,16 +1070,332 @@ func TestRunNowAtStop(t *testing.T) {
 }
 
 // The scheduler can take a request at the moment of the stop, before it sees the stop.
-func TestRunNowTakenAtStop(t *testing.T) {
+func TestRequestTakenAtStop(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stop()
-	task := &scheduledTask{Task: everyTask("load", time.Hour, "", nil), phase: PhaseWaiting}
-	s := &scheduler{tasks: []*scheduledTask{task}}
-	request := runRequest{task: "load", answer: make(chan error, 1)}
-	s.handleRunNow(ctx, request)
-	if err := <-request.answer; !errors.Is(err, errStopping) || task.phase != PhaseWaiting {
-		t.Errorf("%v, phase %q, want %v and a task that waits", err, task.phase, errStopping)
+	for _, stopTask := range []bool{false, true} {
+		task := &scheduledTask{Task: everyTask("load", time.Hour, "", nil), phase: PhaseWaitingForRetry}
+		s := &scheduler{tasks: []*scheduledTask{task}}
+		request := taskRequest{task: "load", stop: stopTask, answer: make(chan error, 1)}
+		s.handleRequest(ctx, request)
+		if err := <-request.answer; !errors.Is(err, errStopping) || task.phase != PhaseWaitingForRetry {
+			t.Errorf("stop %t: %v, phase %q, want %v and an unchanged task", stopTask, err, task.phase, errStopping)
+		}
 	}
+}
+
+// stopTask asks for the stop of the task in the first workspace, as the screen does,
+// and checks the error, where nil means that there was something to stop.
+func (s *schedulerTest) stopTask(task string, want error) {
+	s.t.Helper()
+	synctest.Wait()
+	if err := s.status.Workspaces()[0].Stop(task); !errors.Is(err, want) {
+		s.t.Errorf("stop of %s: %v, want %v", task, err, want)
+	}
+}
+
+// Only the run of this task ends, without a retry or a message. It holds its place
+// until it has ended, and the next planned run comes as if nothing had happened.
+func TestStopRunning(t *testing.T) {
+	retry := &Retry{Count: 2, Delay: time.Second, MaxDelay: time.Second}
+	runs := map[string][]fakeRun{
+		"load":  {{takes: time.Hour, state: metisrun.StateOK}},
+		"other": {{takes: 15 * time.Second, state: metisrun.StateOK}},
+	}
+	command := &fakeCommand{}
+	tasks := []Task{everyTask("load", 10*time.Second, "", retry), everyTask("other", 11*time.Second, "", nil)}
+	testWorkspaces(t, "2026-01-10 12:00:00", 2, []testWorkspace{{tasks: tasks, onFailure: command.run}}, runs, func(s *schedulerTest) {
+		takeAfterStart(s)
+		s.wait(18 * time.Second) // 12:00:18.5
+		s.stopTask("load", nil)
+		if load := s.status.Workspaces()[0].Tasks[0]; load.Phase != PhaseRunning || !load.Stopping {
+			t.Errorf("after the answer the state is %+v, want running and stopping", load)
+		}
+		s.stopTask("load", nil) // a second press
+		s.runNow("load", errBusy)
+		s.wait(4 * time.Second) // 12:00:22.5, the planned time 12:00:20 came while it was ending
+		if load := s.status.Workspaces()[0].Tasks[0]; load.Phase != PhaseWaiting || load.Stopping {
+			t.Errorf("after the end the state is %+v, want waiting", load)
+		}
+		s.stopTask("load", errIdle)
+		s.wait(9 * time.Second) // 12:00:31.5
+		s.checkOutput(`
+2026-01-10 12:00:10 load: started
+2026-01-10 12:00:11 other: started
+2026-01-10 12:00:18 load: stop was requested
+2026-01-10 12:00:21 load: stopped after 11.5s, 1 planned run(s) skipped, last line: report of load
+2026-01-10 12:00:26 other: ok after 15s, 1 planned run(s) skipped
+2026-01-10 12:00:30 load: started
+2026-01-10 12:00:31 load: ok after 1s
+`)
+		command.check(t)
+	})
+}
+
+// A run can end by itself although it was asked to end. The history has its real
+// result, but there is still neither a retry nor a message. The next run has its
+// retries and its message again.
+func TestStopRunEndsByItself(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 2 * time.Second, MaxDelay: 2 * time.Second}
+	failed := fakeRun{takes: time.Second, state: metisrun.StateFailed}
+	for _, state := range []metisrun.State{metisrun.StateOK, metisrun.StateFailed, metisrun.StateTimedOut} {
+		t.Run(string(state), func(t *testing.T) {
+			runs := map[string][]fakeRun{"load": {{takes: time.Hour, state: metisrun.StateOK, stateAtStop: state}, failed, failed}}
+			command := &fakeCommand{}
+			workspaces := []testWorkspace{{tasks: []Task{everyTask("load", 20*time.Second, "", retry)}, onFailure: command.run}}
+			testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+				s.wait(20500 * time.Millisecond)
+				s.stopTask("load", nil)
+				s.wait(15 * time.Second)
+				want := []string{"12:00:20 load 1 " + string(state)}
+				if got := s.history(); !slices.Equal(got, want) {
+					t.Errorf("history %q, want %q", got, want)
+				}
+				command.check(t)
+				s.wait(10 * time.Second)
+				command.check(t, "12:00:40 load 2 failed")
+			})
+		})
+	}
+}
+
+// A stopped retry does not start when its wait would have ended, and the failed run
+// before it is not reported, also not when the next planned run comes.
+func TestStopWaitingRetry(t *testing.T) {
+	retry := &Retry{Count: 2, Delay: 5 * time.Second, MaxDelay: 5 * time.Second}
+	runs := map[string][]fakeRun{"load": {{takes: time.Second, state: metisrun.StateFailed}}}
+	command := &fakeCommand{}
+	workspaces := []testWorkspace{{tasks: []Task{everyTask("load", 20*time.Second, "", retry)}, onFailure: command.run}}
+	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+		s.stopTask("load", errIdle)
+		if err := s.status.Workspaces()[0].Stop("gone"); err == nil {
+			t.Error("no error for a task that does not exist")
+		}
+		s.wait(22500 * time.Millisecond)
+		s.stopTask("load", nil)
+		s.stopTask("load", errIdle)
+		s.wait(19 * time.Second)
+		s.checkOutput(`
+2026-01-10 12:00:00 load: first run at 2026-01-10 12:00:20
+2026-01-10 12:00:20 load: started
+2026-01-10 12:00:21 load: failed after 1s (exit code 1), retry 1 of 2 in 5s, last line: report of load
+2026-01-10 12:00:22 load: stop was requested, no more retries, next run at 2026-01-10 12:00:40
+2026-01-10 12:00:40 load: started
+2026-01-10 12:00:41 load: ok after 1s
+`)
+		command.check(t)
+	})
+}
+
+// The clock can reach a planned time before the scheduler looks at it. The planned
+// run then starts, but the retry that was stopped first is not reported as replaced.
+func TestStopRetryPlannedTimeNotSeenYet(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 8700 * time.Millisecond, MaxDelay: 8700 * time.Millisecond}
+	runs := map[string][]fakeRun{"load": {{takes: time.Second, state: metisrun.StateFailed}}}
+	command := &fakeCommand{}
+	workspaces := []testWorkspace{{tasks: []Task{everyTask("load", 10*time.Second, "", retry)}, onFailure: command.run}}
+	testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+		s.wait(19300 * time.Millisecond)
+		s.setClock(time.Second)
+		s.stopTask("load", nil)
+		s.wait(1500 * time.Millisecond)
+		command.check(t)
+		if got, want := s.history(), []string{"12:00:10 load 1 failed", "12:00:20 load 1 ok"}; !slices.Equal(got, want) {
+			t.Errorf("history %q, want %q", got, want)
+		}
+	})
+}
+
+// A stopped task loses its turn, whatever it waits for, and the one behind it gets
+// the place. Its next planned time puts it into the queue again.
+func TestStopQueued(t *testing.T) {
+	for name, test := range map[string]struct {
+		places    int
+		exclusive string
+	}{"max_running": {1, ""}, "exclusive": {3, "work.duckdb"}} {
+		t.Run(name, func(t *testing.T) {
+			runs := map[string][]fakeRun{"busy": {{takes: 15 * time.Second, state: metisrun.StateOK}}}
+			tasks := []Task{
+				everyTask("behind", 22*time.Second, test.exclusive, nil),
+				everyTask("busy", 20*time.Second, test.exclusive, nil),
+				everyTask("load", 21*time.Second, test.exclusive, nil),
+			}
+			testWorkspaces(t, "2026-01-10 12:00:00", test.places, []testWorkspace{{tasks: tasks}}, runs, func(s *schedulerTest) {
+				takeAfterStart(s)
+				s.wait(23 * time.Second)
+				s.stopTask("load", nil)
+				s.stopTask("load", errIdle)
+				s.checkTasks("behind: queued, next 12:00:44", "busy: running since 12:00:20, next 12:00:40", "load: waiting, next 12:00:42")
+				s.wait(20 * time.Second) // 12:00:43.5
+				s.checkOutput(`
+2026-01-10 12:00:20 busy: started
+2026-01-10 12:00:23 load: stop was requested, taken out of the queue, next run at 2026-01-10 12:00:42
+2026-01-10 12:00:35 busy: ok after 15s
+2026-01-10 12:00:35 behind: started
+2026-01-10 12:00:36 behind: ok after 1s
+2026-01-10 12:00:40 busy: started
+2026-01-10 12:00:41 busy: ok after 1s
+2026-01-10 12:00:42 load: started
+2026-01-10 12:00:43 load: ok after 1s
+`)
+			})
+		})
+	}
+}
+
+// A retry in the queue is stopped like one that still waits: no message follows.
+func TestStopQueuedRetry(t *testing.T) {
+	retry := &Retry{Count: 1, Delay: 5 * time.Second, MaxDelay: 5 * time.Second}
+	runs := map[string][]fakeRun{
+		"load":  {{takes: time.Second, state: metisrun.StateFailed}},
+		"other": {{takes: 20 * time.Second, state: metisrun.StateOK}},
+	}
+	command := &fakeCommand{}
+	tasks := []Task{everyTask("load", 20*time.Second, "work.duckdb", retry), everyTask("other", 22*time.Second, "work.duckdb", nil)}
+	testWorkspaces(t, "2026-01-10 12:00:00", 2, []testWorkspace{{tasks: tasks, onFailure: command.run}}, runs, func(s *schedulerTest) {
+		s.wait(30500 * time.Millisecond)
+		s.stopTask("load", nil)
+		s.wait(13 * time.Second) // 12:00:43.5
+		want := []string{"12:00:20 load 1 failed", "12:00:22 other 1 ok", "12:00:40 load 1 ok"}
+		if got := s.history(); !slices.Equal(got, want) {
+			t.Errorf("history %q, want %q", got, want)
+		}
+		command.check(t)
+	})
+}
+
+// A task that has got a place, but was not started yet, passes the place on with its
+// exclusive name.
+func TestLimitRemove(t *testing.T) {
+	limit := NewRunLimit(1)
+	first, second := limit.join(), limit.join()
+	stopped := &scheduledTask{Task: everyTask("stopped", time.Minute, "work.duckdb", nil)}
+	next := &scheduledTask{Task: everyTask("next", time.Minute, "", nil)}
+	first.enqueue(stopped)
+	second.enqueue(next)
+	first.remove(stopped)
+	if ready := first.takeReady(); len(ready) > 0 {
+		t.Errorf("%d removed task(s) may start", len(ready))
+	}
+	if ready := second.takeReady(); !slices.Equal(ready, []*scheduledTask{next}) {
+		t.Errorf("%d task(s) of the other workspace may start, want the next one", len(ready))
+	}
+	second.release(next)
+	if limit.free != 1 || len(limit.waiting) > 0 || len(limit.exclusive) > 0 {
+		t.Errorf("%d places are free, waiting %v, exclusive names in use %v", limit.free, limit.waiting, limit.exclusive)
+	}
+}
+
+// At the very moment at which a run fails, the stop ends the run or the wait for its
+// retry. Without a retry it can also come too late, and says so.
+func TestStopAtEndOfRun(t *testing.T) {
+	for name, retry := range map[string]*Retry{"retry": {Count: 1, Delay: 5 * time.Second, MaxDelay: 5 * time.Second}, "no retry": nil} {
+		t.Run(name, func(t *testing.T) {
+			for range 50 {
+				runs := map[string][]fakeRun{"load": {{takes: time.Second, state: metisrun.StateFailed}}}
+				command := &fakeCommand{}
+				workspaces := []testWorkspace{{tasks: []Task{everyTask("load", time.Minute, "", retry)}, onFailure: command.run}}
+				testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+					time.Sleep(61 * time.Second)
+					err := s.status.Workspaces()[0].Stop("load")
+					s.wait(20 * time.Second)
+					if got := s.history(); len(got) != 1 {
+						t.Errorf("stop: %v, history %q, want one run", err, got)
+					}
+					if retry == nil && errors.Is(err, errIdle) {
+						command.check(t, "12:01:00 load 1 failed")
+						return
+					}
+					if err != nil {
+						t.Errorf("stop: %v", err)
+					}
+					command.check(t)
+				})
+			}
+		})
+	}
+}
+
+// At the very moment at which the wait for a retry ends, the retry does not start or
+// is stopped at once.
+func TestStopAtEndOfRetryWait(t *testing.T) {
+	retry := &Retry{Count: 2, Delay: 9 * time.Second, MaxDelay: 9 * time.Second}
+	for range 50 {
+		runs := map[string][]fakeRun{"load": {{takes: time.Second, state: metisrun.StateFailed}, {takes: time.Hour, state: metisrun.StateOK}}}
+		command := &fakeCommand{}
+		workspaces := []testWorkspace{{tasks: []Task{everyTask("load", time.Minute, "", retry)}, onFailure: command.run}}
+		testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+			time.Sleep(70 * time.Second)
+			if err := s.status.Workspaces()[0].Stop("load"); err != nil {
+				t.Errorf("stop: %v", err)
+			}
+			s.wait(30 * time.Second)
+			got := s.history()
+			if !slices.Equal(got, []string{"12:01:00 load 1 failed"}) && !slices.Equal(got, []string{"12:01:00 load 1 failed", "12:01:00 load 2 stopped"}) {
+				t.Errorf("history %q, want no retry or a stopped one", got)
+			}
+			command.check(t)
+		})
+	}
+}
+
+// At the very moment at which a queued task gets the place of another workspace, it
+// does not start or is stopped at once. The place is never lost.
+func TestStopAsPlaceBecomesFree(t *testing.T) {
+	for range 50 {
+		runs := map[string][]fakeRun{
+			"busy": {{takes: 10 * time.Second, state: metisrun.StateOK}},
+			"load": {{takes: time.Hour, state: metisrun.StateOK}},
+		}
+		workspaces := []testWorkspace{
+			{name: "shop", tasks: []Task{everyTask("load", 61*time.Second, "", nil)}},
+			{name: "erp", tasks: []Task{everyTask("busy", time.Minute, "", nil), everyTask("waiting", 62*time.Second, "", nil)}},
+		}
+		testWorkspaces(t, "2026-01-10 12:00:00", 1, workspaces, runs, func(s *schedulerTest) {
+			time.Sleep(70 * time.Second)
+			if err := s.status.Workspaces()[0].Stop("load"); err != nil {
+				t.Errorf("stop: %v", err)
+			}
+			s.wait(10 * time.Second)
+			got := slices.DeleteFunc(s.history(), func(run string) bool { return run == "12:01:01 load 1 stopped" })
+			if want := []string{"12:01:00 busy 1 ok", "12:01:02 waiting 1 ok"}; !slices.Equal(got, want) {
+				t.Errorf("history %q, want %q and at most a stopped load", got, want)
+			}
+		})
+	}
+}
+
+// Every request gets an answer, also when it comes together with the stop of
+// metis-automation or after its end.
+func TestStopTaskAtStop(t *testing.T) {
+	runs := map[string][]fakeRun{"load": {{takes: time.Hour, state: metisrun.StateOK}}}
+	testScheduler(t, "2026-01-10 12:00:00", []Task{everyTask("load", time.Hour, "", nil)}, runs, func(s *schedulerTest) {
+		s.runNow("load", nil)
+		var requests sync.WaitGroup
+		for range 20 {
+			requests.Go(func() { _ = s.status.Workspaces()[0].Stop("load") })
+		}
+		s.stop()
+		requests.Wait()
+		s.stopTask("load", errStopping) // load is still ending
+		<-s.done
+		s.stopTask("load", errStopping)
+		if got, want := s.history(), []string{"12:00:00 load 1 stopped"}; !slices.Equal(got, want) {
+			t.Errorf("history %q, want %q", got, want)
+		}
+	})
+}
+
+// A stop ends the real process, and the tasks go on.
+func TestStopProcess(t *testing.T) {
+	t.Parallel()
+	s := startStatusTest(t, t.TempDir(), `every = "5s"`)
+	s.waitForTask("log of the running task", func(task TaskState) bool { return task.RunningLog != "" })
+	if err := s.status.Workspaces()[0].Stop("load"); err != nil {
+		t.Fatal(err)
+	}
+	s.waitForTask("stopped task", func(task TaskState) bool { return task.LastResult == metisrun.StateStopped && !task.Stopping })
+	s.waitForTask("next planned run", func(task TaskState) bool { return task.Phase == PhaseRunning })
 }
 
 func TestSchedulerStopPromisesNoRetry(t *testing.T) {

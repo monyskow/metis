@@ -18,8 +18,8 @@ import (
 // read. The scheduler of each workspace publishes a copy of its state whenever
 // something has changed, and a reader takes the last copy. Neither ever waits for
 // the other, so a slow reader cannot delay a task, and a disk that hangs cannot
-// delay a reader. WorkspaceState.RunNow is the only way from a reader to a
-// scheduler.
+// delay a reader. WorkspaceState.RunNow and WorkspaceState.Stop are the only ways
+// from a reader to a scheduler.
 type Status struct {
 	workspaces []*publishedState // in the order of automation.toml
 }
@@ -47,6 +47,13 @@ type WorkspaceState struct {
 	// is any task during a stop. When RunNow returns, Status has the new state. It
 	// can be called from any goroutine, and is nil until Started.
 	RunNow func(task string) error
+	// Stop ends the run of a task as its timeout would, takes the task out of the
+	// queue, or ends its wait for a retry. There are no more retries then and no
+	// failure command, and the planned times stay. Stop does not wait for the end of
+	// the run: the task is Stopping until then, and a second Stop changes nothing. A
+	// task that does none of this is an error, and so is any task during a stop of
+	// metis-automation. The rest is as for RunNow.
+	Stop func(task string) error
 }
 
 // TaskState is the state of a task at one moment.
@@ -58,6 +65,8 @@ type TaskState struct {
 	// RunningLog is the log of that run, relative to the workspace, with forward
 	// slashes. It is empty until metis run has named it.
 	RunningLog string
+	// Stopping is true from the moment a person has stopped that run until it ends.
+	Stopping bool
 	// LastStart, LastDuration and LastResult are those of the last run that has
 	// ended, also before a restart. All three are zero when the history knows none,
 	// and until it has been read. LastDuration is also zero when LastResult is
@@ -79,9 +88,9 @@ type TaskState struct {
 // publishedState holds the last published state of one workspace, and takes the
 // requests to its scheduler. What state points to is never changed, only replaced.
 type publishedState struct {
-	state       atomic.Pointer[WorkspaceState]
-	runRequests chan runRequest
-	stopped     chan struct{} // closed when nobody reads runRequests any more
+	state    atomic.Pointer[WorkspaceState]
+	requests chan taskRequest
+	stopped  chan struct{} // closed when nobody reads requests any more
 }
 
 // NewStatus returns the status for RunWorkspaces with the same config. No
@@ -121,7 +130,7 @@ func (s *Status) workspace(name string) *publishedState {
 }
 
 func newPublishedState(name string) *publishedState {
-	published := &publishedState{runRequests: make(chan runRequest), stopped: make(chan struct{})}
+	published := &publishedState{requests: make(chan taskRequest), stopped: make(chan struct{})}
 	published.state.Store(&WorkspaceState{Name: name})
 	return published
 }
@@ -136,15 +145,25 @@ func (p *publishedState) notStarted(err error) {
 // any more.
 func (p *publishedState) started(tasks []TaskState, historyErr error) {
 	before := p.state.Load()
-	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Started: true, HistoryErr: historyErr, Tasks: tasks, RunNow: p.runNow})
+	p.state.Store(&WorkspaceState{Name: before.Name, Path: before.Path, Started: true, HistoryErr: historyErr, Tasks: tasks, RunNow: p.runNow, Stop: p.stop})
 }
 
-// runNow is WorkspaceState.RunNow. The scheduler waits for no disk, so it answers
-// at once.
+// runNow is WorkspaceState.RunNow.
 func (p *publishedState) runNow(task string) error {
-	request := runRequest{task: task, answer: make(chan error, 1)}
+	return p.request(taskRequest{task: task})
+}
+
+// stop is WorkspaceState.Stop.
+func (p *publishedState) stop(task string) error {
+	return p.request(taskRequest{task: task, stop: true})
+}
+
+// request returns the answer of the scheduler, which waits for no disk, so it
+// answers at once.
+func (p *publishedState) request(request taskRequest) error {
+	request.answer = make(chan error, 1)
 	select {
-	case p.runRequests <- request:
+	case p.requests <- request:
 		return <-request.answer
 	case <-p.stopped:
 		return errStopping
