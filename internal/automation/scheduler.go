@@ -221,6 +221,9 @@ type scheduledTask struct {
 	last HistoryEntry
 	// missed is TaskState.Missed.
 	missed bool
+	// disabledAtStart is kept for missed, because the history can come after the task
+	// was disabled or enabled.
+	disabledAtStart bool
 	// lastFailure is the last failed run, for the failure command.
 	lastFailure recordedRun
 	// failureReported is true from the start of the failure command until a run
@@ -272,6 +275,7 @@ func (s *scheduler) runTasks(ctx context.Context, tasks []Task) {
 		planned.planFrom(s.startedAt, s.zone)
 		s.tasks = append(s.tasks, planned)
 		if s.isDisabled(planned) {
+			planned.disabledAtStart = true
 			s.print(planned, s.nextRun(planned))
 			continue
 		}
@@ -372,7 +376,7 @@ func (s *scheduler) addEarlierRuns(earlier earlierRuns) {
 		}
 		task.last = last
 		// A disabled task would not have started at those times.
-		task.missed = task.phase != PhaseRunning && !s.isDisabled(task) && task.missedSince(last, s.startedAt, s.zone)
+		task.missed = task.phase != PhaseRunning && !task.disabledAtStart && task.missedSince(last, s.startedAt, s.zone)
 	}
 }
 

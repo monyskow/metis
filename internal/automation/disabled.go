@@ -72,7 +72,7 @@ func writeDisabled(workspaceDir string, names []string) error {
 	}
 	// Windows does not rename an open file.
 	if err = errors.Join(err, file.Close()); err == nil {
-		err = os.Rename(newPath, filepath.Join(stateDir, disabledFile))
+		err = renameStateFile(stateDir, newDisabledFile, disabledFile)
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(newPath))

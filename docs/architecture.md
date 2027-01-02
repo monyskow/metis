@@ -1917,7 +1917,9 @@ error: workspace "shop": taken: a metis-automation already runs the tasks of /sr
   start metis-automation again. Runs that an earlier metis-automation left are not cleaned up
   until then.
 - A change goes to `disabled.json.new`, which is flushed and then renamed. A crash or a full
-  disk leaves the old or the new file, both complete.
+  disk leaves the old or the new file, both complete. `renameStateFile` replaces the file also
+  while another program reads it. On Windows that program must have opened it with
+  `FILE_SHARE_DELETE`, otherwise the change fails and the caller gets the error.
 - A name that is not in `tasks.toml` stays in the file. So a task that is taken out of
   `tasks.toml` for a while is still disabled when it comes back.
 
@@ -1950,7 +1952,7 @@ up to an hour longer.
   no lock, because its disk can hang. Windows replaces or deletes an open file only
   when it was opened with `FILE_SHARE_DELETE`, and only with POSIX semantics. `os.Root`
   does both and `os.Open` and `os.Rename` do not, so `openHistory`, `OpenRunLog` and
-  `renameHistory` use it. On a file system without POSIX semantics, such as FAT, the
+  `renameStateFile` use it. On a file system without POSIX semantics, such as FAT, the
   rename fails then, and the entries go an hour later.
 - A stop ends the deletion before the next file and waits at most 2 seconds for a
   disk that hangs. Entries whose files are already gone go at the next start.

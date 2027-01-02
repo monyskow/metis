@@ -3,6 +3,7 @@ package automation
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -506,6 +507,50 @@ func TestDisableRestart(t *testing.T) {
 
 	s = startStatusTest(t, dir, `every = "5s"`)
 	s.waitForTask("run of the enabled task", func(task TaskState) bool { return !task.Disabled && task.Phase == PhaseRunning })
+}
+
+// The history can come late. Whether a time was missed depends on the start, not on what
+// a person has changed since then.
+func TestMissedAfterChange(t *testing.T) {
+	start := time.Date(2026, 1, 9, 3, 0, 0, 0, time.UTC)
+	entry := HistoryEntry{Planned: start, Start: start, End: start.Add(time.Minute), Attempt: 1, Result: metisrun.StateOK}
+	tasks := []Task{everyTask("off", time.Hour, "", nil), everyTask("on", time.Hour, "", nil)}
+	testWorkspaces(t, "2026-01-10 12:00:00", 2, []testWorkspace{{tasks: tasks, disabled: []string{"off"}}}, nil, func(s *schedulerTest) {
+		s.enable("off", nil)
+		s.disable("on", nil)
+		s.earlier <- earlierRuns{last: map[string]HistoryEntry{"off": entry, "on": entry}}
+		s.checkTasks("off: waiting, last 03:00:00 1m0s ok, next 13:00:00", "on: waiting, last 03:00:00 1m0s ok, next 13:00:00, missed, disabled")
+	})
+}
+
+// A program that is just reading the file does not stop a change, and reads on.
+// Without special care this fails on Windows only.
+func TestWriteDisabledWhileReading(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeDisabled(dir, []string{"load"}); err != nil {
+		t.Fatal(err)
+	}
+	// os.Root opens with FILE_SHARE_DELETE, os.Open does not.
+	stateDir, err := os.OpenRoot(filepath.Join(dir, StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stateDir.Close() }()
+	old, err := stateDir.Open(disabledFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+
+	if err := writeDisabled(dir, []string{"report"}); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := readDisabled(dir); err != nil || !slices.Equal(names, []string{"report"}) {
+		t.Errorf("read %q, %v, want the new name", names, err)
+	}
+	if content, err := io.ReadAll(old); err != nil || string(content) != "{\"disabled\":[\"load\"]}\n" {
+		t.Errorf("the open file has %q, %v, want the old content", content, err)
+	}
 }
 
 func TestWriteDisabledRenameFails(t *testing.T) {
